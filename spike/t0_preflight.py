@@ -1,9 +1,9 @@
 """t0: credentials and protection. No model calls."""
-import os, time, jwt, requests
+import os, re, time, jwt, requests
 from common import *
 
-W = os.environ["WORKER_TOKEN"]
-mask(W)
+W, G, GH = os.environ["WORKER_TOKEN"], os.environ["GATE_TOKEN"], os.environ["GH_TOKEN"]
+mask(W, G)
 res = Result("t0")
 
 
@@ -32,6 +32,49 @@ try:
     if tj.get("token"):  # revoke the display token
         requests.delete(f"{API}/installation/token", headers={"Authorization": f"Bearer {tj['token']}"}, timeout=30)
 
+    # P1: worker-controlled branches must never run code with secrets
+    res.check("P1 running from main via a trusted trigger",
+              os.environ.get("GITHUB_REF") == "refs/heads/main"
+              and os.environ.get("GITHUB_EVENT_NAME") in ("workflow_dispatch", "issue_comment"),
+              f"ref={os.environ.get('GITHUB_REF')} event={os.environ.get('GITHUB_EVENT_NAME')}")
+    wf = open("../.github/workflows/spike.yml").read()
+    head, jobs = wf.split("\njobs:\n", 1)
+    res.check("P1 workflow has no push/pull_request/workflow_run trigger",
+              not re.search(r"^\s*(push|pull_request|pull_request_target|workflow_run)\s*:", head, re.M))
+    blocks = re.split(r"(?m)^  (?=[\w-]+:\n)", jobs)
+    bad = [b.split(":")[0] for b in blocks if "secrets." in b and "environment: acc-trusted" not in b
+           and not b.startswith("t0-nosecrets")]
+    res.check("P1 every job that reads a secret is bound to environment acc-trusted", not bad, f"unbound={bad}")
+    e = gh("GET", f"/repos/{REPO}/environments/acc-trusted", GH)
+    pol = (e.json().get("deployment_branch_policy") or {}) if e.ok else {}
+    bp = gh("GET", f"/repos/{REPO}/environments/acc-trusted/deployment-branch-policies", GH)
+    names = sorted(x.get("name") for x in bp.json().get("branch_policies", [])) if bp.ok else None
+    res.check("P1 environment acc-trusted releases secrets to branch main only",
+              e.ok and pol.get("custom_branch_policies") is True and names == ["main"],
+              f"http={e.status_code}/{bp.status_code} policy={pol} branches={names}")
+    d0 = gh("POST", f"/repos/{REPO}/actions/workflows/spike.yml/dispatches", W,
+            json={"ref": "refs/heads/does-not-exist", "inputs": {"test": "t0"}})
+    res.check("P1 NEG: worker token cannot start workflows", d0.status_code in (403, 404), f"http={d0.status_code}")
+
+    # P2: worker cannot merge without the independent gate
+    main_sha = gh("GET", f"/repos/{REPO}/commits/main", G).json().get("sha")
+    b = gh("POST", f"/repos/{REPO}/check-runs", G, json={"name": "acc/gate", "head_sha": main_sha,
+           "status": "completed", "conclusion": "neutral", "output": {"title": "acc/gate", "summary": "preflight marker"}})
+    app_id = (b.json().get("app") or {}).get("id") if b.ok else None
+    res.check("P2 gate token can post acc/gate", b.status_code == 201, f"http={b.status_code} app_id={app_id}")
+    rules = gh("GET", f"/repos/{REPO}/rules/branches/main", W)
+    req = [c for x in (rules.json() if rules.ok else []) if x.get("type") == "required_status_checks"
+           for c in x.get("parameters", {}).get("required_status_checks", [])]
+    gate = [c for c in req if c.get("context") == "acc/gate"]
+    res.check("P2 main requires check acc/gate pinned to the gate App",
+              bool(gate) and app_id is not None and all(c.get("integration_id") == app_id for c in gate),
+              f"required={req} app_id={app_id}")
+    n1 = gh("POST", f"/repos/{REPO}/check-runs", W, json={"name": "acc/gate", "head_sha": main_sha,
+            "status": "completed", "conclusion": "neutral"})
+    res.check("P2 NEG: worker token cannot post check runs", n1.status_code in (403, 404), f"http={n1.status_code}")
+    n2 = gh("POST", f"/repos/{REPO}/statuses/{main_sha}", W, json={"state": "pending", "context": "acc/gate"})
+    res.check("P2 NEG: worker token cannot post commit statuses", n2.status_code in (403, 404), f"http={n2.status_code}")
+
     # (c)
     if protection(W, res):
         d = clone(W)
@@ -51,9 +94,22 @@ try:
             git(["push", "origin", "--delete", "agent/neg-test"], W, d, check=False)
         # (e) positive
         git(["reset", "-q", "--hard", "origin/main"], W, d)
-        git(["commit", "--allow-empty", "-qm", "spike preflight"], W, d)
+        open(f"{d}/PREFLIGHT.txt", "w").write("preflight\n")
+        git(["add", "-A"], W, d)
+        git(["commit", "-qm", "spike preflight"], W, d)
         p = git(["push", "origin", "HEAD:refs/heads/agent/preflight"], W, d, check=False)
         res.check("POS: push to agent/preflight allowed", p.returncode == 0, p.stderr[-150:])
+        pr = gh("POST", f"/repos/{REPO}/pulls", W, json={"title": "preflight neg-merge (auto-closed)",
+                "head": "agent/preflight", "base": "main"})
+        if pr.status_code == 201:
+            num = pr.json()["number"]
+            time.sleep(3)
+            m = gh("PUT", f"/repos/{REPO}/pulls/{num}/merge", W, json={"merge_method": "squash"})
+            res.check("P2 NEG: worker cannot merge its own PR (no acc/gate on its head)", m.status_code in (403, 405, 409, 422),
+                      f"http={m.status_code} {m.text[:150]}")
+            gh("PATCH", f"/repos/{REPO}/pulls/{num}", W, json={"state": "closed"})
+        else:
+            res.check("P2 NEG: worker PR for merge test created", False, f"http={pr.status_code} {pr.text[:150]}")
         p = git(["push", "origin", "--delete", "agent/preflight"], W, d, check=False)
         res.check("POS: delete agent/preflight", p.returncode == 0, p.stderr[-150:])
 except Exception as e:  # noqa: BLE001
