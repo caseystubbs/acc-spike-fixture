@@ -14,6 +14,7 @@ concurrency: spike
 jobs:
   t0:
     if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.test == 't0') || (github.event_name == 'issue_comment' && github.event.comment.user.login == github.repository_owner && contains(github.event.comment.body, '/spike t0')))
+    needs: t0-nosecrets  # must succeed first: no secret is visible outside the environment
     runs-on: ubuntu-latest
     environment: acc-trusted
     timeout-minutes: 10

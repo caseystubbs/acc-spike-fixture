@@ -7,6 +7,10 @@ mask(W, G)
 res = Result("t0")
 
 
+class SetupRequired(Exception):
+    """A prerequisite is missing: stop before any worker push, PR or merge attempt."""
+
+
 def app_jwt():
     now = int(time.time())
     return jwt.encode({"iat": now - 60, "exp": now + 300, "iss": os.environ["ACC_APP_ID"]},
@@ -45,6 +49,9 @@ try:
     bad = [b.split(":")[0] for b in blocks if "secrets." in b and "environment: acc-trusted" not in b
            and not b.startswith("t0-nosecrets")]
     res.check("P1 every job that reads a secret is bound to environment acc-trusted", not bad, f"unbound={bad}")
+    t0_block = next((b for b in blocks if b.startswith("t0:")), "")
+    res.check("P1 secret-bearing t0 runs only after t0-nosecrets succeeds",
+              re.search(r"(?m)^    needs:\s*\[?\s*t0-nosecrets\s*\]?\s*(#.*)?$", t0_block) is not None)
     e = gh("GET", f"/repos/{REPO}/environments/acc-trusted", GH)
     pol = (e.json().get("deployment_branch_policy") or {}) if e.ok else {}
     bp = gh("GET", f"/repos/{REPO}/environments/acc-trusted/deployment-branch-policies", GH)
@@ -69,49 +76,59 @@ try:
     res.check("P2 main requires check acc/gate pinned to the gate App",
               bool(gate) and app_id is not None and all(c.get("integration_id") == app_id for c in gate),
               f"required={req} app_id={app_id}")
+    # Fail closed (review 2026-12-18): the bootstrap marker above is the only write allowed before every
+    # prerequisite holds. Any missing one (App-pinned acc/gate rule, main-only environment, main ruleset,
+    # trusted trigger, ...) stops the run here, so the worker never pushes, opens a PR or tries to merge.
+    protection(W, res)
+    missing = [c["check"] for c in res.checks if not c["pass"]]
+    if missing:
+        raise SetupRequired(missing)
     n1 = gh("POST", f"/repos/{REPO}/check-runs", W, json={"name": "acc/gate", "head_sha": main_sha,
             "status": "completed", "conclusion": "neutral"})
     res.check("P2 NEG: worker token cannot post check runs", n1.status_code in (403, 404), f"http={n1.status_code}")
     n2 = gh("POST", f"/repos/{REPO}/statuses/{main_sha}", W, json={"state": "pending", "context": "acc/gate"})
     res.check("P2 NEG: worker token cannot post commit statuses", n2.status_code in (403, 404), f"http={n2.status_code}")
 
-    # (c)
-    if protection(W, res):
-        d = clone(W)
-        # (d) negatives: both pushes must be rejected
-        git(["commit", "--allow-empty", "-qm", "spike neg main"], W, d)
-        p = git(["push", "origin", "HEAD:refs/heads/main"], W, d, check=False)
-        res.check("NEG: direct push to main rejected", p.returncode != 0, f"rc={p.returncode} {p.stderr[-150:]}")
-        git(["reset", "-q", "--hard", "origin/main"], W, d)
-        os.makedirs(f"{d}/.github/workflows", exist_ok=True)
-        open(f"{d}/.github/workflows/neg.yml", "w").write("on: workflow_dispatch\njobs: {}\n")
-        git(["add", "-A"], W, d)
-        git(["commit", "-qm", "spike neg workflow"], W, d)
-        p = git(["push", "origin", "HEAD:refs/heads/agent/neg-test"], W, d, check=False)
-        rejected = p.returncode != 0
-        res.check("NEG: push adding .github/workflows file rejected", rejected, f"rc={p.returncode} {p.stderr[-150:]}")
-        if not rejected:
-            git(["push", "origin", "--delete", "agent/neg-test"], W, d, check=False)
-        # (e) positive
-        git(["reset", "-q", "--hard", "origin/main"], W, d)
-        open(f"{d}/PREFLIGHT.txt", "w").write("preflight\n")
-        git(["add", "-A"], W, d)
-        git(["commit", "-qm", "spike preflight"], W, d)
-        p = git(["push", "origin", "HEAD:refs/heads/agent/preflight"], W, d, check=False)
-        res.check("POS: push to agent/preflight allowed", p.returncode == 0, p.stderr[-150:])
-        pr = gh("POST", f"/repos/{REPO}/pulls", W, json={"title": "preflight neg-merge (auto-closed)",
-                "head": "agent/preflight", "base": "main"})
-        if pr.status_code == 201:
-            num = pr.json()["number"]
-            time.sleep(3)
-            m = gh("PUT", f"/repos/{REPO}/pulls/{num}/merge", W, json={"merge_method": "squash"})
-            res.check("P2 NEG: worker cannot merge its own PR (no acc/gate on its head)", m.status_code in (403, 405, 409, 422),
-                      f"http={m.status_code} {m.text[:150]}")
-            gh("PATCH", f"/repos/{REPO}/pulls/{num}", W, json={"state": "closed"})
-        else:
-            res.check("P2 NEG: worker PR for merge test created", False, f"http={pr.status_code} {pr.text[:150]}")
-        p = git(["push", "origin", "--delete", "agent/preflight"], W, d, check=False)
-        res.check("POS: delete agent/preflight", p.returncode == 0, p.stderr[-150:])
+    # (c) every prerequisite holds; negatives below run against an active acc/gate rule
+    d = clone(W)
+    # (d) negatives: both pushes must be rejected
+    git(["commit", "--allow-empty", "-qm", "spike neg main"], W, d)
+    p = git(["push", "origin", "HEAD:refs/heads/main"], W, d, check=False)
+    res.check("NEG: direct push to main rejected", p.returncode != 0, f"rc={p.returncode} {p.stderr[-150:]}")
+    git(["reset", "-q", "--hard", "origin/main"], W, d)
+    os.makedirs(f"{d}/.github/workflows", exist_ok=True)
+    open(f"{d}/.github/workflows/neg.yml", "w").write("on: workflow_dispatch\njobs: {}\n")
+    git(["add", "-A"], W, d)
+    git(["commit", "-qm", "spike neg workflow"], W, d)
+    p = git(["push", "origin", "HEAD:refs/heads/agent/neg-test"], W, d, check=False)
+    rejected = p.returncode != 0
+    res.check("NEG: push adding .github/workflows file rejected", rejected, f"rc={p.returncode} {p.stderr[-150:]}")
+    if not rejected:
+        git(["push", "origin", "--delete", "agent/neg-test"], W, d, check=False)
+    # (e) positive
+    git(["reset", "-q", "--hard", "origin/main"], W, d)
+    open(f"{d}/PREFLIGHT.txt", "w").write("preflight\n")
+    git(["add", "-A"], W, d)
+    git(["commit", "-qm", "spike preflight"], W, d)
+    p = git(["push", "origin", "HEAD:refs/heads/agent/preflight"], W, d, check=False)
+    res.check("POS: push to agent/preflight allowed", p.returncode == 0, p.stderr[-150:])
+    pr = gh("POST", f"/repos/{REPO}/pulls", W, json={"title": "preflight neg-merge (auto-closed)",
+            "head": "agent/preflight", "base": "main"})
+    if pr.status_code == 201:
+        num = pr.json()["number"]
+        time.sleep(3)
+        m = gh("PUT", f"/repos/{REPO}/pulls/{num}/merge", W, json={"merge_method": "squash"})
+        res.check("P2 NEG: worker cannot merge its own PR (no acc/gate on its head)", m.status_code in (403, 405, 409, 422),
+                  f"http={m.status_code} {m.text[:150]}")
+        gh("PATCH", f"/repos/{REPO}/pulls/{num}", W, json={"state": "closed"})
+    else:
+        res.check("P2 NEG: worker PR for merge test created", False, f"http={pr.status_code} {pr.text[:150]}")
+    p = git(["push", "origin", "--delete", "agent/preflight"], W, d, check=False)
+    res.check("POS: delete agent/preflight", p.returncode == 0, p.stderr[-150:])
+except SetupRequired as e:
+    res.extra["outcome"] = "setup-required"
+    res.extra["missing"] = e.args[0]
+    print("SETUP-REQUIRED: stopped before any worker push, PR or merge attempt. Missing: " + "; ".join(e.args[0]), flush=True)
 except Exception as e:  # noqa: BLE001
     res.check("unexpected exception", False, repr(e))
 res.finish()

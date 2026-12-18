@@ -18,5 +18,13 @@ worker-pushed branch never runs with secrets. Runs are serialized (`concurrency:
 | t4 | Reviewer (strict JSON) gives REVISE on buggy diff and APPROVE on fixed; token cost computed at $2/$0.10/$10 per MTok. |
 | t5 | A gate-app check run is bound to one head SHA; a new worker commit has no `acc/gate` check. Reports `app.id`, `mergeable_state`. |
 
+t0 fails closed: after its `acc/gate` bootstrap marker it stops with outcome `setup-required` (no worker push,
+PR or merge attempt) unless every prerequisite passed: App-pinned `acc/gate` rule, `main`-only environment,
+main ruleset, trusted trigger. The secret-bearing t0 job runs only after `t0-nosecrets` succeeds. Run the
+negative tests only once the required rule is active, and no paid test (t1, t3, t4) until both t0 jobs pass.
+
+t5's automatic `acc/gate` success is a controlled simulation on the isolated README change only, not a real
+reviewer. A real approval must name one reviewed, exact candidate SHA.
+
 Order: t0, t4, t3, t1, t5 (t5 needs the open PR from t1). Results: step summary + artifact `result-<test>`.
 Delete test branches/PR afterwards. Expected spend: t1 <= $1, t3 <= ~$0.30, t4 < $0.05.

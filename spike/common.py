@@ -94,7 +94,7 @@ class Result:
         lines = [f"## spike {self.name}: **{out['overall']}** ({elapsed}s)", "",
                  "| check | result | detail |", "|---|---|---|"]
         lines += [f"| {c['check']} | {'PASS' if c['pass'] else 'FAIL'} | `{c['detail'][:150]}` |" for c in self.checks]
-        for k in ("tokens", "list_cost_cents", "cost_usd"):
+        for k in ("outcome", "missing", "tokens", "list_cost_cents", "cost_usd"):
             if k in self.extra:
                 lines.append(f"\n{k}: `{self.extra[k]}`")
         with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
