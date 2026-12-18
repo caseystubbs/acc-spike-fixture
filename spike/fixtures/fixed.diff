@@ -1,0 +1,14 @@
+ACCEPTANCE CRITERIA
+- sum_first_n(nums, n) returns the sum of the first n elements of nums (n >= 0, n <= len(nums)).
+- sum_first_n([1, 2, 3, 4], 2) must return 3.
+
+DIFF
+--- /dev/null
++++ b/mathutil.py
+@@ -0,0 +1,6 @@
++def sum_first_n(nums, n):
++    tot = 0
++    for i in range(n):
++        tot += nums[i]
++    return tot
++
