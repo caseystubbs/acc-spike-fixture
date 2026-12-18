@@ -59,9 +59,6 @@ try:
     res.check("P1 environment acc-trusted releases secrets to branch main only",
               e.ok and pol.get("custom_branch_policies") is True and names == ["main"],
               f"http={e.status_code}/{bp.status_code} policy={pol} branches={names}")
-    d0 = gh("POST", f"/repos/{REPO}/actions/workflows/spike.yml/dispatches", W,
-            json={"ref": "refs/heads/does-not-exist", "inputs": {"test": "t0"}})
-    res.check("P1 NEG: worker token cannot start workflows", d0.status_code in (403, 404), f"http={d0.status_code}")
 
     # P2: worker cannot merge without the independent gate
     main_sha = gh("GET", f"/repos/{REPO}/commits/main", G).json().get("sha")
@@ -83,6 +80,9 @@ try:
     missing = [c["check"] for c in res.checks if not c["pass"]]
     if missing:
         raise SetupRequired(missing)
+    d0 = gh("POST", f"/repos/{REPO}/actions/workflows/spike.yml/dispatches", W,
+            json={"ref": "refs/heads/does-not-exist", "inputs": {"test": "t0"}})
+    res.check("P1 NEG: worker token cannot start workflows", d0.status_code in (403, 404), f"http={d0.status_code}")
     n1 = gh("POST", f"/repos/{REPO}/check-runs", W, json={"name": "acc/gate", "head_sha": main_sha,
             "status": "completed", "conclusion": "neutral"})
     res.check("P2 NEG: worker token cannot post check runs", n1.status_code in (403, 404), f"http={n1.status_code}")
