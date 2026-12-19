@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import traceback
 import unittest
 import urllib.error
 from pathlib import Path
@@ -236,6 +237,60 @@ class Transport(unittest.TestCase):
         ok = []
         http.HttpGetTransport("t", lambda req, timeout: ok.append(req) or self.Resp()).get(f"/repos/{R}/pulls/1/files?per_page=100&page=2")
         self.assertEqual(len(ok), 1)
+
+    def test_trailing_newline_controls_and_unsafe_values_never_reach_the_opener(self):
+        calls = []
+        t = http.HttpGetTransport("dummy", lambda req, timeout: calls.append(req) or self.Resp())
+        base = f"/repos/{R}/pulls/1"
+        for suffix in ("\n", "\r", "\r\n", "\t", " ", "\x00", "\x7f", "\x0b", "\u2028", "\u0661"):
+            for path in (base + suffix, "/installation/repositories" + suffix, "/app/installations/7" + suffix):
+                with self.assertRaises(http.TransportError) as cm:
+                    t.get(path)
+                self.assertEqual(str(cm.exception), "PATH_NOT_ALLOWED", repr(path))
+        for bad in (b"/installation/repositories", 5, None, "\n" + base, "/app/installations/\u0661"):
+            with self.assertRaises(http.TransportError):
+                t.get(bad)
+        for accept in ("application/json\r\nX-Evil: 1", "text/plain", "", None, b"application/vnd.github+json",
+                       "application/vnd.github+json\n"):
+            with self.assertRaises(http.TransportError):
+                t.get(base, accept)
+        for token in ("tok\n", "t\x00k", "tok en\r\nX: y", " tok", "tok ", "\u2028tok", b"tok", "", None):
+            with self.assertRaises(http.TransportError):
+                http.HttpGetTransport(token)
+        self.assertEqual(calls, [])
+        t.get(base)
+        t.get(base, "application/vnd.github.diff")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({r.get_method() for r in calls}, {"GET"})
+
+    def test_transport_and_json_errors_never_chain_credential_bearing_causes(self):
+        marker = "SECRETTOKEN"
+
+        def http_err(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 500, f"Bearer {marker}", {"Authorization": f"Bearer {marker}"}, None)
+
+        def url_err(req, timeout):
+            raise urllib.error.URLError(f"Bearer {marker} " + req.full_url)
+
+        def os_err(req, timeout):
+            raise OSError(f"Bearer {marker}")
+
+        def other_err(req, timeout):
+            raise RuntimeError(f"Authorization: Bearer {marker}")
+        for opener in (http_err, url_err, os_err, other_err):
+            with self.assertRaises(http.TransportError) as cm:
+                http.HttpGetTransport(marker, opener).get(f"/repos/{R}/pulls/1")
+            e = cm.exception
+            self.assertIsNone(e.__cause__)
+            self.assertTrue(e.__suppress_context__)
+            self.assertNotIn(marker, "".join(traceback.format_exception(e)))
+        gh = http.GitHubRead(http.HttpGetTransport(marker, lambda r, timeout: self.Resp(200, ("{" + marker).encode())))
+        with self.assertRaises(http.TransportError) as cm:
+            gh.json(f"/repos/{R}/pulls/1")
+        self.assertEqual(str(cm.exception), "BAD_JSON")
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertTrue(cm.exception.__suppress_context__)
+        self.assertNotIn(marker, "".join(traceback.format_exception(cm.exception)))
 
     def test_oversize_response_fails_instead_of_truncating(self):
         big = b"x" * (http.MAX_BYTES + 1)
