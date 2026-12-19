@@ -24,6 +24,7 @@ TIMEOUT = 20
 MAX_TOKEN_LIFETIME = 3600 + 60      # GitHub installation tokens last an hour; anything longer is refused
 MIN_REMAINING = 60                  # a token with less than this left is refused for use
 REPO_NAME = config.REPO.split("/")[1]
+MEMBERSHIP_PERMS = MappingProxyType({"metadata": "read"})   # the only narrower request: read-only, to list the selected repository
 PERMS = {"B": MappingProxyType(dict(config.APP_B_PERMISSIONS)), "C": MappingProxyType(dict(config.APP_C_PERMISSIONS))}
 PATHS = (re.compile(r"^/app/installations/[1-9][0-9]{0,15}$"), re.compile(r"^/app/installations/[1-9][0-9]{0,15}/access_tokens$"))
 
@@ -164,17 +165,21 @@ class InstallationClient:
             raise sjwt.SigningError("INSTALLATION_SCOPE")
         return True
 
-    def mint_token(self):
+    def mint_token(self, perms=None):
+        """`perms` is None (the role's own permissions) or MEMBERSHIP_PERMS (metadata read only); nothing else is accepted."""
+        if perms is not None and perms is not MEMBERSHIP_PERMS:
+            raise sjwt.SigningError("PERMISSIONS_NOT_ALLOWED")
+        want = dict(perms if perms is not None else PERMS[self.role])
         self.verify_installation()
         status, d = self._t.request("POST", f"/app/installations/{self.installation_id}/access_tokens", self._jwt(),
-                                    {"repositories": [REPO_NAME], "permissions": dict(PERMS[self.role])})
+                                    {"repositories": [REPO_NAME], "permissions": want})
         now = self._clock()
         if status != 201 or not isinstance(d, dict):
             raise sjwt.SigningError("TOKEN_REQUEST_FAILED")
         tok = d.get("token")
         if not isinstance(tok, str) or not tok or len(tok) > 1000:
             raise sjwt.SigningError("TOKEN_MALFORMED")
-        if d.get("permissions") != dict(PERMS[self.role]):
+        if d.get("permissions") != want:
             raise sjwt.SigningError("TOKEN_PERMISSIONS")
         repos = d.get("repositories")
         if d.get("repository_selection") != "selected" or not isinstance(repos, list) or [
@@ -183,7 +188,7 @@ class InstallationClient:
         exp = _epoch(d.get("expires_at"))
         if exp <= now + MIN_REMAINING or exp > now + MAX_TOKEN_LIFETIME:
             raise sjwt.SigningError("TOKEN_EXPIRY")
-        return ScopedToken(tok, self.role, exp, PERMS[self.role], self._clock)
+        return ScopedToken(tok, self.role, exp, want, self._clock)
 
 
 def ensure_separate(b, c):
