@@ -15,7 +15,8 @@ from integration import config
 
 ROOT = Path(__file__).resolve().parent.parent
 R = config.REPO
-CFG = config.Config.from_json((ROOT / "deploy/config.json").read_text())
+SHIPPED = config.Config.from_json((ROOT / "deploy/config.json").read_text())
+CFG = config.Config.from_json(json.dumps(dict(SHIPPED.__dict__, witness_head_sha=None, witness_genesis_sha=None)))   # pre-genesis view
 REF = "refs/heads/acc-state"
 REPO_ID = 1502138610
 EID = 9001
@@ -171,6 +172,8 @@ class PrerequisitesFailClosedWithoutAnyTokenOrWrite(unittest.TestCase):
         self.blocked("CONFIG_NOT_READY", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, witness_branch="other"))))
         self.blocked("CONFIG_NOT_READY", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, app_c_id=None))))
         self.blocked("ALREADY_PINNED", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, witness_head_sha="1" * 40))))
+        self.assertEqual(SHIPPED.witness_genesis_sha, genesis.EXPECTED_COMMIT)         # the verified live genesis is pinned
+        self.blocked("ALREADY_PINNED", cfg=SHIPPED)                                    # so the one-shot can never run again
 
     def test_rulesets_must_be_freshly_exact(self):
         bad = ref_rule(["creation", "update"], [{"actor_id": 1, "actor_type": "Integration", "bypass_mode": "always"}])
@@ -389,13 +392,14 @@ class Invocation(unittest.TestCase):
             self.assertEqual((rc, json.loads(out)), (2, {"error": code, "live_enabled": False}))
             self.assertNotIn("PRIVATE", out)
 
-    def test_valid_invocation_runs_the_operation_and_prints_no_secret(self):
+    def test_with_the_verified_genesis_pinned_the_invocation_refuses_and_writes_nothing(self):
         w = World()
         env = {"ACC_APP_C_PRIVATE_KEY": ts.PC.decode(), "ACC_READONLY_TOKEN": "t"}
         rc, out = self.call(["x", genesis_cli.CONFIRM, genesis.EXPECTED_COMMIT, str(EID)], env, signing_transport=w.signing,
                             write_transport=w.write, read_transport=_Reader(w.gh), clock=lambda: ts.NOW)
         d = json.loads(out)
-        self.assertEqual((rc, d["status"], d["live_enabled"]), (0, "OK", False))
+        self.assertEqual((rc, d["status"], d["code"], d["live_enabled"]), (1, "FAIL", "ALREADY_PINNED", False))
+        self.assertEqual((w.posts, w.signing.calls, d["writes_sent"]), ([], [], []))
         for secret in ("PRIVATE", ts.PC.decode()[40:80], "ghs_FAKE"):
             self.assertNotIn(secret, out)
 

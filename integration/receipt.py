@@ -36,6 +36,8 @@ def _reject(report, comment, why):
 
 def attribution_rejection(c):
     """None if the comment came through the OpenAI connector app, by the owner's account, never edited; else the reason."""
+    if not isinstance(c, dict):
+        return "NOT_A_COMMENT"
     app = c.get("performed_via_github_app")
     if not isinstance(app, dict) or app.get("id") is None:
         return "NO_APP_ATTRIBUTION"
@@ -43,9 +45,10 @@ def attribution_rejection(c):
         return "WORKER_APP"
     if app.get("id") != config.CONNECTOR_APP_ID or app.get("slug") != config.CONNECTOR_APP_SLUG:
         return "OTHER_APP"
-    if (c.get("user") or {}).get("login") != config.OWNER:
+    user = c.get("user")
+    if not isinstance(user, dict) or user.get("login") != config.OWNER:
         return "NOT_OWNER_ACCOUNT"
-    if not c.get("created_at") or c.get("created_at") != c.get("updated_at"):
+    if not isinstance(c.get("created_at"), str) or not c.get("created_at") or c.get("created_at") != c.get("updated_at"):
         return "EDITED"
     return None
 
