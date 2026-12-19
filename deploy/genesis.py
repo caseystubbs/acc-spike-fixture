@@ -1,6 +1,6 @@
 """One-shot creation of the protected witness branch root (genesis) as App C. Separately invoked only (see genesis_cli), never
 normal startup. Order: every read-side prerequisite first (config, canonical commit, fresh two-ruleset check, main ruleset,
-branch absent, fresh owner-side membership evidence, exact App C installation), and only then the three writes: an empty tree,
+branch absent, fresh owner-side membership evidence, exact App C installation), and only then the three writes: a one-file marker tree,
 a parentless commit whose hash was computed locally, and a CREATE-ONLY ref refs/heads/acc-state. Each write is sent at most once.
 Any failure or unknown outcome stops with no retry and no further write. Prerequisites are re-run immediately before the
 ref POST and the rulesets again after read-back; drift after the ref exists is reported for manual reconciliation. The owner can
@@ -32,13 +32,21 @@ def _git_sha(kind, body):
     return hashlib.sha1(f"{kind} {len(body)}".encode() + b"\0" + body).hexdigest()  # noqa: S324  (git object id, not security)
 
 
-EMPTY_TREE = _git_sha("tree", b"")
+# GitHub answered HTTP 422 to an empty-tree POST (live finding, PR 22), and its docs do not say whether an empty tree is allowed.
+# So the root carries one fixed inert marker file, created in the same documented POST via `content` (no blob endpoint).
+# Nothing reads or runs it: it is a plain root file on a branch that only holds witness data, with no workflow or code path.
+MARKER_PATH = "GENESIS"
+MARKER_MODE = "100644"
+MARKER_CONTENT = "ACC witness genesis v1\n"
+MARKER_ENTRY = {"path": MARKER_PATH, "mode": MARKER_MODE, "type": "blob", "content": MARKER_CONTENT}
+BLOB_SHA = _git_sha("blob", MARKER_CONTENT.encode())
+TREE_SHA = _git_sha("tree", f"{MARKER_MODE} {MARKER_PATH}".encode() + b"\0" + bytes.fromhex(BLOB_SHA))
 
 
 def canonical_commit_sha():
     ts = timegm(strptime(AUTHOR["date"], "%Y-%m-%dT%H:%M:%SZ"))
     who = f"{AUTHOR['name']} <{AUTHOR['email']}> {ts} +0000"
-    return _git_sha("commit", f"tree {EMPTY_TREE}\nauthor {who}\ncommitter {who}\n\n{MESSAGE}".encode())
+    return _git_sha("commit", f"tree {TREE_SHA}\nauthor {who}\ncommitter {who}\n\n{MESSAGE}".encode())
 
 
 EXPECTED_COMMIT = canonical_commit_sha()
@@ -53,9 +61,9 @@ class GenesisTransport(st.BoundedTransport):
         if method != "POST" or not isinstance(body, dict):
             return False
         if path == GenesisTransport.ROOT + "/trees":
-            return body == {"tree": []}
+            return body == {"tree": [MARKER_ENTRY]}
         if path == GenesisTransport.ROOT + "/commits":
-            return body == {"message": MESSAGE, "tree": EMPTY_TREE, "parents": [], "author": AUTHOR, "committer": AUTHOR}
+            return body == {"message": MESSAGE, "tree": TREE_SHA, "parents": [], "author": AUTHOR, "committer": AUTHOR}
         if path == GenesisTransport.ROOT + "/refs":
             return body == {"ref": REF, "sha": EXPECTED_COMMIT}
         return False
@@ -132,8 +140,8 @@ def run(cfg, key_pem, gh, signing_transport, write_transport, clock, evidence_id
         tok = client.mint_token()                  # exact installation, permissions, fixture-only; the only write-capable token
         bearer = tok.authorization_header()["Authorization"][len("Bearer "):]
         base = f"/repos/{config.REPO}/git"
-        plan = (("tree", "/trees", {"tree": []}, lambda d: d.get("sha") == EMPTY_TREE),
-                ("commit", "/commits", {"message": MESSAGE, "tree": EMPTY_TREE, "parents": [], "author": AUTHOR, "committer": AUTHOR},
+        plan = (("tree", "/trees", {"tree": [MARKER_ENTRY]}, lambda d: d.get("sha") == TREE_SHA),
+                ("commit", "/commits", {"message": MESSAGE, "tree": TREE_SHA, "parents": [], "author": AUTHOR, "committer": AUTHOR},
                  lambda d: d.get("sha") == EXPECTED_COMMIT),
                 ("ref", "/refs", {"ref": REF, "sha": EXPECTED_COMMIT},
                  lambda d: d.get("ref") == REF and (d.get("object") or {}).get("sha") == EXPECTED_COMMIT))
@@ -166,8 +174,14 @@ def readback(report, cfg, gh):
         c = gh.json(f"/repos/{config.REPO}/git/commits/{EXPECTED_COMMIT}")
         if not isinstance(br, dict) or (br.get("commit") or {}).get("sha") != EXPECTED_COMMIT:
             return _fail(report, "READBACK_HEAD_MISMATCH")
+        t = gh.json(f"/repos/{config.REPO}/git/trees/{TREE_SHA}")
+        entries = [{k: e.get(k) for k in ("path", "mode", "type", "sha")} for e in t.get("tree", []) if isinstance(e, dict)] \
+            if isinstance(t, dict) and isinstance(t.get("tree"), list) else None
+        if not isinstance(t, dict) or t.get("sha") != TREE_SHA or t.get("truncated") or entries != [
+                {"path": MARKER_PATH, "mode": MARKER_MODE, "type": "blob", "sha": BLOB_SHA}]:
+            return _fail(report, "READBACK_TREE_MISMATCH")
         same = isinstance(c, dict) and c.get("sha") == EXPECTED_COMMIT and c.get("parents") == [] \
-            and (c.get("tree") or {}).get("sha") == EMPTY_TREE and c.get("message") == MESSAGE
+            and (c.get("tree") or {}).get("sha") == TREE_SHA and c.get("message") == MESSAGE
         for role in ("author", "committer"):
             same = same and {k: (c.get(role) or {}).get(k) for k in AUTHOR} == AUTHOR
         if not same:

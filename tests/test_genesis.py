@@ -57,6 +57,15 @@ def indep_commit_sha(b):
     return hashlib.sha1(b"commit %d\0" % len(raw) + raw).hexdigest()
 
 
+def indep_tree_sha(entries):
+    """Independent git tree hash of API entries (own implementation: blob hash of content, then tree object)."""
+    raw = b""
+    for e in entries:
+        blob = hashlib.sha1(b"blob %d\0" % len(e["content"].encode()) + e["content"].encode()).digest()
+        raw += f"{e['mode']} {e['path']}".encode() + b"\0" + blob
+    return hashlib.sha1(b"tree %d\0" % len(raw) + raw).hexdigest()
+
+
 class Resp:
     def __init__(self, status, data):
         self.status, self._d = status, json.dumps(data).encode()
@@ -100,7 +109,7 @@ class World:
 
     def respond(self, req, step, body):
         if step == "trees":
-            return Resp(201, {"sha": self.tree_sha or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"})
+            return Resp(201, {"sha": self.tree_sha or indep_tree_sha(body["tree"])})
         if step == "commits":
             return Resp(201, {"sha": self.commit_sha or indep_commit_sha(body)})
         if body["ref"] in self.refs:
@@ -109,7 +118,10 @@ class World:
         sha = body["sha"]
         self.routes[f"/repos/{R}/branches/acc-state"] = {"name": "acc-state", "commit": {"sha": self.readback.get("head", sha)}}
         who = {"name": genesis.AUTHOR["name"], "email": genesis.AUTHOR["email"], "date": genesis.AUTHOR["date"]}
-        self.routes[f"/repos/{R}/git/commits/{sha}"] = dict({"sha": sha, "parents": [], "tree": {"sha": genesis.EMPTY_TREE},
+        self.routes[f"/repos/{R}/git/trees/{genesis.TREE_SHA}"] = self.readback.get("tree", {
+            "sha": genesis.TREE_SHA, "truncated": False,
+            "tree": [{"path": "GENESIS", "mode": "100644", "type": "blob", "sha": genesis.BLOB_SHA, "size": 23}]})
+        self.routes[f"/repos/{R}/git/commits/{sha}"] = dict({"sha": sha, "parents": [], "tree": {"sha": genesis.TREE_SHA},
                                                               "message": genesis.MESSAGE, "author": who, "committer": who},
                                                              **self.readback.get("commit", {}))
         self.routes[f"/repos/{R}/commits?sha={sha}&per_page=100&page=1"] = [{"sha": sha, "parents": []}]
@@ -121,10 +133,14 @@ class World:
 
 
 class Canonical(unittest.TestCase):
-    def test_canonical_commit_is_deterministic_parentless_empty_tree_and_matches_independent_hash(self):
-        self.assertEqual(genesis.EMPTY_TREE, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
-        self.assertEqual(genesis.EXPECTED_COMMIT, "fb0c4360fb33fd73f14ce1b2b1c469ae1a3ce0ea")   # also what real git computes
-        body = {"message": genesis.MESSAGE, "tree": genesis.EMPTY_TREE, "parents": [], "author": genesis.AUTHOR,
+    def test_canonical_commit_is_deterministic_parentless_marker_tree_and_matches_independent_and_real_git_hashes(self):
+        # constants below were produced by real git (hash-object, mktree, commit-tree) offline; this does not test GitHub's API
+        self.assertEqual(genesis.BLOB_SHA, "3eeac8ae09a37ad627aad288b77d0c090811ac43")
+        self.assertEqual(genesis.TREE_SHA, "f04fcad1e5caf8ac0019465fbcd0b575c91c33dd")
+        self.assertEqual(indep_tree_sha([genesis.MARKER_ENTRY]), genesis.TREE_SHA)
+        self.assertNotEqual(genesis.TREE_SHA, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")     # no longer the empty tree
+        self.assertEqual(genesis.EXPECTED_COMMIT, "0c943003ed8711a9c5f53a0b1af365a21743722a")
+        body = {"message": genesis.MESSAGE, "tree": genesis.TREE_SHA, "parents": [], "author": genesis.AUTHOR,
                 "committer": genesis.AUTHOR}
         self.assertEqual(indep_commit_sha(body), genesis.EXPECTED_COMMIT)
 
@@ -136,6 +152,7 @@ class HappyPath(unittest.TestCase):
         self.assertEqual((r["status"], r["step"], r["live_enabled"]), ("OK", "readback", False), r)
         self.assertEqual(r["writes_sent"], ["tree", "commit", "ref"])
         self.assertEqual([(m, s) for m, s, _ in w.posts], [("POST", "trees"), ("POST", "commits"), ("POST", "refs")])
+        self.assertEqual(w.posts[0][2], {"tree": [genesis.MARKER_ENTRY]})
         self.assertEqual(w.posts[2][2], {"ref": REF, "sha": genesis.EXPECTED_COMMIT})
         self.assertEqual(r["pin"], {"witness_head_sha": genesis.EXPECTED_COMMIT, "witness_genesis_sha": genesis.EXPECTED_COMMIT})
         self.assertNotIn("SECRET", json.dumps(r))
@@ -258,7 +275,7 @@ class IdentityAndWrites(unittest.TestCase):
             self.assertNotIn("refs", [s for _, s, _ in w.posts])
 
     def test_http_and_network_errors_are_unknown_outcomes_with_no_retry_and_no_leak(self):
-        for step, kind in (("trees", 500), ("commits", "network"), ("commits", 422), ("refs", 422), ("refs", "network"), ("refs", 403)):
+        for step, kind in (("trees", 500), ("trees", 422), ("commits", "network"), ("commits", 422), ("refs", 422), ("refs", "network"), ("refs", 403)):
             w = World(fail={step: kind})
             r = w.run()
             self.assertEqual(r["status"], "FAIL", (step, kind))
@@ -284,12 +301,34 @@ class IdentityAndWrites(unittest.TestCase):
             self.assertTrue(r["code"].startswith("READBACK_"), rb)
 
 
+class TreeRejected(unittest.TestCase):
+    def test_http_422_on_the_tree_post_stops_everything_with_no_further_call(self):
+        # the live finding: GitHub returned 422 to the tree POST. Mocks cannot prove the new body is accepted; they prove the stop.
+        w = World(fail={"trees": 422})
+        r = w.run()
+        self.assertEqual((r["status"], r["code"], r["writes_sent"], r["pin"]), ("FAIL", "WRITE_TREE_HTTP_422", ["tree"], None))
+        self.assertEqual([s for _, s, _ in w.posts], ["trees"])
+        self.assertEqual(w.signing.calls[-1][0], "POST")            # only the token mint happened before it
+        self.assertIn("DO_NOT_RETRY", r["outcome"])
+
+    def test_readback_requires_exactly_the_marker_tree(self):
+        marker = {"path": "GENESIS", "mode": "100644", "type": "blob", "sha": genesis.BLOB_SHA}
+        for tree in ({"sha": genesis.TREE_SHA, "truncated": False, "tree": []},
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [marker, dict(marker, path="extra")]},
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [dict(marker, sha="1" * 40)]},
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [dict(marker, mode="100755")]},
+                     {"sha": genesis.TREE_SHA, "truncated": True, "tree": [marker]},
+                     {"sha": "9" * 40, "truncated": False, "tree": [marker]}, {"sha": genesis.TREE_SHA, "tree": "x"}):
+            r = World(readback={"tree": tree}).run()
+            self.assertEqual((r["status"], r["code"], r["pin"]), ("FAIL", "READBACK_TREE_MISMATCH", None), tree)
+
+
 class WriteTransportScope(unittest.TestCase):
     def test_only_the_three_exact_posts_can_ever_be_sent(self):
         sent = []
         t = genesis.GenesisTransport(lambda req, timeout: sent.append(req) or Resp(201, {}))
         cm = genesis.AUTHOR
-        good = {"message": genesis.MESSAGE, "tree": genesis.EMPTY_TREE, "parents": [], "author": cm, "committer": cm}
+        good = {"message": genesis.MESSAGE, "tree": genesis.TREE_SHA, "parents": [], "author": cm, "committer": cm}
         for method, path, body in (
                 ("POST", f"{GIT}/refs", {"ref": "refs/heads/main", "sha": genesis.EXPECTED_COMMIT}),
                 ("POST", f"{GIT}/refs", {"ref": REF, "sha": "1" * 40}), ("POST", f"{GIT}/refs", {"ref": REF + "x", "sha": genesis.EXPECTED_COMMIT}),
@@ -297,8 +336,12 @@ class WriteTransportScope(unittest.TestCase):
                 ("PATCH", f"{GIT}/refs/heads/acc-state", {"sha": genesis.EXPECTED_COMMIT, "force": True}),
                 ("DELETE", f"{GIT}/refs/heads/acc-state", None), ("PUT", f"{GIT}/refs", {"ref": REF}),
                 ("GET", f"{GIT}/refs", None), ("POST", f"{GIT}/blobs", {"content": "x"}),
-                ("POST", f"{GIT}/trees", {"tree": [{"path": "a", "mode": "100644", "type": "blob", "content": "x"}]}),
-                ("POST", f"{GIT}/trees", {"tree": [], "base_tree": "1" * 40}),
+                ("POST", f"{GIT}/trees", {"tree": [dict(genesis.MARKER_ENTRY, path="a")]}),
+                ("POST", f"{GIT}/trees", {"tree": []}), ("POST", f"{GIT}/trees", {"tree": [genesis.MARKER_ENTRY], "base_tree": "1" * 40}),
+                ("POST", f"{GIT}/trees", {"tree": [dict(genesis.MARKER_ENTRY, content="x")]}),
+                ("POST", f"{GIT}/trees", {"tree": [dict(genesis.MARKER_ENTRY, mode="100755")]}),
+                ("POST", f"{GIT}/trees", {"tree": [genesis.MARKER_ENTRY, genesis.MARKER_ENTRY]}),
+                ("POST", f"{GIT}/trees", {"tree": [dict(genesis.MARKER_ENTRY, path=".github/workflows/x.yml")]}),
                 ("POST", f"{GIT}/commits", dict(good, parents=["1" * 40])), ("POST", f"{GIT}/commits", dict(good, tree="1" * 40)),
                 ("POST", f"{GIT}/commits", dict(good, message="x")), ("POST", f"{GIT}/commits", dict(good, signature="x")),
                 ("POST", f"/repos/caseystubbs/other/git/refs", {"ref": REF, "sha": genesis.EXPECTED_COMMIT}),
@@ -310,7 +353,7 @@ class WriteTransportScope(unittest.TestCase):
             self.assertEqual(cm_.exception.code, "REQUEST_NOT_ALLOWED", (method, path, body))
         self.assertEqual(sent, [])
         t.request("POST", f"{GIT}/refs", "tok", {"ref": REF, "sha": genesis.EXPECTED_COMMIT})
-        t.request("POST", f"{GIT}/trees", "tok", {"tree": []})
+        t.request("POST", f"{GIT}/trees", "tok", {"tree": [genesis.MARKER_ENTRY]})
         t.request("POST", f"{GIT}/commits", "tok", good)
         self.assertEqual([r.get_method() for r in sent], ["POST"] * 3)
 
