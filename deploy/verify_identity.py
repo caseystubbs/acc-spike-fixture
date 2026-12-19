@@ -1,7 +1,8 @@
 """Explicit, separately reviewed invocation (never the service start command):
     python -B -m deploy.verify_identity ROLE --confirm-read-only-identity-check
 The ONLY key read is the matching role's variable; the other role's key makes it refuse. Output: role, check, status, public key
-fingerprint. Live stays disabled; no write is possible."""
+fingerprint. It can confirm identity and fixture-only token scope but never complete installation membership (always UNSET;
+exit 1), which needs independent owner-side evidence. Live stays disabled; no write is possible."""
 import json
 import os
 import sys
@@ -40,7 +41,7 @@ def main(argv, env, transport=None, read_factory=None, clock=None):
     r = identity.verify(argv[1], cfg, env[KEY_VAR[argv[1]]].encode(), transport or st.BoundedTransport(),
                         read_factory or http.HttpGetTransport, clock or (lambda: int(time.time())))
     print(json.dumps({"role": argv[1], "live_enabled": False, **r}))
-    return 0 if r["status"] == "OK" else 1
+    return 1   # complete membership is never proven here, so this never reports readiness
 
 
 if __name__ == "__main__":
