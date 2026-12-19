@@ -1,0 +1,10 @@
+.git
+.github
+tests
+spike
+acc
+__pycache__
+*.pyc
+.env*
+*.pem
+*.key

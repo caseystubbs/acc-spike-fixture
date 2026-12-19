@@ -1,0 +1,10 @@
+{
+  "railway_project_id": "1348ccee-ff9d-4712-b696-f2660dcfb0c7",
+  "railway_environment_id": "e13ceacc-bcc6-4611-9808-bfb76c7a6178",
+  "services": {
+    "approval-gate": {"service_id": "1fef3dfb-8ba4-4cdf-97fc-e3ca50e1acbf", "app": "B", "config_file": "deploy/railway.approval-gate.json"},
+    "witness": {"service_id": "32de8c5f-2f57-4979-a8aa-b2536a2b756f", "app": "C", "config_file": "deploy/railway.witness.json"}
+  },
+  "resource_limits": "UNVERIFIED: 0.25 vCPU / 0.25 GB per service is proposed only; staging was rejected",
+  "applied": false
+}

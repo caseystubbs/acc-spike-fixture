@@ -1,0 +1,16 @@
+{
+  "receipt_issue": 6,
+  "app_b_id": 6302518,
+  "app_b_installation_id": 194973443,
+  "app_c_id": 6302535,
+  "app_c_installation_id": 194973690,
+  "app_c_login": null,
+  "witness_branch": "acc-state",
+  "witness_sole_writer_ruleset_id": 30000468,
+  "witness_no_bypass_ruleset_id": 30000415,
+  "witness_head_sha": null,
+  "witness_genesis_sha": null,
+  "gate_commit_sha": null,
+  "railway_workspace_id": null,
+  "railway_deployment_id": null
+}
