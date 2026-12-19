@@ -88,6 +88,8 @@ def _need(ok, code):
 def build_specs(job, job_id: str, source_file_id: str) -> dict:
     """Agent/environment/session payloads: no repository mount, no token, no network, no web tools, one custom tool."""
     _need(type(source_file_id) is str and _ID.fullmatch(source_file_id), "BAD_SOURCE_FILE")
+    _need(not any(contains_secret(x) for x in [job.goal, *job.acceptance_criteria, *job.allowed_paths,
+                                               *job.allowed_commands]), "SECRET_IN_SPEC")
     task = (f"Job {job_id}. Goal: {job.goal}\nAcceptance criteria:\n"
             + "\n".join(f"- {c}" for c in job.acceptance_criteria)
             + "\nSource snapshot (read-only): /mnt/session/uploads/source. You may change only paths matching: "
@@ -120,6 +122,10 @@ def assert_read_only(spec: dict) -> None:
             for v in o:
                 walk(v)
     walk(spec)
+    _need(not any(contains_secret(x) for x in _strings(spec)), "SECRET_IN_SPEC")
+    ev = spec["session"].get("initial_events", [])
+    _need(type(ev) is list and len(ev) == 1 and ev[0].get("type") == "user.message", "BAD_INITIAL_EVENTS")
+    check_outbound(ev[0])
     net = spec["environment"]["networking"]
     _need(net.get("type") == "limited" and net.get("allowed_hosts") == [] and not net.get("allow_package_managers"),
           "NETWORK_NOT_CLOSED")
@@ -134,8 +140,47 @@ def assert_read_only(spec: dict) -> None:
     _need(all(t.get("type") in ("agent_toolset_20260401", "custom") for t in tools), "UNEXPECTED_TOOL")
 
 
+def _strings(o):
+    if type(o) is str:
+        yield o
+    elif type(o) is dict:
+        for k, v in o.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif type(o) is list:
+        for v in o:
+            yield from _strings(v)
+
+
+def _text_content(c, hi):
+    _need(type(c) is list and len(c) == 1 and type(c[0]) is dict and set(c[0]) == {"type", "text"}
+          and c[0]["type"] == "text" and type(c[0]["text"]) is str and 0 < len(c[0]["text"]) <= hi, "SEND_CONTENT")
+
+
+def check_outbound(e) -> None:
+    """Exact shape of every event the adapter may send: unknown fields, wrong types and secret-shaped strings are refused."""
+    _need(type(e) is dict and e.get("type") in SEND_ALLOWED, "SEND_TYPE_DENIED")
+    t = e["type"]
+    if t == "user.interrupt":
+        _need(set(e) == {"type"}, "SEND_FIELDS")
+    elif t == "user.message":
+        _need(set(e) == {"type", "content"}, "SEND_FIELDS")
+        _text_content(e["content"], 20_000)
+    elif t == "user.custom_tool_result":
+        _need(set(e) == {"type", "custom_tool_use_id", "content"}, "SEND_FIELDS")
+        _need(type(e["custom_tool_use_id"]) is str and _ID.fullmatch(e["custom_tool_use_id"]), "BAD_TOOL_USE_ID")
+        _text_content(e["content"], 4_000)
+    else:  # user.tool_confirmation: only a denial, with an optional short fixed-style message
+        _need(set(e) in ({"type", "tool_use_id", "result"}, {"type", "tool_use_id", "result", "deny_message"}),
+              "SEND_FIELDS")
+        _need(e["result"] == "deny", "APPROVAL_DENIED")  # the adapter never approves a tool call
+        _need(type(e["tool_use_id"]) is str and _ID.fullmatch(e["tool_use_id"]), "BAD_TOOL_USE_ID")
+        _need("deny_message" not in e or _clean(e["deny_message"], 200, multiline=False), "SEND_CONTENT")
+    _need(not any(contains_secret(x) for x in _strings(e)), "SECRET_IN_OUTBOUND")
+
+
 class GuardedTransport:
-    """Wraps a transport; exposes read methods and a send that can only carry the few allowed event types."""
+    """Wraps a transport; exposes read methods and a send that can only carry exactly-shaped, secret-free events."""
 
     def __init__(self, inner):
         self._i = inner
@@ -153,15 +198,10 @@ class GuardedTransport:
         return self._i.download_file(file_id, max_bytes)
 
     def send_events(self, sid, events):
+        _need(type(sid) is str and _ID.fullmatch(sid), "BAD_SESSION_ID")
         _need(type(events) is list and 1 <= len(events) <= 2, "SEND_SHAPE")
         for e in events:
-            _need(type(e) is dict and e.get("type") in SEND_ALLOWED, "SEND_TYPE_DENIED")
-            if e["type"] == "user.tool_confirmation":
-                _need(e.get("result") == "deny", "APPROVAL_DENIED")  # the adapter never approves a tool call
-            if e["type"] in ("user.message", "user.custom_tool_result"):
-                c = e.get("content")
-                _need(type(c) is list and len(c) == 1 and c[0].get("type") == "text"
-                      and type(c[0].get("text")) is str and not contains_secret(c[0]["text"]), "SEND_CONTENT")
+            check_outbound(e)
         return self._i.send_events(sid, events)
 
 
@@ -304,36 +344,75 @@ def _json_object(raw: bytes, keys: set, code: str) -> dict:
     return obj
 
 
+_HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: [^\n]*)?")
+_INDEX = re.compile(r"index [0-9a-f]{7,40}\.\.[0-9a-f]{7,40}(?: 100644)?")
+
+
 def parse_patch(text: str, allowed_paths, pol: Policy) -> dict:
-    """Strict unified-diff check. Only plain-file additions and modifications inside allowed, unprotected paths."""
-    files, adds, dels, cur, in_hunk = [], 0, 0, None, False
+    """Strict unified-diff check. Every header path must equal the diff path, and hunk line counts must match exactly,
+    so what git would apply is what was checked. Plain-file add/modify/delete in allowed, unprotected paths only."""
+    files, adds, dels = [], 0, 0
     lines = text.split("\n")
-    _need(lines and lines[-1] == "" and len(lines) > 1, "MALFORMED_PATCH")
+    _need(len(lines) > 1 and lines[-1] == "", "MALFORMED_PATCH")
+    cur = None  # per file: path, kind (modify/new/del), stage 0 diff, 1 mode, 2 index, 3 ---, 4 +++, hunks, ro, rn, last
+
+    def finish():
+        _need(cur is None or (cur["stage"] == 4 and cur["hunks"] >= 1 and cur["ro"] == 0 and cur["rn"] == 0),
+              "MALFORMED_PATCH")
     for ln in lines[:-1]:
         if ln.startswith("diff --git "):
+            finish()
             m = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", ln)
             _need(m and m.group(1) == m.group(2), "MALFORMED_PATCH")
             path = m.group(2)
             _need(_path_ok(path, allowed_paths, pol), "PATH_NOT_ALLOWED")
             _need(path not in files and len(files) < MAX_PATCH_FILES, "TOO_MANY_FILES")
             files.append(path)
-            cur, in_hunk = {"minus": False, "plus": False}, False
-        elif cur is None:
-            raise AdapterDenied("MALFORMED_PATCH")
-        elif in_hunk and ln[:1] in (" ", "+", "-", "\\"):
-            adds += ln[:1] == "+"
-            dels += ln[:1] == "-"
-        elif ln.startswith("@@ "):
-            _need(cur["minus"] and cur["plus"], "MALFORMED_PATCH")
-            in_hunk = True
-        elif not in_hunk and (ln.startswith("index ") or ln in ("new file mode 100644", "deleted file mode 100644")):
+            cur = {"path": path, "kind": "modify", "stage": 0, "hunks": 0, "ro": 0, "rn": 0, "last": ""}
             continue
-        elif not in_hunk and ln.startswith("--- ") and not cur["minus"]:
-            cur["minus"] = True
-        elif not in_hunk and ln.startswith("+++ ") and cur["minus"] and not cur["plus"]:
-            cur["plus"] = True
-        else:  # renames, copies, mode changes, symlinks, binary patches, stray text
+        _need(cur is not None, "MALFORMED_PATCH")
+        if cur["stage"] == 4 and (cur["ro"] or cur["rn"] or cur["last"] != ""):
+            c = ln[:1]
+            if c in (" ", "+", "-") and cur["ro" if c != "+" else "rn"] > 0 and (c != " " or (cur["ro"] and cur["rn"])):
+                if c != "+":
+                    cur["ro"] -= 1
+                if c != "-":
+                    cur["rn"] -= 1
+                adds += c == "+"
+                dels += c == "-"
+                cur["last"] = c
+                continue
+            if c == "\\" and cur["last"] in (" ", "+", "-") and ln == "\\ No newline at end of file":
+                cur["last"] = "\\"
+                continue
+            _need(cur["ro"] == 0 and cur["rn"] == 0, "MALFORMED_PATCH")  # a hunk must be complete before anything else
+        if cur["stage"] == 0 and ln in ("new file mode 100644", "deleted file mode 100644"):
+            cur["kind"], cur["stage"] = ("new" if ln.startswith("new") else "del"), 1
+        elif cur["stage"] <= 1 and _INDEX.fullmatch(ln):
+            cur["stage"] = 2
+        elif cur["stage"] <= 2 and ln.startswith("--- "):
+            want = "--- /dev/null" if cur["kind"] == "new" else f"--- a/{cur['path']}"
+            _need(ln == want, "HEADER_PATH_MISMATCH")
+            cur["stage"] = 3
+        elif cur["stage"] == 3 and ln.startswith("+++ "):
+            want = "+++ /dev/null" if cur["kind"] == "del" else f"+++ b/{cur['path']}"
+            _need(ln == want, "HEADER_PATH_MISMATCH")
+            cur["stage"] = 4
+        elif cur["stage"] == 4 and ln.startswith("@@ "):
+            m = _HUNK.fullmatch(ln)
+            _need(m and cur["ro"] == 0 and cur["rn"] == 0, "MALFORMED_PATCH")
+            ro = int(m.group(2)) if m.group(2) is not None else 1
+            rn = int(m.group(4)) if m.group(4) is not None else 1
+            _need(ro + rn > 0 and ro <= 100_000 and rn <= 100_000, "MALFORMED_PATCH")
+            if cur["kind"] == "new":
+                _need(m.group(1) == "0" and ro == 0, "MALFORMED_PATCH")
+            if cur["kind"] == "del":
+                _need(m.group(3) == "0" and rn == 0, "MALFORMED_PATCH")
+            cur["ro"], cur["rn"], cur["last"] = ro, rn, ""
+            cur["hunks"] += 1
+        else:  # renames, copies, mode changes, symlinks, binary patches, duplicate or stray headers, extra sections
             raise AdapterDenied("PATCH_FEATURE_DENIED")
+    finish()
     _need(files, "MALFORMED_PATCH")
     return {"files": files, "additions": adds, "deletions": dels}
 

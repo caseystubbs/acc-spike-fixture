@@ -1,6 +1,11 @@
 """P1B offline acceptance: guidance round trip on the same session, bounded artifacts, denied writes, no secrets."""
 import copy
+import dataclasses
 import hashlib
+import pathlib
+import shutil
+import subprocess
+import tempfile
 import json
 import unittest
 
@@ -19,8 +24,9 @@ def sha(b):
 
 
 def patch_text(path="fixture/helper.py", extra=""):
+    body = ["+def f():", "+    return 1"] + [x for x in extra.split("\n") if x]
     return (f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{path}\n"
-            f"@@ -0,0 +1,2 @@\n+def f():\n+    return 1\n{extra}")
+            f"@@ -0,0 +1,{len(body)} @@\n" + "\n".join(body) + "\n")
 
 
 def artifacts(patch=None, base=None, test=None, manifest=None):
@@ -309,6 +315,157 @@ class ArtifactTests(unittest.TestCase):
         denied("BINARY_ARTIFACT", self.collect)
 
 
+def with_headers(minus, plus, diff_path="fixture/helper.py", hunk="@@ -1 +1 @@\n-a\n+b\n", mode=""):
+    return f"diff --git a/{diff_path} b/{diff_path}\n{mode}--- {minus}\n+++ {plus}\n{hunk}"
+
+
+class PatchStructureTests(unittest.TestCase):
+    """Review blocker 1: what git applies must be what was checked."""
+
+    def parse(self, text):
+        return agent.parse_patch(text, JC.allowed_paths, POL)
+
+    def test_header_paths_must_equal_the_checked_diff_path(self):
+        ok = "a/fixture/helper.py", "b/fixture/helper.py"
+        self.assertEqual(self.parse(with_headers(*ok))["files"], ["fixture/helper.py"])
+        for minus, plus in [("a/acc/policy.json", "b/acc/policy.json"),  # the reproduced bypass
+                            (ok[0], "b/acc/policy.json"), ("a/acc/policy.json", ok[1]), ("/dev/null", ok[1]),
+                            (ok[0], "/dev/null"), (ok[0] + "\t", ok[1]), (ok[0], ok[1] + " "), ("b/fixture/helper.py", ok[1]),
+                            ("a/fixture/other.py", "b/fixture/other.py")]:
+            with self.subTest(minus=minus, plus=plus):
+                denied("HEADER_PATH_MISMATCH", self.parse, with_headers(minus, plus))
+
+    def test_mismatched_headers_are_denied_before_a_candidate_is_emitted(self):
+        api = FakeAgents()
+        api.files = artifacts(with_headers("a/acc/policy.json", "b/acc/policy.json"))
+        denied("HEADER_PATH_MISMATCH", agent.collect_artifacts, api, JC, POL, SID)
+
+    def test_new_and_deleted_file_forms_are_exact(self):
+        new = "new file mode 100644\n"
+        self.assertEqual(self.parse(with_headers("/dev/null", "b/fixture/helper.py", hunk="@@ -0,0 +1 @@\n+a\n", mode=new))["additions"], 1)
+        gone = self.parse(with_headers("a/fixture/helper.py", "/dev/null", hunk="@@ -1 +0,0 @@\n-a\n", mode="deleted file mode 100644\n"))
+        self.assertEqual(gone["deletions"], 1)
+        denied("HEADER_PATH_MISMATCH", self.parse, with_headers("a/fixture/helper.py", "b/fixture/helper.py", mode=new))
+        denied("MALFORMED_PATCH", self.parse, with_headers("/dev/null", "b/fixture/helper.py", mode=new))  # new file cannot edit lines
+        denied("MALFORMED_PATCH", self.parse, with_headers("a/fixture/helper.py", "/dev/null", hunk="@@ -1 +1,1 @@\n-a\n+b\n",
+                                                           mode="deleted file mode 100644\n"))
+
+    def test_hunks_must_be_complete_and_exactly_counted(self):
+        h = ("a/fixture/helper.py", "b/fixture/helper.py")
+        for name, hunk, code in [("too few lines", "@@ -1,2 +1,2 @@\n-a\n+b\n", "MALFORMED_PATCH"),
+                                 ("too many lines", "@@ -1 +1 @@\n-a\n+b\n+c\n", "PATCH_FEATURE_DENIED"),
+                                 ("no hunk", "", "MALFORMED_PATCH"), ("bad hunk header", "@@ nonsense @@\n-a\n", "MALFORMED_PATCH"),
+                                 ("context mismatch", "@@ -1,2 +1,1 @@\n a\n b\n", "MALFORMED_PATCH"),
+                                 ("empty hunk", "@@ -0,0 +0,0 @@\n", "MALFORMED_PATCH")]:
+            with self.subTest(name=name):
+                denied(code, self.parse, with_headers(*h, hunk=hunk))
+
+    def test_a_misleading_extra_section_is_denied(self):
+        h = ("a/fixture/helper.py", "b/fixture/helper.py")
+        tail = "--- a/acc/policy.json\n+++ b/acc/policy.json\n@@ -1 +1 @@\n-x\n+y\n"
+        denied("PATCH_FEATURE_DENIED", self.parse, with_headers(*h) + tail)  # second header pair hidden after a complete hunk
+        denied("PATCH_FEATURE_DENIED", self.parse, with_headers(*h) + "stray text\n")
+        denied("MALFORMED_PATCH", self.parse, "--- a/fixture/helper.py\n+++ b/fixture/helper.py\n@@ -1 +1 @@\n-a\n+b\n")
+        dup = f"diff --git a/fixture/helper.py b/fixture/helper.py\n--- {h[0]}\n--- {h[0]}\n+++ {h[1]}\n@@ -1 +1 @@\n-a\n+b\n"
+        denied("PATCH_FEATURE_DENIED", self.parse, dup)
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_accepted_patches_change_only_the_reported_files_when_git_applies_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "fixture").mkdir()
+            (root / "fixture/helper.py").write_text("a\n")
+            (root / "acc").mkdir()
+            (root / "acc/policy.json").write_text("{}\n")
+            good = with_headers("a/fixture/helper.py", "b/fixture/helper.py")
+            self.assertEqual(self.parse(good)["files"], ["fixture/helper.py"])
+            evil = with_headers("a/acc/policy.json", "b/acc/policy.json").replace("-a\n+b", "-{}\n+{\"x\":1}")
+            for text, expect_denied in ((good, False), (evil, True)):
+                (root / "p.patch").write_text(text)
+                try:
+                    self.parse(text)
+                    refused = False
+                except AdapterDenied:
+                    refused = True
+                self.assertEqual(refused, expect_denied)
+            (root / "p.patch").write_text(good)
+            subprocess.run(["git", "apply", "p.patch"], cwd=d, check=True, capture_output=True)
+            self.assertEqual((root / "fixture/helper.py").read_text(), "b\n")
+            self.assertEqual((root / "acc/policy.json").read_text(), "{}\n")
+
+
+class OutboundSecretAndShapeTests(unittest.TestCase):
+    """Review blockers 2 and 3: nothing secret-shaped or unexpected leaves the adapter."""
+
+    def test_job_text_with_a_secret_never_reaches_a_spec(self):
+        for name, job in (("goal", dataclasses.replace(JC, goal="Use key " + SECRET + " to log in")),
+                          ("criteria", dataclasses.replace(JC, acceptance_criteria=("fine", "password = " + "q" * 12))),
+                          ("goal gh", dataclasses.replace(JC, goal="x " + GH))):
+            with self.subTest(name=name):
+                try:
+                    agent.build_specs(job, JOB, "file_src1")
+                except AdapterDenied as d:
+                    self.assertEqual(d.code, "SECRET_IN_SPEC")
+                    self.assertNotIn(SECRET[8:], repr(d) + str(d))
+                else:
+                    self.fail("secret reached the spec")
+
+    def test_assert_read_only_scans_and_shapes_the_initial_event(self):
+        def mut(f):
+            s = agent.build_specs(JC, JOB, "file_src1")
+            f(s)
+            return s
+        evs = lambda s: s["session"]["initial_events"]
+        denied("SECRET_IN_SPEC", agent.assert_read_only, mut(lambda s: evs(s)[0]["content"][0].update(text="k " + SECRET)))
+        denied("SECRET_IN_SPEC", agent.assert_read_only, mut(lambda s: s["agent"].update(system="k " + SECRET)))
+        denied("SEND_FIELDS", agent.assert_read_only, mut(lambda s: evs(s)[0].update(extra="x")))
+        denied("BAD_INITIAL_EVENTS", agent.assert_read_only, mut(lambda s: evs(s).append(dict(evs(s)[0]))))
+        denied("BAD_INITIAL_EVENTS", agent.assert_read_only, mut(lambda s: evs(s)[0].update(type="user.interrupt")))
+
+    def test_unknown_fields_and_wrong_types_are_refused_for_every_event_type(self):
+        api = FakeAgents()
+        g = GuardedTransport(api)
+        txt = [{"type": "text", "text": "hello"}]
+        cases = [
+            ("SEND_FIELDS", {"type": "user.interrupt", "note": "x"}),
+            ("SEND_FIELDS", {"type": "user.interrupt", "note": SECRET}),  # exact reproduction of the review finding
+            ("SEND_FIELDS", {"type": "user.interrupt", "note": GH}),
+            ("SEND_FIELDS", {"type": "user.message", "content": txt, "extra": 1}),
+            ("SEND_CONTENT", {"type": "user.message", "content": [{"type": "text", "text": "x", "extra": 1}]}),
+            ("SEND_CONTENT", {"type": "user.message", "content": [{"type": "text", "text": 5}]}),
+            ("SEND_CONTENT", {"type": "user.message", "content": txt * 2}),
+            ("SEND_CONTENT", {"type": "user.message", "content": [{"type": "text", "text": "x" * 20_001}]}),
+            ("SEND_FIELDS", {"type": "user.custom_tool_result", "custom_tool_use_id": "toolu_a", "content": txt, "is_error": False}),
+            ("BAD_TOOL_USE_ID", {"type": "user.custom_tool_result", "custom_tool_use_id": "a b", "content": txt}),
+            ("BAD_TOOL_USE_ID", {"type": "user.custom_tool_result", "custom_tool_use_id": 5, "content": txt}),
+            ("SEND_CONTENT", {"type": "user.custom_tool_result", "custom_tool_use_id": "toolu_a",
+                              "content": [{"type": "text", "text": "x" * 4_001}]}),
+            ("SEND_FIELDS", {"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "deny", "extra": SECRET}),
+            ("SECRET_IN_OUTBOUND", {"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "deny",
+                                    "deny_message": "no " + SECRET}),
+            ("SECRET_IN_OUTBOUND", {"type": "user.custom_tool_result", "custom_tool_use_id": "toolu_a",
+                                    "content": [{"type": "text", "text": "token: " + "k" * 12}]}),
+            ("SEND_CONTENT", {"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "deny", "deny_message": 5}),
+            ("SEND_CONTENT", {"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "deny", "deny_message": "x" * 201}),
+            ("APPROVAL_DENIED", {"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "allow"}),
+        ]
+        for code, ev in cases:
+            with self.subTest(code=code, ev=sorted(ev)):
+                denied(code, g.send_events, SID, [ev])
+        denied("BAD_SESSION_ID", g.send_events, "../x", [{"type": "user.interrupt"}])
+        self.assertEqual(api.sent, [])
+
+    def test_exact_shapes_still_pass(self):
+        api = FakeAgents()
+        g = GuardedTransport(api)
+        txt = [{"type": "text", "text": "hello"}]
+        g.send_events(SID, [{"type": "user.interrupt"}])
+        g.send_events(SID, [{"type": "user.message", "content": txt}])
+        g.send_events(SID, [{"type": "user.custom_tool_result", "custom_tool_use_id": "toolu_a", "content": txt}])
+        g.send_events(SID, [{"type": "user.tool_confirmation", "tool_use_id": "toolu_a", "result": "deny", "deny_message": "Not permitted."}])
+        self.assertEqual(len(api.sent), 4)
+
+
 class ReadOnlyScopeTests(unittest.TestCase):
     def test_specs_have_no_credentials_network_repo_mount_or_extra_tools(self):
         spec = agent.build_specs(JC, JOB, "file_src1")
@@ -342,7 +499,7 @@ class ReadOnlyScopeTests(unittest.TestCase):
         g = GuardedTransport(api)
         for bad in ({"type": "user.define_outcome"}, {"type": "session.delete"}, {"type": "agent.custom_tool_use"}, {}):
             denied("SEND_TYPE_DENIED", g.send_events, SID, [bad])
-        denied("SEND_CONTENT", g.send_events, SID, [{"type": "user.message", "content": [{"type": "text", "text": SECRET}]}])
+        denied("SECRET_IN_OUTBOUND", g.send_events, SID, [{"type": "user.message", "content": [{"type": "text", "text": SECRET}]}])
         denied("SEND_CONTENT", g.send_events, SID, [{"type": "user.message", "content": [{"type": "image"}]}])
         denied("SEND_SHAPE", g.send_events, SID, [])
         self.assertEqual(api.sent, [])
