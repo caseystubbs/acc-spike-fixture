@@ -13,7 +13,13 @@ HOST = "https://api.github.com"
 MAX_BYTES = 4_000_000
 _REPO = re.escape(config.REPO)
 ALLOWED = re.compile(
-    rf"^/(repos/{_REPO}(/[A-Za-z0-9_./-]+)*(\?[A-Za-z0-9_=&.-]*)?|installation/repositories|app/installations/\d+)$")
+    rf"/(repos/{_REPO}(/[A-Za-z0-9_./-]+)*(\?[A-Za-z0-9_=&.-]*)?|installation/repositories|app/installations/[0-9]+)")
+ACCEPTS = ("application/vnd.github+json", "application/vnd.github.diff")
+
+
+def _safe_text(v):
+    """Printable ASCII only: no newline, carriage return, control character or non-ASCII in a path or header value."""
+    return isinstance(v, str) and bool(v) and v.isascii() and v.isprintable()
 
 
 class TransportError(Exception):
@@ -34,7 +40,7 @@ def _canonical(path):
 
 class HttpGetTransport:
     def __init__(self, token, opener=None):
-        if not token or not isinstance(token, str):
+        if not _safe_text(token) or token != token.strip():
             raise TransportError("NO_TOKEN")
         self._token = token
         self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
@@ -44,7 +50,7 @@ class HttpGetTransport:
 
     def get(self, path, accept="application/vnd.github+json"):
         """Return (status, bytes). 404 is a normal answer; anything else unexpected raises without leaking the token."""
-        if not isinstance(path, str) or not ALLOWED.match(path) or not _canonical(path):
+        if not _safe_text(path) or not ALLOWED.fullmatch(path) or not _canonical(path) or accept not in ACCEPTS:
             raise TransportError("PATH_NOT_ALLOWED")
         req = urllib.request.Request(HOST + path, method="GET", headers={
             "Authorization": "Bearer " + self._token, "Accept": accept, "User-Agent": "acc-readonly",
@@ -56,9 +62,12 @@ class HttpGetTransport:
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return 404, b""
-            raise TransportError(f"HTTP_{e.code}")  # includes every redirect: none is followed
+            # the cause carries the URL and header text: never chain it
+            raise TransportError(f"HTTP_{e.code if isinstance(e.code, int) else 0}") from None  # every redirect: none followed
         except (urllib.error.URLError, OSError):
-            raise TransportError("NETWORK")
+            raise TransportError("NETWORK") from None
+        except Exception:  # noqa: BLE001  (anything else an opener raises may quote the URL or headers)
+            raise TransportError("NETWORK") from None
         if status != 200:
             raise TransportError(f"HTTP_{status}")  # a 3xx from any opener is an error, never a result
         if len(body) > MAX_BYTES:
@@ -77,7 +86,7 @@ class GitHubRead:
         try:
             return json.loads(body)
         except ValueError:
-            raise TransportError("BAD_JSON")
+            raise TransportError("BAD_JSON") from None
 
     def raw(self, path, accept):
         status, body = self.t.get(path, accept)
