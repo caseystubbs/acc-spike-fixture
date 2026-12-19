@@ -66,6 +66,15 @@ class TrustedReceipts:
 
     @classmethod
     def from_json(cls, text):
+        return cls._load(text, True)
+
+    @classmethod
+    def from_attested(cls, text):
+        """Receipts whose attribution was verified by the caller (integration/receipt.py). Shape identical, synthetic False."""
+        return cls._load(text, False)
+
+    @classmethod
+    def _load(cls, text, synthetic):
         try:
             rows = json.loads(text)
         except (TypeError, ValueError):
@@ -77,8 +86,8 @@ class TrustedReceipts:
             if not isinstance(r, dict) or set(r) != {"id", "synthetic", "repo", "pr", "cls", "base_sha", "head_sha",
                                                      "diff_sha256", "files"}:
                 raise Deny("RECEIPTS_MALFORMED")
-            if r["synthetic"] is not True:
-                raise Deny("RECEIPT_NOT_SYNTHETIC")
+            if r["synthetic"] is not synthetic:
+                raise Deny("RECEIPT_NOT_SYNTHETIC" if synthetic else "RECEIPT_NOT_ATTESTED")
             if (r["repo"] != REPO or not isinstance(r["pr"], int) or isinstance(r["pr"], bool)
                     or r["cls"] not in CLASSES or not SHA.match(str(r["base_sha"])) or not SHA.match(str(r["head_sha"]))
                     or not SHA256.match(str(r["diff_sha256"])) or not isinstance(r["files"], list)):
