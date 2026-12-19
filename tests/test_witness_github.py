@@ -27,14 +27,30 @@ class Resp(tg.Resp):
     pass
 
 
+def indep_sha(parent, message, who):
+    """Independent git commit id of a witness commit body (own implementation, not the module's)."""
+    from calendar import timegm
+    ts_ = timegm(time_struct(who["date"]))
+    line = f"{who['name']} <{who['email']}> {ts_} +0000"
+    raw = f"tree {genesis.TREE_SHA}\nparent {parent}\nauthor {line}\ncommitter {line}\n\n{message}".encode()
+    return hashlib.sha1(b"commit %d\0" % len(raw) + raw).hexdigest()
+
+
+def time_struct(iso):
+    import time as _t
+    return _t.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")
+
+
 class Hub:
     """GitHub stand-in: a linear acc-state branch, read routes for the read-only credential, scripted POST/PATCH for App C."""
 
     def __init__(self, extra_routes=None, fail=None, move_before_patch=None):
-        self.commits = [{"sha": GEN, "parents": [], "commit": {"message": genesis.MESSAGE, "tree": {"sha": genesis.TREE_SHA}}}]
+        self.commits = [{"sha": GEN, "parents": [], "commit": {"message": genesis.MESSAGE, "tree": {"sha": genesis.TREE_SHA},
+                                                              "author": dict(genesis.AUTHOR), "committer": dict(genesis.AUTHOR)}}]
+        self.objects, self.after_commit, self.wrong_sha, self.object_override = {}, None, None, None
         self.base = tg.routes()
         self.base.update(extra_routes or {})
-        self.fail, self.move, self.calls, self.patches = fail or {}, move_before_patch, [], 0
+        self.fail, self.move, self.calls, self.patches, self.on_patch = fail or {}, move_before_patch, [], 0, None
         self.n = 0
 
     # reads
@@ -47,6 +63,14 @@ class Hub:
             lo = (int(q["page"]) - 1) * int(q["per_page"])
             chain = self.chain_from(q["sha"])
             return chain[lo: lo + int(q["per_page"])] if chain is not None else None
+        if path.startswith(f"/repos/{R}/git/commits/"):
+            o = self.objects.get(path.rsplit("/", 1)[1])
+            if o is None:
+                return None
+            c = o["commit"]
+            out = {"sha": o["sha"], "message": c["message"], "tree": c["tree"], "parents": o["parents"],
+                   "author": c["author"], "committer": c["committer"]}
+            return dict(out, **(self.object_override or {}))
         return self.base.get(path)
 
     def chain_from(self, sha):
@@ -64,15 +88,18 @@ class Hub:
             raise urllib.error.HTTPError(req.full_url, self.fail[kind], "x", {}, None)
         if kind == "commit":
             self.n += 1
-            sha = hashlib.sha1(f"commit{self.n}{body['message']}".encode()).hexdigest()
-            self.pending = {"sha": sha, "parents": [{"sha": body["parents"][0]},],
-                            "commit": {"message": body["message"], "tree": {"sha": body["tree"]}}}
-            self.objects = getattr(self, "objects", {})
-            self.objects[sha] = self.pending
-            return Resp(201, {"sha": sha})
+            sha = indep_sha(body["parents"][0], body["message"], body["author"])
+            self.objects[sha] = {"sha": sha, "parents": [{"sha": body["parents"][0]}],
+                                 "commit": {"message": body["message"], "tree": {"sha": body["tree"]},
+                                            "author": body["author"], "committer": body["committer"]}}
+            if self.after_commit:
+                self.after_commit(self)
+            return Resp(201, {"sha": self.wrong_sha or sha})
         self.patches += 1
         if self.move:
             self.move(self)
+        if self.on_patch:
+            self.on_patch(self)
         new = self.objects[body["sha"]]
         if new["parents"][0]["sha"] != self.commits[-1]["sha"]:
             raise urllib.error.HTTPError(req.full_url, 422, "not a fast forward", {}, None)
@@ -162,7 +189,8 @@ class FailClosed(unittest.TestCase):
             with self.assertRaises(p.WitnessUnavailable) as cm:
                 h.witness().append(1, dig(1))
             self.assertNotIn("SECRETVALUE", repr(cm.exception) + str(cm.exception.__cause__))
-            self.assertEqual(len(h.calls), 1 if "commit" in fail else 2)
+            self.assertEqual([k for _, k, _ in h.calls].count("commit"), 1)
+            self.assertEqual([k for _, k, _ in h.calls].count("patch"), 1 if "patch" in fail else 0)
 
     def test_lost_race_is_a_rejection_not_a_retry(self):
         def other_writer(h):
@@ -213,7 +241,7 @@ class WithTheCoordinator(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.closers = []
 
-    def coord(self, hub, name="ledger.db", authority_fn=None):
+    def coord(self, hub, name="ledger.db", authority_fn=lambda job: None):
         c = p.Coordinator(os.path.join(self.tmp, name), hub.witness(), LIM, authority=authority_fn)
         self.closers.append(c)
         return c
@@ -290,6 +318,193 @@ class WithTheCoordinator(unittest.TestCase):
             c.begin("reservation", "job1", "k1", 10)
         self.assertEqual(cm.exception.code, "WITNESS_UNAVAILABLE")
         self.assertEqual(len([1 for _, k, _ in h.calls if k == "patch"]), 1)
+
+
+class ExactObjectBeforePatch(unittest.TestCase):
+    def no_patch(self, h, exc=p.WitnessUnavailable, gen=1):
+        with self.assertRaises(exc):
+            h.witness().append(gen, dig(gen))
+        self.assertEqual([k for _, k, _ in h.calls].count("patch"), 0, "the ref must never be moved")
+        self.assertEqual(h.commits[-1]["sha"], GEN)
+
+    def test_a_valid_looking_but_wrong_returned_sha_never_reaches_the_ref(self):
+        h = Hub()
+        h.wrong_sha = "7" * 40
+        self.no_patch(h)
+        h = Hub()                                                    # an unrelated object that exists under the returned id
+        evil = "8" * 40
+        h.after_commit = lambda hub: hub.objects.update({evil: {"sha": evil, "parents": [{"sha": GEN}], "commit": {
+            "message": "not a witness entry", "tree": {"sha": genesis.TREE_SHA}, "author": dict(genesis.AUTHOR),
+            "committer": dict(genesis.AUTHOR)}}})
+        h.wrong_sha = evil
+        self.no_patch(h)
+
+    def test_the_object_read_back_must_match_every_field_even_with_the_canonical_id(self):
+        who = dict(genesis.AUTHOR, date=gw._iso(ts.NOW))
+        for over in ({"message": "other"}, {"tree": {"sha": "1" * 40}}, {"parents": []}, {"parents": [{"sha": "1" * 40}]},
+                     {"parents": [{"sha": GEN}, None]}, {"parents": [{"sha": GEN}, {"sha": GEN}]}, {"author": dict(who, name="x")},
+                     {"committer": dict(who, email="x@y.z")}, {"author": dict(who, date="2020-01-01T00:00:00Z")},
+                     {"sha": "1" * 40}, {"author": None}):
+            h = Hub()
+            h.object_override = over
+            self.no_patch(h)
+
+    def test_drift_between_create_and_patch_blocks_the_patch(self):
+        h = Hub()
+        h.after_commit = lambda hub: hub.base.pop(f"/repos/{R}/rulesets/30000415")             # protection removed after create
+        self.no_patch(h)
+        h = Hub()
+        h.after_commit = lambda hub: hub.base.update({f"/repos/{R}/rulesets/30000468": tg.ref_rule(["creation", "update"], [
+            {"actor_id": 1, "actor_type": "Integration", "bypass_mode": "always"}])})
+        self.no_patch(h)
+
+        def move(hub):                                                                      # another writer moved the head
+            hub.commits.append({"sha": "6" * 40, "parents": [{"sha": GEN}], "commit": {
+                "message": f"ACCW1 1 {dig(9)}", "tree": {"sha": genesis.TREE_SHA}, "author": dict(genesis.AUTHOR),
+                "committer": dict(genesis.AUTHOR)}})
+        h = Hub()
+        h.after_commit = move
+        with self.assertRaises(p.WitnessRejected):
+            h.witness().append(1, dig(1))
+        self.assertEqual([k for _, k, _ in h.calls].count("patch"), 0)
+
+    def test_post_write_readback_and_protection_are_rechecked_and_failures_halt_without_retry(self):
+        def wrong_landing(hub):                                                              # the ref lands on another commit
+            hub.commits.append({"sha": "9" * 40, "parents": [{"sha": GEN}], "commit": {
+                "message": f"ACCW1 1 {dig(8)}", "tree": {"sha": genesis.TREE_SHA}, "author": dict(genesis.AUTHOR),
+                "committer": dict(genesis.AUTHOR)}})
+        for mutate in (lambda hub: hub.base.pop(f"/repos/{R}/rulesets/30000415"), wrong_landing,
+                       lambda hub: hub.commits[-1]["commit"].update(message="ACCW1 1 " + dig(7))):
+            h = Hub()
+            real = h.opener
+
+            def opener(req, timeout, h=h, real=real, mutate=mutate):
+                resp = real(req, timeout)
+                if req.get_method() == "PATCH":
+                    if mutate is wrong_landing:
+                        h.commits.pop()
+                    mutate(h)
+                return resp
+            h.opener = opener
+            with self.assertRaises(p.WitnessUnavailable):
+                gw.GitHubWitness(SHIPPED, h, gw.WitnessTransport(opener), lambda: "ghs_FAKE_TEST_TOKEN_VALUE", lambda: ts.NOW).append(1, dig(1))
+            self.assertEqual([k for _, k, _ in h.calls].count("patch"), 1)                  # no retry
+
+    def test_canonical_id_is_what_git_computes(self):
+        who = dict(genesis.AUTHOR, date=gw._iso(ts.NOW))
+        self.assertEqual(gw.canonical_commit_sha(GEN, f"ACCW1 1 {dig(1)}", ts.NOW), indep_sha(GEN, f"ACCW1 1 {dig(1)}", who))
+
+
+class StrictChainRows(unittest.TestCase):
+    def broken(self, mutate, read=True):
+        h = Hub()
+        w = h.witness()
+        w.append(1, dig(1))
+        mutate(h)
+        n = len(h.calls)
+        with self.assertRaises(p.WitnessUnavailable):
+            w.read_all()
+        with self.assertRaises(p.WitnessUnavailable):
+            w.append(2, dig(2))
+        self.assertEqual(len(h.calls), n, "no write may follow an unverifiable chain")
+
+    def test_malformed_rows_deny_before_any_write(self):
+        top = lambda h: h.commits[-1]       # noqa: E731
+        good_p = lambda h: {"sha": h.commits[-2]["sha"]}   # noqa: E731
+        for mutate in (
+                lambda h: top(h).update(parents=[good_p(h), None]),                       # the reviewer's null extra parent
+                lambda h: top(h).update(parents=[good_p(h), {"sha": GEN}]),
+                lambda h: top(h).update(parents=[good_p(h), {}]),
+                lambda h: top(h).update(parents=[{"sha": "zz"}]), lambda h: top(h).update(parents="x"),
+                lambda h: top(h).update(parents=[None]), lambda h: top(h).pop("parents"),
+                lambda h: top(h).update(sha="nothex"), lambda h: top(h).update(sha=None),
+                lambda h: top(h).update(commit=None), lambda h: top(h)["commit"].update(message=None),
+                lambda h: top(h)["commit"].pop("author"), lambda h: top(h)["commit"].update(committer={"name": "x"}),
+                lambda h: top(h)["commit"].update(tree={}), lambda h: top(h)["commit"].update(tree={"sha": "1" * 40}),
+                lambda h: h.commits[0].update(parents=[None]), lambda h: h.commits[0].update(parents=[{"sha": "1" * 40}]),
+                lambda h: h.commits[0].pop("parents"), lambda h: h.commits[0]["commit"].update(message="ACC witness genesis v2"),
+                lambda h: h.commits[0]["commit"].update(tree={"sha": "1" * 40}),
+                lambda h: h.commits[0]["commit"].update(author=dict(genesis.AUTHOR, date="2020-01-01T00:00:00Z")),
+                lambda h: h.commits[0]["commit"].update(committer=dict(genesis.AUTHOR, name="other"))):
+            self.broken(mutate)
+
+    def test_a_duplicated_commit_row_denies(self):
+        h = Hub()
+        h.witness().append(1, dig(1))
+        real = h.json
+
+        def dup(path):
+            d = real(path)
+            return [d[0], d[0]] + d[1:] if "/commits?sha=" in path else d
+        h.json = dup
+        with self.assertRaises(p.WitnessUnavailable):
+            h.witness().read_all()
+
+    def test_a_non_list_page_or_non_dict_row_denies(self):
+        h = Hub()
+        h.witness().append(1, dig(1))
+        real = h.json
+        h.json = lambda path: ["junk"] if "/commits?sha=" in path else real(path)
+        with self.assertRaises(p.WitnessUnavailable):
+            h.witness().read_all()
+
+
+class RealWitnessRequiresAuthority(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_omitted_or_noncallable_authority_is_refused_before_anything_can_happen(self):
+        for bad in (None, "yes", True, 5, {}):
+            h = Hub()
+            with self.assertRaises(p.Denied) as cm:
+                p.Coordinator(os.path.join(self.tmp, f"{id(bad)}.db"), h.witness(), LIM, authority=bad)
+            self.assertIn(cm.exception.code, ("AUTHORITY_REQUIRED", "AUTHORITY_NOT_CALLABLE"))
+            self.assertEqual(h.calls, [])
+
+    def test_a_witness_without_the_mock_flag_is_real_and_a_flag_that_is_not_true_is_not_mock(self):
+        class Plain:
+            def read_all(self):
+                return []
+
+            def append(self, g, d):
+                pass
+        for w in (Plain(), type("W", (Plain,), {"MOCK": "yes"})(), type("W", (Plain,), {"MOCK": 1})()):
+            with self.assertRaises(p.Denied):
+                p.Coordinator(os.path.join(self.tmp, f"{id(w)}.db"), w, LIM)
+
+    def test_removing_the_authority_afterwards_still_denies_and_never_runs_the_effect(self):
+        h = Hub()
+        c = p.Coordinator(os.path.join(self.tmp, "x.db"), h.witness(), LIM, authority=lambda job: None)
+        c.start()
+        t = c.begin("reservation", "job1", "k1", 10)
+        before = len(h.calls)
+        c.authority = None                                       # state tampered with after construction
+        ran = []
+        with self.assertRaises(p.Halted) as cm:
+            c.execute(t, lambda: ran.append(1))
+        self.assertEqual((cm.exception.code, ran), ("AUTHORITY_REQUIRED", []))
+        with self.assertRaises(p.Denied):
+            c.begin("reservation", "job2", "k2", 10)
+        self.assertEqual([k for _, k, _ in h.calls][before:].count("commit"), 1)       # only the effect-start witness, nothing after
+        c.close()
+
+    def test_workers_inherit_the_authority_and_the_mock_default_is_local_only(self):
+        seen = []
+        h = Hub()
+        c = p.Coordinator(os.path.join(self.tmp, "w.db"), h.witness(), LIM, authority=lambda job: seen.append(job))
+        c.start()
+        w = c.worker()
+        self.assertIs(w.authority, c.authority)
+        w.begin("reservation", "job1", "k1", 10)
+        self.assertEqual(seen, ["job1"])
+        w.close()
+        c.close()
+        m = p.Coordinator(os.path.join(self.tmp, "m.db"), p.LocalWitness(os.path.join(self.tmp, "m.w")), LIM)    # local mock only
+        m.start()
+        ran = []
+        m.execute(m.begin("reservation", "job1", "k1", 10), lambda: ran.append(1))
+        self.assertEqual(ran, [1])
+        m.close()
 
 
 class TokenSource(unittest.TestCase):

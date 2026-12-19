@@ -15,7 +15,7 @@ from . import config, receipt
 MAX_TTL = 3600           # an authorization may not be valid for more than this after it was posted
 SHA = re.compile(r"[0-9a-f]{40}")
 LINE = re.compile(r"^(AUTH-V1|REVOKE-V1|HALT-V1) (\{.*\})$")
-LOOKS = re.compile(r"^\s*(REVOKE-V1|HALT-V1)\b")
+LOOKS = re.compile(r"(REVOKE-V1|HALT-V1)\b", re.I)
 
 
 def _epoch(ts):
@@ -24,50 +24,73 @@ def _epoch(ts):
     return timegm(strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
 
 
+def _strict_json(raw):
+    """json.loads that refuses duplicate keys and non-finite numbers."""
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    def bad(_):
+        raise ValueError("non-finite")
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=bad)
+
+
+def _is_id(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _directive_like(line):
+    """A line that is, or is dressed up (quote, code, emphasis, case) as, a revoke or halt."""
+    return bool(LOOKS.match(line.lstrip(" \t>`*_-#")))
+
+
 def evaluate(comments, job, expected_head, now):
-    """None if `job` is authorized for `expected_head` at `now`, else a denial code. Pure; comments must be complete."""
+    """None if `job` is authorized for `expected_head` at `now`, else a denial code. Pure; comments must be complete, and every
+    comment must carry a well-formed unique id: anything less denies as UNREADABLE (never silently filtered)."""
     if not isinstance(comments, list) or not isinstance(job, str) or not job or not SHA.fullmatch(str(expected_head)) \
             or isinstance(now, bool) or not isinstance(now, int):
         return "UNREADABLE"
+    ids = [c.get("id") if isinstance(c, dict) else None for c in comments]
+    if not all(_is_id(i) for i in ids) or len(set(ids)) != len(ids):
+        return "UNREADABLE"
     auth = None                      # (comment id, expires_at) of the newest valid AUTH-V1 for this job and head
-    revoked_after = 0                # id of the newest valid REVOKE-V1 for this job
-    for c in sorted((c for c in comments if isinstance(c, dict) and isinstance(c.get("id"), int)), key=lambda c: c["id"]):
+    revoked = False
+    for c in sorted(comments, key=lambda c: c["id"]):
         body = c.get("body")
         text = body.strip() if isinstance(body, str) else ""
-        lines = [ln for ln in text.split("\n") if ln.strip()]
-        first = lines[0] if lines else ""
-        if len(lines) != 1 or len(text) > receipt.MAX_BODY or not LINE.match(first.strip()):
-            if LOOKS.match(first):
-                return "UNTRUSTED_REVOCATION_OR_HALT"      # a malformed revoke or halt must never be ignored
+        lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+        single = len(lines) == 1 and len(text) <= receipt.MAX_BODY and LINE.match(lines[0])
+        if not single:
+            if any(_directive_like(ln) for ln in lines):
+                return "UNTRUSTED_REVOCATION_OR_HALT"      # a revoke or halt anywhere in a comment must never be skipped
             continue
-        kind, raw = LINE.match(first.strip()).groups()
+        kind, raw = LINE.match(lines[0]).groups()
         if receipt.attribution_rejection(c):
             if kind != "AUTH-V1":
                 return "UNTRUSTED_REVOCATION_OR_HALT"      # a forged-looking or edited revoke or halt denies
             continue                                       # an untrusted authorization simply does not authorize
         try:
-            d = json.loads(raw)
+            d = _strict_json(raw)
             created = _epoch(c["created_at"])
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, OverflowError):
             if kind != "AUTH-V1":
                 return "UNTRUSTED_REVOCATION_OR_HALT"
             continue
         if kind == "HALT-V1":
-            if d != {}:
-                return "UNTRUSTED_REVOCATION_OR_HALT"
-            return "HALTED"
+            return "HALTED" if d == {} else "UNTRUSTED_REVOCATION_OR_HALT"
         if kind == "REVOKE-V1":
-            if not isinstance(d, dict) or set(d) != {"job"} or not isinstance(d["job"], str):
+            if not isinstance(d, dict) or set(d) != {"job"} or not isinstance(d["job"], str) or not d["job"]:
                 return "UNTRUSTED_REVOCATION_OR_HALT"
-            if d["job"] == job:
-                revoked_after = c["id"]
+            revoked = revoked or d["job"] == job
             continue
         if not isinstance(d, dict) or set(d) != {"job", "head_sha", "expires_at"} or d["job"] != job \
                 or d["head_sha"] != expected_head or isinstance(d["expires_at"], bool) or not isinstance(d["expires_at"], int):
             continue
-        if created < d["expires_at"] <= created + MAX_TTL:
+        if created <= now and created < d["expires_at"] <= created + MAX_TTL:      # never an authorization from the future
             auth = (c["id"], d["expires_at"])
-    if revoked_after:
+    if revoked:
         return "REVOKED"             # final for this job, whether the authorization came before or after the revoke
     if auth is None:
         return "NOT_AUTHORIZED"

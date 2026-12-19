@@ -38,7 +38,7 @@ def ev(comments, job=JOB, head=HEAD, now=NOW):
 class Evaluate(unittest.TestCase):
     def test_current_authorization_is_the_only_pass(self):
         self.assertIsNone(ev([auth(1)]))
-        self.assertIsNone(ev([cm(0, "chatter"), auth(1), cm(2, "more chatter")]))
+        self.assertIsNone(ev([cm(3, "chatter"), auth(1), cm(2, "more chatter about HALT-V1 mid sentence")]))
 
     def test_absent_stale_or_mismatched_authority_is_denied(self):
         self.assertEqual(ev([]), "NOT_AUTHORIZED")
@@ -75,6 +75,33 @@ class Evaluate(unittest.TestCase):
         for line in ("REVOKE-V1 {nope", "REVOKE-V1 {}", 'REVOKE-V1 {"job": 5}', 'REVOKE-V1 {"job": "job1", "x": 1}',
                      'HALT-V1 {"scope": "x"}', "HALT-V1 nonsense", "HALT-V1 {}\nextra line", "REVOKE-V1"):
             self.assertEqual(ev([auth(1), cm(2, line)]), "UNTRUSTED_REVOCATION_OR_HALT", line)
+
+    def test_review_6427083279_reproductions_all_deny(self):
+        future = auth(2, at=NOW + 500, ttl=600)                                     # created after "now", otherwise fully trusted
+        self.assertEqual(ev([future]), "NOT_AUTHORIZED")
+        self.assertEqual(ev([auth(1), future]), None)                               # a future one never replaces a current one
+        halt_no_id = cm(2, "HALT-V1 {}")
+        del halt_no_id["id"]
+        self.assertEqual(ev([auth(1), halt_no_id]), "UNREADABLE")                   # missing id: never silently filtered
+        for bad_id in (None, 0, -3, True, "7", 2.0):
+            self.assertEqual(ev([auth(1), dict(cm(2, "HALT-V1 {}"), id=bad_id)]), "UNREADABLE", bad_id)
+        self.assertEqual(ev([auth(1), cm(1, "HALT-V1 {}")]), "UNREADABLE")          # duplicate ids
+        self.assertEqual(ev([auth(1), "junk"]), "UNREADABLE")
+        self.assertEqual(ev([auth(1), cm(2, "see below\nHALT-V1 {}")]), "UNTRUSTED_REVOCATION_OR_HALT")   # halt on a second line
+        for dressed in ("> HALT-V1 {}", "`HALT-V1 {}`", "**revoke-v1** {}", "halt-v1 {}\nHALT-V1 {}", "- REVOKE-V1 {}"):
+            self.assertEqual(ev([auth(1), cm(2, "note\n" + dressed)]), "UNTRUSTED_REVOCATION_OR_HALT", dressed)
+
+    def test_duplicate_keys_and_malformed_attribution_deny_or_do_not_authorize_without_crashing(self):
+        dup = '{"job": "job1", "job": "other", "head_sha": "%s", "expires_at": %d}' % (HEAD, NOW + 400)
+        self.assertEqual(ev([cm(1, "AUTH-V1 " + dup)]), "NOT_AUTHORIZED")
+        self.assertEqual(ev([auth(1), cm(2, 'REVOKE-V1 {"job": "x", "job": "job1"}')]), "UNTRUSTED_REVOCATION_OR_HALT")
+        self.assertEqual(ev([auth(1), cm(2, "HALT-V1 {}"[:-2] + '{"a": 1, "a": 2}')]), "UNTRUSTED_REVOCATION_OR_HALT")
+        self.assertEqual(ev([auth(1), cm(2, 'REVOKE-V1 {"job": NaN}')]), "UNTRUSTED_REVOCATION_OR_HALT")
+        for field, value in (("user", "caseystubbs"), ("user", None), ("performed_via_github_app", "x"), ("created_at", None),
+                             ("created_at", 5), ("updated_at", None)):
+            for line, want in (('REVOKE-V1 {"job": "job1"}', "UNTRUSTED_REVOCATION_OR_HALT"), ("AUTH-V1 " + json.dumps(
+                    {"job": JOB, "head_sha": HEAD, "expires_at": NOW + 400}), "NOT_AUTHORIZED")):
+                self.assertEqual(ev([dict(cm(1, line), **{field: value})]), want, (field, value, line))
 
     def test_unreadable_inputs_deny(self):
         for args in ((None, JOB, HEAD, NOW), ([], "", HEAD, NOW), ([], JOB, "xyz", NOW), ([], JOB, HEAD, True), ([], JOB, HEAD, "9"),

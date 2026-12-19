@@ -73,6 +73,7 @@ def entry_hash(prev, gen, kind, job, key, cents, session):
 
 class LocalWitness:
     """Mock independent append-only monotonic witness: one file of `gen hash` lines. Appends must be exactly head+1."""
+    MOCK = True   # local mock only: the one kind of witness that may run a Coordinator without an authority
 
     def __init__(self, path):
         self.path = path
@@ -134,6 +135,10 @@ class Coordinator:
         authorization is CURRENT right now, else a code. It is called live before any reservation and again immediately
         before the effect starts; a code (or any error) denies, and at the effect boundary it is a sticky halt."""
         self.authority = authority
+        if authority is not None and not callable(authority):
+            raise Denied("AUTHORITY_NOT_CALLABLE")
+        if authority is None and getattr(witness, "MOCK", False) is not True:
+            raise Denied("AUTHORITY_REQUIRED")         # a real witness never runs without a live authority check
         self.path, self.witness, self.limits, self.crash_at = ledger_path, witness, limits, crash_at
         self._session = _session  # None until start() verifies; a worker() inherits its run's session
         self.db = sqlite3.connect(ledger_path, timeout=10, isolation_level=None)
@@ -149,7 +154,7 @@ class Coordinator:
     # -- helpers ---------------------------------------------------------------------------------------------------
     def _authority_code(self, job):
         if self.authority is None:
-            return None
+            return None if getattr(self.witness, "MOCK", False) is True else "REQUIRED"   # defence in depth if state was changed
         try:
             code = self.authority(job)
         except Exception:  # noqa: BLE001  (an unreadable or failing authority is a denial, never a pass)
