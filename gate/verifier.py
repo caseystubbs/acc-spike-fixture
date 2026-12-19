@@ -24,14 +24,9 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 PATH = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$")
 SPIKE = ".github/workflows/spike.yml"
-INTAKE = ".github/workflows/acc-intake.yml"
 CLASSES = ("RETIRE_SPIKE", "STACK")
 PR_KEYS = frozenset({"number", "state", "draft", "merged", "title", "body", "base_ref", "base_sha", "head_sha", "head_repo"})
 FILE_KEYS = frozenset({"filename", "status"})
-BANNED_WORKFLOW = re.compile(
-    r"secrets\.|^\+\s*environment\s*:|pull_request_target|workflow_run|workflow_dispatch|^\+\s*schedule\s*:|write-all|read-all",
-    re.M)
-WRITE = re.compile(r"^\+\s*([A-Za-z-]+)\s*:\s*write\s*$", re.M)
 BLOCKED_PREREQUISITES = ("independent_receipt_source", "durable_pre_effect_witness", "enforced_current_authorization")
 
 
@@ -127,8 +122,22 @@ def _check_pr(pr, number):
     return pr["base_sha"], pr["head_sha"]
 
 
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+HEADER = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+INDEX = re.compile(r"^index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: (\d{6}))?$")
+UNSUPPORTED_META = re.compile(
+    r"^(rename|copy|old mode|new mode|similarity|dissimilarity|Binary files|GIT binary patch|literal|delta)")
+ZEROS = re.compile(r"^0+$")
+MODES = ("100644", "100755")
+
+
+def _path_ok(path):
+    parts = path.split("/")
+    return bool(PATH.match(path)) and all(p not in ("", ".", "..") and p.lower() != ".git" for p in parts)
+
+
 def parse_diff(raw):
-    """Return {path: (status, added_text)} from a plain git diff; anything ambiguous is denied."""
+    """Return {path: status} from a strict, complete, plain git diff. Unsupported or incomplete forms are denied."""
     if not isinstance(raw, bytes) or not raw:
         raise Deny("DIFF_MALFORMED")
     if len(raw) > MAX_DIFF_BYTES:
@@ -137,33 +146,86 @@ def parse_diff(raw):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Deny("DIFF_MALFORMED")
-    if "\x00" in text or "\r" in text or not text.startswith("diff --git "):
+    if "\x00" in text or "\r" in text or not text.startswith("diff --git ") or not text.endswith("\n"):
         raise Deny("DIFF_MALFORMED")
-    out = {}
-    for block in re.split(r"(?m)^(?=diff --git )", text):
-        if not block:
-            continue
-        lines = block.split("\n")
-        m = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", lines[0])
-        if not m or m.group(1) != m.group(2) or not PATH.match(m.group(1)) or ".." in m.group(1).split("/"):
-            raise Deny("DIFF_MALFORMED")
+    lines = text[:-1].split("\n")
+    out, i, n = {}, 0, len(lines)
+
+    def need(cond, code="DIFF_MALFORMED"):
+        if not cond:
+            raise Deny(code)
+
+    while i < n:
+        m = HEADER.match(lines[i])
+        need(m and m.group(1) == m.group(2) and _path_ok(m.group(1)))
         path = m.group(1)
-        head = [ln for ln in lines[1:] if not ln.startswith(("+", "-", " ", "@@")) and ln != ""]
-        if any(re.match(r"(rename|copy|old mode|new mode|similarity|dissimilarity|Binary files|GIT binary patch)", ln)
-               for ln in head):
+        need(path not in out, "DIFF_AMBIGUOUS")
+        i += 1
+        # Extended headers: exactly one mode line, then one index line, nothing else.
+        need(i < n, "DIFF_INCOMPLETE")
+        if UNSUPPORTED_META.match(lines[i]):
             raise Deny("DIFF_AMBIGUOUS")
-        if path in out:
-            raise Deny("DIFF_AMBIGUOUS")
-        if any(ln.startswith("new file mode") for ln in head):
-            status = "added"
-        elif any(ln.startswith("deleted file mode") for ln in head):
-            status = "removed"
+        mode = re.match(r"^(new|deleted) file mode (\d{6})$", lines[i])
+        if mode:
+            status = "added" if mode.group(1) == "new" else "removed"
+            need(mode.group(2) in MODES, "DIFF_UNSUPPORTED_MODE")  # symlink 120000, gitlink 160000, others
+            i += 1
         else:
             status = "modified"
-        added = "\n".join(ln for ln in lines[1:] if ln.startswith("+") and not ln.startswith("+++"))
-        out[path] = (status, added)
-        if len(out) > MAX_FILES:
-            raise Deny("TOO_MANY_FILES")
+        need(i < n, "DIFF_INCOMPLETE")
+        if UNSUPPORTED_META.match(lines[i]):
+            raise Deny("DIFF_AMBIGUOUS")
+        idx = INDEX.match(lines[i])
+        need(idx)
+        old_zero, new_zero = bool(ZEROS.match(idx.group(1))), bool(ZEROS.match(idx.group(2)))
+        if status == "added":
+            need(old_zero and not new_zero and idx.group(3) is None)
+        elif status == "removed":
+            need(new_zero and not old_zero and idx.group(3) is None)
+        else:
+            need(not old_zero and not new_zero)
+            need(idx.group(3) in MODES, "DIFF_UNSUPPORTED_MODE")
+        i += 1
+        need(i + 1 < n, "DIFF_INCOMPLETE")
+        old_name = "/dev/null" if status == "added" else "a/" + path
+        new_name = "/dev/null" if status == "removed" else "b/" + path
+        need(lines[i] == "--- " + old_name and lines[i + 1] == "+++ " + new_name)
+        i += 2
+        hunks = 0
+        while i < n and lines[i].startswith("@@"):
+            h = HUNK.match(lines[i])
+            need(h)
+            os_, oc, ns, nc = int(h.group(1)), int(h.group(2) or 1), int(h.group(3)), int(h.group(4) or 1)
+            if status == "added":
+                need(os_ == 0 and oc == 0 and ns == 1 and nc >= 1 and hunks == 0)
+            elif status == "removed":
+                need(os_ == 1 and oc >= 1 and ns == 0 and nc == 0 and hunks == 0)
+            else:
+                need(oc + nc > 0)
+            i += 1
+            while oc > 0 or nc > 0:
+                need(i < n, "DIFF_INCOMPLETE")  # truncated patch
+                ln = lines[i]
+                if ln.startswith("+"):
+                    need(nc > 0 and status != "removed")
+                    nc -= 1
+                elif ln.startswith("-"):
+                    need(oc > 0 and status != "added")
+                    oc -= 1
+                elif ln.startswith(" "):
+                    need(oc > 0 and nc > 0 and status == "modified")
+                    oc -= 1
+                    nc -= 1
+                else:
+                    raise Deny("DIFF_MALFORMED")
+                i += 1
+                if i < n and lines[i] == "\\ No newline at end of file":
+                    i += 1
+            hunks += 1
+        need(hunks >= 1, "DIFF_INCOMPLETE")
+        need(i >= n or lines[i].startswith("diff --git "))  # nothing stray between or after blocks
+        out[path] = status
+        need(len(out) <= MAX_FILES, "TOO_MANY_FILES")
     return out
 
 
@@ -177,26 +239,26 @@ def _check_files(api_files, parsed):
         listed.append((f["filename"], f["status"]))
     if len(set(p for p, _ in listed)) != len(listed):
         raise Deny("FILES_AMBIGUOUS")
-    if sorted(listed) != sorted((p, v[0]) for p, v in parsed.items()):
+    if sorted(listed) != sorted(parsed.items()):
         raise Deny("FILES_MISMATCH")
     return tuple(sorted(listed))
 
 
 def derive_class(parsed):
-    """Independent of any receipt, PR text or API label. Unexpected files make it None (denied)."""
+    """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
+
+    Workflow additions or changes are denied outright: no content scan is trusted to judge YAML. They can be permitted only
+    later, by exact bytes of a separately reviewed immutable template whose hash is trusted outside receipt and candidate."""
     paths = set(parsed)
-    if paths == {SPIKE} and parsed[SPIKE][0] == "removed":
+    if paths == {SPIKE} and parsed[SPIKE] == "removed":
         return "RETIRE_SPIKE"
+    if any(p.startswith(".github/") for p in paths):
+        raise Deny("WORKFLOW_PROHIBITED")
     if not paths:
         return None
-    for p, (status, added) in parsed.items():
-        if status != "added":
-            return None
-        if p == INTAKE:
-            if BANNED_WORKFLOW.search(added) or any(w != "issues" for w in WRITE.findall(added)):
-                raise Deny("WORKFLOW_PROHIBITED")
-        elif not (p.startswith("acc/") or p.startswith("tests/")):
-            return None  # includes spike/**, gate/**, any other workflow, and anything at the root
+    for p, status in parsed.items():
+        if status != "added" or not (p.startswith("acc/") or p.startswith("tests/")):
+            return None  # includes spike/**, gate/**, and anything at the root
     return "STACK"
 
 

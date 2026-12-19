@@ -23,11 +23,24 @@ def del_file(path):
 
 
 def mod_file(path):
-    return f"diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+y\n"
+    return f"diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+y\n"
 
 
 SPIKE_DIFF = del_file(v.SPIKE).encode()
 STACK_DIFF = (new_file("acc/new.py") + new_file("tests/test_new.py")).encode()
+INTAKE_PATH = ".github/workflows/acc-intake.yml"
+
+
+def v_path():
+    return INTAKE_PATH
+
+
+def workflow_diff(path, content_lines):
+    n = len(content_lines)
+    head = f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{n} @@\n"
+    return head + "".join("+" + ln + "\n" for ln in content_lines)
+
+
 GOOD_WF = "name: x\non:\n  issues:\n    types: [opened]\npermissions:\n  contents: read\n  issues: write\n"
 
 
@@ -101,13 +114,12 @@ class Positive(unittest.TestCase):
         d = v.verify_bootstrap(t, r, 13)
         self.assertEqual((d.allowed, d.cls), (True, "STACK"))
 
-    def test_stack_with_clean_intake_workflow(self):
-        wf = "diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n".format(p=v.INTAKE)
-        wf += "".join("+" + ln + "\n" for ln in GOOD_WF.splitlines())
-        diff = (new_file("acc/a.py") + wf).encode()
-        files = [{"filename": "acc/a.py", "status": "added"}, {"filename": v.INTAKE, "status": "added"}]
+    def test_even_a_clean_intake_workflow_is_denied_until_a_trusted_template_exists(self):
+        diff = (new_file("acc/a.py") + workflow_diff(v_path(), GOOD_WF.splitlines())).encode()
+        files = [{"filename": "acc/a.py", "status": "added"}, {"filename": v_path(), "status": "added"}]
         t, r = stack_setup(diff, files)
-        self.assertTrue(v.verify_bootstrap(t, r, 13).allowed)
+        d = v.verify_bootstrap(t, r, 13)
+        self.assertEqual((d.allowed, d.code), (False, "WORKFLOW_PROHIBITED"))
 
     def test_every_decision_is_inert_and_says_so(self):
         t, r = spike_setup()
@@ -225,14 +237,11 @@ class Candidate(unittest.TestCase):
 
     def test_unexpected_files(self):
         cases = {
-            "spike_and_extra": (del_file(v.SPIKE) + new_file("acc/a.py"), [(v.SPIKE, "removed"), ("acc/a.py", "added")]),
-            "other_workflow": (new_file(".github/workflows/evil.yml", "on: push"), [(".github/workflows/evil.yml", "added")]),
             "modify_existing": (mod_file("acc/broker.py"), [("acc/broker.py", "modified")]),
             "delete_other": (del_file("acc/broker.py"), [("acc/broker.py", "removed")]),
             "spike_dir": (new_file("spike/a.py"), [("spike/a.py", "added")]),
             "gate_dir_cannot_self_approve": (new_file("gate/verifier.py"), [("gate/verifier.py", "added")]),
             "root_file": (new_file("setup.py"), [("setup.py", "added")]),
-            "delete_other_workflow": (del_file(".github/workflows/acc-intake.yml"), [(".github/workflows/acc-intake.yml", "removed")]),
         }
         for name, (diff, files) in cases.items():
             with self.subTest(name):
@@ -241,18 +250,29 @@ class Candidate(unittest.TestCase):
                 r = receipts(make_receipt(12, "STACK", diff, files))
                 self.assertEqual(v.verify_bootstrap(t, r, 12).code, "UNEXPECTED_FILES")
 
-    def test_prohibited_workflow_changes(self):
-        bad_lines = ["secrets.TOKEN", "environment: prod", "on: pull_request_target", "on: workflow_run",
-                     "on: workflow_dispatch", "schedule:", "contents: write", "pull-requests: write", "permissions: write-all",
-                     "permissions: read-all"]
-        for line in bad_lines:
-            with self.subTest(line):
-                wf = ("diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n+{l}\n"
-                      ).format(p=v.INTAKE, l=line).encode()
-                files = [{"filename": v.INTAKE, "status": "added"}]
-                t = MockTransport(wf, files)
-                r = receipts(make_receipt(12, "STACK", wf, [(v.INTAKE, "added")]))
-                self.assertEqual(v.verify_bootstrap(t, r, 12).code, "WORKFLOW_PROHIBITED")
+    def test_workflow_changes_are_denied_outright(self):
+        bad = ["secrets.TOKEN", "secrets['TOKEN']", 'secrets["TOKEN"]', "environment: prod", "on: pull_request_target",
+               "on: workflow_run", "on: workflow_dispatch", "schedule:", "contents: write", "permissions: {contents: write}",
+               "permissions: { contents : write }", "  contents: write # inline comment", "permissions: write-all",
+               "permissions: read-all", "name: harmless", "on: push"]
+        for line in bad:
+            for path in (INTAKE_PATH, ".github/workflows/evil.yml"):
+                with self.subTest(line=line, path=path):
+                    wf = workflow_diff(path, [line]).encode()
+                    t = MockTransport(wf, [{"filename": path, "status": "added"}])
+                    r = receipts(make_receipt(12, "STACK", wf, [(path, "added")]))
+                    self.assertEqual(v.verify_bootstrap(t, r, 12).code, "WORKFLOW_PROHIBITED")
+        # a modified or deleted workflow, or one mixed with a valid spike deletion, is also denied
+        for diff, files in ((mod_file(INTAKE_PATH), [(INTAKE_PATH, "modified")]),
+                            (del_file(INTAKE_PATH), [(INTAKE_PATH, "removed")]),
+                            (del_file(v.SPIKE) + new_file("acc/a.py"), [(v.SPIKE, "removed"), ("acc/a.py", "added")])):
+            with self.subTest(files=files):
+                diff = diff.encode()
+                t = MockTransport(diff, [{"filename": p, "status": s_} for p, s_ in files])
+                r = receipts(make_receipt(12, "STACK", diff, files))
+                code = v.verify_bootstrap(t, r, 12).code
+                self.assertIn(code, ("WORKFLOW_PROHIBITED", "UNEXPECTED_FILES"))
+                self.assertNotEqual(code, "OFFLINE_RECEIPT_MATCH")
 
     def test_malformed_ambiguous_and_oversize_diffs(self):
         cases = {
@@ -263,6 +283,37 @@ class Candidate(unittest.TestCase):
             "crlf": (SPIKE_DIFF.replace(b"\n", b"\r\n"), "DIFF_MALFORMED"),
             "bad_utf8": (SPIKE_DIFF + b"\xff", "DIFF_MALFORMED"),
             "path_traversal": (new_file("acc/../x.py").encode(), "DIFF_MALFORMED"),
+            "dot_git_component": (new_file("acc/.git/x.py").encode(), "DIFF_MALFORMED"),
+            "double_slash": (new_file("acc//x.py").encode(), "DIFF_MALFORMED"),
+            "quoted_path": (b'diff --git "a/acc/x y.py" "b/acc/x y.py"\n', "DIFF_MALFORMED"),
+            "truncated_spike_deletion": (b"diff --git a/.github/workflows/spike.yml b/.github/workflows/spike.yml\ndeleted file mode 100644\n", "DIFF_INCOMPLETE"),
+            "header_only": (b"diff --git a/.github/workflows/spike.yml b/.github/workflows/spike.yml\n", "DIFF_INCOMPLETE"),
+            "no_hunk": (b"diff --git a/.github/workflows/spike.yml b/.github/workflows/spike.yml\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/.github/workflows/spike.yml\n+++ /dev/null\n", "DIFF_INCOMPLETE"),
+            "hunk_missing_lines": (SPIKE_DIFF.replace(b"@@ -1 +0,0 @@\n-x\n", b"@@ -1,3 +0,0 @@\n-x\n"), "DIFF_INCOMPLETE"),
+            "hunk_extra_lines": (SPIKE_DIFF + b"-y\n", "DIFF_MALFORMED"),
+            "added_count_too_many": (new_file("acc/a.py").replace("+1 @@", "+1,2 @@").encode(), "DIFF_INCOMPLETE"),
+            "added_extra_line": ((new_file("acc/a.py") + "+extra\n").encode(), "DIFF_MALFORMED"),
+            "no_trailing_newline": (SPIKE_DIFF[:-1], "DIFF_MALFORMED"),
+            "symlink_mode": (new_file("acc/a.py").replace("100644", "120000").encode(), "DIFF_UNSUPPORTED_MODE"),
+            "gitlink_mode": (new_file("acc/a.py").replace("100644", "160000").encode(), "DIFF_UNSUPPORTED_MODE"),
+            "deleted_symlink": (SPIKE_DIFF.replace(b"100644", b"120000"), "DIFF_UNSUPPORTED_MODE"),
+            "bad_index": (new_file("acc/a.py").replace("0000000..1111111", "xyz").encode(), "DIFF_MALFORMED"),
+            "index_wrong_direction": (new_file("acc/a.py").replace("0000000..1111111", "1111111..0000000").encode(), "DIFF_MALFORMED"),
+            "deleted_with_nonzero_new": (SPIKE_DIFF.replace(b"1111111..0000000", b"1111111..2222222"), "DIFF_MALFORMED"),
+            "conflicting_mode_lines": (SPIKE_DIFF.replace(b"deleted file mode 100644\n", b"deleted file mode 100644\nnew file mode 100644\n"), "DIFF_MALFORMED"),
+            "unexpected_metadata": (SPIKE_DIFF.replace(b"index ", b"extra header\nindex "), "DIFF_MALFORMED"),
+            "missing_minus_header": (SPIKE_DIFF.replace(b"--- a/.github/workflows/spike.yml\n", b""), "DIFF_MALFORMED"),
+            "wrong_plus_header": (SPIKE_DIFF.replace(b"+++ /dev/null", b"+++ b/other"), "DIFF_MALFORMED"),
+            "wrong_old_name": (SPIKE_DIFF.replace(b"--- a/.github", b"--- a/other/.github"), "DIFF_MALFORMED"),
+            "added_hunk_old_nonzero": (new_file("acc/a.py").replace("-0,0", "-1,0").encode(), "DIFF_MALFORMED"),
+            "removed_hunk_new_nonzero": (SPIKE_DIFF.replace(b"+0,0", b"+1,1"), "DIFF_MALFORMED"),
+            "bad_hunk_header": (SPIKE_DIFF.replace(b"@@ -1 +0,0 @@", b"@@ nonsense @@"), "DIFF_MALFORMED"),
+            "stray_line_between_blocks": ((new_file("acc/a.py") + "junk\n" + new_file("acc/b.py")).encode(), "DIFF_MALFORMED"),
+            "stray_line_after": (SPIKE_DIFF + b"junk\n", "DIFF_MALFORMED"),
+            "empty_file_no_hunk": (b"diff --git a/acc/e.py b/acc/e.py\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/acc/e.py\n", "DIFF_INCOMPLETE"),
+            "similarity": (b"diff --git a/acc/a.py b/acc/a.py\nsimilarity index 90%\n", "DIFF_AMBIGUOUS"),
+            "context_in_added": (new_file("acc/a.py").replace("+x = 1", " x = 1").encode(), "DIFF_MALFORMED"),
+            "blank_line_in_hunk": (new_file("acc/a.py").replace("+x = 1", "").encode(), "DIFF_MALFORMED"),
             "rename": (b"diff --git a/acc/a.py b/acc/a.py\nrename from acc/b.py\nrename to acc/a.py\n", "DIFF_AMBIGUOUS"),
             "binary": (b"diff --git a/acc/a.py b/acc/a.py\nnew file mode 100644\nGIT binary patch\n", "DIFF_AMBIGUOUS"),
             "mode_change": (b"diff --git a/acc/a.py b/acc/a.py\nold mode 100644\nnew mode 100755\n", "DIFF_AMBIGUOUS"),
@@ -275,6 +326,13 @@ class Candidate(unittest.TestCase):
                 t = MockTransport(diff, SPIKE_FILES)
                 r = receipts(make_receipt(12, "RETIRE_SPIKE", SPIKE_DIFF, [(v.SPIKE, "removed")]))
                 self.assertEqual(v.verify_bootstrap(t, r, 12).code, code)
+
+    def test_truncated_spike_deletion_is_denied_even_when_the_receipt_matches_it(self):
+        trunc = (b"diff --git a/.github/workflows/spike.yml b/.github/workflows/spike.yml\ndeleted file mode 100644\n")
+        t = MockTransport(trunc, SPIKE_FILES)
+        r = receipts(make_receipt(12, "RETIRE_SPIKE", trunc, [(v.SPIKE, "removed")]))
+        d = v.verify_bootstrap(t, r, 12)
+        self.assertEqual((d.allowed, d.code), (False, "DIFF_INCOMPLETE"))
 
     def test_too_many_files(self):
         diff = "".join(new_file(f"acc/f{i}.py") for i in range(v.MAX_FILES + 1)).encode()
