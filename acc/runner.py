@@ -1,0 +1,346 @@
+"""P1E (offline): bounded, serialized job runner joining the reviewed components over mocked transports.
+
+One job moves through DEVELOP -> COLLECT -> REVIEW (-> REVISE -> COLLECT -> REVIEW ...) -> AUTHORIZE -> WRITE -> GATE -> REPORT.
+After every step the checkpoint is saved to the durable store, so a restarted process resumes from the last checkpoint.
+Every external, possibly paid action is preceded by one atomic store record that also reserves its cost; an attempt that
+was in flight when a process died is AMBIGUOUS and is never repeated: the job stops for a human, or, for the git write and
+the gate check, is reconciled by READING the remote exactly once. The clock is injected (trusted); stop conditions
+(cancellation, job deadline, lease, budget, revisions) are checked at every boundary and no new action starts after one.
+Nothing here holds a credential, calls a network or merges. Errors are fixed codes; no untrusted text is echoed.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import datetime, timezone
+from types import MappingProxyType
+
+from . import agent, broker, events, review
+from .agent import AdapterDenied
+from .store import DurableLedger, Store
+
+MAX_STEPS = 60
+_SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_STATE = {"DONE": "COMPLETED", "FAILED": "FAILED", "CANCELLED": "CANCELLED", "NEEDS_HUMAN": "NEEDS_HUMAN",
+          "PAUSED": "PAUSED", "EXPIRED": "FAILED"}
+_STOPS = {"JOB_CANCELLED": "CANCELLED", "JOB_EXPIRED": "EXPIRED", "BUDGET_EXHAUSTED": "PAUSED", "UNKNOWN_COST": "PAUSED",
+          "BAD_COST": "PAUSED"}
+_LOST = frozenset({"LEASE_LOST", "LEASE_EXPIRED", "JOB_FINISHED", "CLOCK_REGRESSED", "BAD_CLOCK"})
+
+
+class _Lost(Exception):
+    """This process may no longer record anything for the job (lease lost or clock untrusted): stop without writing."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _cand_to_j(c):
+    return {**c, "patch": c["patch"].decode("utf-8")}
+
+
+def _cand_from_j(j):
+    return {**j, "patch": j["patch"].encode("utf-8")}
+
+
+def _state_to_j(s):
+    return {"job_id": s.job_id, "review_budget_cents": s.review_budget_cents, "spent_cents": s.spent_cents,
+            "reviews": s.reviews, "revisions_used": s.revisions_used, "blocked": s.blocked,
+            "seen": sorted([list(x) for x in s.seen]), "requests": sorted(s.requests), "status": s.status,
+            "approved_candidate": s.approved_candidate, "receipt": dict(s.receipt) if s.receipt is not None else None}
+
+
+def _state_from_j(j):
+    return review.ReviewState(j["job_id"], j["review_budget_cents"], j["spent_cents"], j["reviews"], j["revisions_used"],
+                              j["blocked"], frozenset(tuple(x) for x in j["seen"]), frozenset(j["requests"]), j["status"],
+                              j["approved_candidate"], MappingProxyType(dict(j["receipt"])) if j["receipt"] else None)
+
+
+def _rid(job_id, what, n=0):
+    return hashlib.sha256(f"{job_id}|{what}|{n}".encode()).hexdigest()[:16]
+
+
+class Runner:
+    def __init__(self, store: Store, ledger: DurableLedger, clock, pol, *, owner, dev, api, sandbox, reviewer, remote,
+                 checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10):
+        self.store, self.ledger, self.clock, self.pol, self.owner = store, ledger, clock, pol, owner
+        self.dev, self.api, self.sandbox, self.reviewer, self.poster = dev, api, sandbox, reviewer, poster
+        self.broker = broker.Broker(ledger, remote)
+        self.gate = broker.Gate(ledger, remote, checks, gate_app)
+        self._reader = broker._Restricted(remote, broker.READER_OPS)
+        self.reserves = {"develop": dev_reserve, "revise": revise_reserve, "review": review_reserve}
+
+    # -- entry points --------------------------------------------------------------------------------------------------
+
+    def start(self, job, job_id, idem_key):
+        """Claim the job (atomic, once per job and idempotency key) and run it. A repeated START is denied."""
+        now = self.clock.now()
+        try:
+            lease = self.store.claim(job_id, idem_key, self.owner, now,
+                                     timeout_seconds=min(job.timeout_minutes, self.pol.max_timeout_minutes) * 60,
+                                     budget_cents=min(job.budget_cents, self.pol.max_budget_cents))
+        except AdapterDenied as d:
+            return {"outcome": "DENIED", "code": d.code}
+        return self._drive(lease, job, job_id)
+
+    def resume(self, job, job_id):
+        """After a crash or a stalled process: take the job over once its lease has run out and continue from the checkpoint."""
+        try:
+            lease = self.store.acquire(job_id, self.owner, self.clock.now())
+        except AdapterDenied as d:
+            return {"outcome": "DENIED", "code": d.code}
+        return self._drive(lease, job, job_id)
+
+    def cancel(self, job_id):
+        self.store.cancel(job_id)
+
+    # -- the loop ------------------------------------------------------------------------------------------------------
+
+    def _drive(self, lease, job, job_id):
+        try:
+            for _ in range(MAX_STEPS):
+                code = self.store.check(lease, self.clock.now())
+                if code:
+                    raise AdapterDenied(code)
+                d = self.store.job(job_id)["data"]
+                try:
+                    res = getattr(self, "_step_" + d.get("step", "DEVELOP").lower())(lease, job, job_id, d)
+                except AdapterDenied:
+                    raise
+                except Exception:  # noqa: BLE001  anything unforeseen: stop for a human, echo nothing
+                    res = ("NEEDS_HUMAN", "RUNNER_ERROR")
+                if res:
+                    return self._finish(lease, job_id, *res)
+            return self._finish(lease, job_id, "PAUSED", "STEP_LIMIT")
+        except AdapterDenied as d:
+            if d.code in _LOST:
+                return {"outcome": "STOPPED", "code": d.code}
+            try:
+                return self._finish(lease, job_id, _STOPS.get(d.code, "FAILED"), d.code)
+            except AdapterDenied as e2:
+                return {"outcome": "STOPPED", "code": e2.code}
+
+    def _save(self, lease, d, **upd):
+        d.update(upd)
+        self.store.checkpoint(lease, self.clock.now(), d)
+
+    def _existing(self, job_id, kind, key):
+        """None if never attempted; the stored result if DONE; raises a stop for any unfinished attempt (no replay)."""
+        a = self.store.get_attempt(job_id, kind, key)
+        if a is None:
+            return None
+        if a["state"] != "DONE":
+            raise _Unfinished()
+        return a["result"]
+
+    # -- steps ---------------------------------------------------------------------------------------------------------
+
+    def _step_develop(self, lease, job, job_id, d):
+        try:
+            prior = self._existing(job_id, "develop", "1")
+        except _Unfinished:
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
+        if prior is None:
+            self.store.attempt(lease, self.clock.now(), "develop", "1", provider="anthropic", cents=self.reserves["develop"])
+            try:
+                got = self.dev.start(job_id, job)
+                sid = got.get("session_id")
+                if not (type(sid) is str and _SESSION.fullmatch(sid)):
+                    raise ValueError("session")
+            except Exception:  # noqa: BLE001
+                self.store.mark_ambiguous(lease, self.clock.now(), "develop", "1")
+                return ("NEEDS_HUMAN", "DEVELOP_AMBIGUOUS")
+            fin = self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"session_id": sid},
+                                            actual_cents=got.get("cost_cents"))
+            self._save(lease, d, step="COLLECT", session_id=sid)
+            return self._cost_stop(fin)
+        self._save(lease, d, step="COLLECT", session_id=prior["session_id"])
+        return None
+
+    @staticmethod
+    def _cost_stop(fin):
+        if fin["unknown_cost"]:
+            return ("PAUSED", "COST_UNKNOWN")  # the whole reservation stays counted; nothing more is started
+        if fin["overrun"]:
+            return ("PAUSED", "COST_OVER_RESERVE")
+        return None
+
+    def _step_collect(self, lease, job, job_id, d):
+        cand = agent.collect_artifacts(self.api, job, self.pol, d["session_id"])  # read-only, bounded, verified
+        upd = {"step": "REVIEW", "candidate": _cand_to_j(cand)}
+        if "review" not in d:
+            upd.update(review=_state_to_j(review.new_state(job_id, min(job.budget_cents, 300))), round=0, revisions=0)
+        self._save(lease, d, **upd)
+
+    def _step_review(self, lease, job, job_id, d):
+        cand, st, n = _cand_from_j(d["candidate"]), _state_from_j(d["review"]), d["round"] + 1
+        try:
+            prior = self._existing(job_id, "review", str(n))
+        except _Unfinished:
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
+        if prior is None:
+            self.store.attempt(lease, self.clock.now(), "review", str(n), provider="openai", cents=self.reserves["review"])
+            try:
+                new, out = review.review_candidate(st, job, self.pol, cand, self.sandbox, self.reviewer,
+                                                   request_id=_rid(job_id, "review", n),
+                                                   reserve_cents=min(self.reserves["review"], st.review_budget_cents))
+            except Exception:  # noqa: BLE001
+                self.store.mark_ambiguous(lease, self.clock.now(), "review", str(n))
+                return ("NEEDS_HUMAN", "REVIEW_AMBIGUOUS")
+            prior = {"state": _state_to_j(new), "outcome": out["outcome"], "code": out["code"],
+                     "findings": out["blocking_findings"], "approval": out.get("approval")}
+            if out["code"] in ("REVIEWER_FAILED", "COST_UNREPORTED"):  # the reviewer call may have been billed: cost unknown
+                self.store.mark_ambiguous(lease, self.clock.now(), "review", str(n))
+                self._save(lease, d, review=prior["state"], round=n)
+                return ("PAUSED", out["code"])
+            fin = self.store.finish_attempt(lease, self.clock.now(), "review", str(n), result=prior,
+                                            actual_cents=new.spent_cents - st.spent_cents)
+            stop = self._cost_stop(fin)
+        else:
+            stop = None
+        outcome, code = prior["outcome"], prior["code"]
+        nxt = {"APPROVED": "AUTHORIZE", "REVISE": "REVISE", "BLOCKED": "REVIEW"}.get(outcome)
+        self._save(lease, d, review=prior["state"], round=n, findings=prior["findings"], approval=prior["approval"],
+                   step=nxt or d["step"])
+        if stop:
+            return stop
+        if nxt:
+            return None
+        if outcome == "REJECTED":
+            return ("FAILED", "REVIEW_REJECTED")
+        if outcome == "NEEDS_HUMAN":
+            return ("NEEDS_HUMAN", code or "REVIEW_ESCALATED")
+        return ("PAUSED", code or "REVIEW_STOPPED")
+
+    def _step_revise(self, lease, job, job_id, d):
+        k = d["revisions"] + 1
+        try:
+            prior = self._existing(job_id, "revise", str(k))
+        except _Unfinished:
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
+        stop = None
+        if prior is None:
+            self.store.attempt(lease, self.clock.now(), "revise", str(k), provider="anthropic", cents=self.reserves["revise"])
+            try:
+                got = self.dev.revise(d["session_id"], d["findings"])
+                cost = got.get("cost_cents")
+            except Exception:  # noqa: BLE001
+                self.store.mark_ambiguous(lease, self.clock.now(), "revise", str(k))
+                return ("NEEDS_HUMAN", "REVISE_AMBIGUOUS")
+            stop = self._cost_stop(self.store.finish_attempt(lease, self.clock.now(), "revise", str(k),
+                                                             result={"revision": k}, actual_cents=cost))
+        self._save(lease, d, step="COLLECT", revisions=k)
+        return stop
+
+    def _step_authorize(self, lease, job, job_id, d):
+        cand, st = _cand_from_j(d["candidate"]), _state_from_j(d["review"])
+        e = self.ledger.live_for_job(job_id)  # a crash after issue and before the checkpoint resumes the same authorization
+        if e is not None:
+            auth = e["auth"]
+        else:
+            now = self.clock.now()
+            ev = review.gather_evidence(self.sandbox, job, self.pol, cand, _rid(job_id, "evidence"))
+            ttl = min(broker.MAX_TTL_SECONDS, self.store.job(job_id)["deadline"] - now)
+            if ttl < 1:
+                return ("EXPIRED", "JOB_EXPIRED")
+            auth = broker.authorize(self.ledger, job, self.pol, job_id=job_id, contract_sha256=job.sha256(), candidate=cand,
+                                    evidence=ev, approval=d["approval"], review_state=st, now=now, ttl_seconds=ttl)
+        self._save(lease, d, step="WRITE", auth=auth)
+
+    def _rebuild_proof(self, a, e):
+        b, pr = self._reader.read_branch(a["repo"], a["head_branch"]), self._reader.find_pr(a["repo"], a["head_branch"])
+        proof = {"job_id": a["job_id"], "auth_id": a["auth_id"], "repo": a["repo"], "branch": a["head_branch"],
+                 "head_sha": b["head_sha"], "parent_sha": b["parent_sha"], "tree_sha256": b["tree_sha256"],
+                 "patch_sha256": a["patch_sha256"], "evidence_sha256": a["evidence_sha256"],
+                 "review_sha256": a["review_sha256"], "pr_number": pr["number"]}
+        return proof if broker._h(proof) == e["proof_sha256"] else None  # only what the ledger proved, byte for byte
+
+    def _step_write(self, lease, job, job_id, d):
+        a, cand = d["auth"], _cand_from_j(d["candidate"])
+        e = self.ledger.entry(a["auth_id"])
+        if e is None:
+            return ("FAILED", "UNKNOWN_AUTHORIZATION")
+        if e["state"] == "ISSUED":
+            out = self.broker.execute(a, job, self.pol, cand, self.clock.now())
+            e = self.ledger.entry(a["auth_id"])
+        elif e["state"] == "WRITTEN":
+            out = {"outcome": "WRITTEN", "proof": self._rebuild_proof(a, e)}
+            if out["proof"] is None:
+                return ("NEEDS_HUMAN", "PROOF_UNVERIFIED")
+        else:
+            out = {"outcome": e["state"], "code": "RECOVERED"}
+        if out["outcome"] == "AMBIGUOUS":
+            if e["reconciles"] != 0:
+                return ("NEEDS_HUMAN", "WRITE_UNRESOLVED")  # the one read-only reconciliation was already used
+            out = self.broker.reconcile(a, self.clock.now())
+            if out["outcome"] != "WRITTEN":
+                return ("NEEDS_HUMAN", out["code"] or "WRITE_UNRESOLVED")
+        if out["outcome"] == "WRITTEN":
+            self._save(lease, d, step="GATE", proof=out["proof"])
+            return None
+        if out["outcome"] == "WRITING":
+            return ("NEEDS_HUMAN", "WRITE_IN_FLIGHT")
+        return ("FAILED", out.get("code") or "WRITE_FAILED")
+
+    def _step_gate(self, lease, job, job_id, d):
+        a = d["auth"]
+        if "proof" not in d:
+            e = self.ledger.entry(a["auth_id"])
+            proof = self._rebuild_proof(a, e) if e and e["state"] == "WRITTEN" else None
+            if proof is None:
+                return ("NEEDS_HUMAN", "PROOF_UNVERIFIED")
+            self._save(lease, d, proof=proof)
+        proof, g = d["proof"], self.ledger.entry(a["auth_id"])["gate"]
+        if g == "PUBLISHED":
+            out = {"outcome": "PUBLISHED"}
+        elif g == "ATTEMPTED":  # a publish was started before: only a read-only look, never a second publish
+            out = self.gate.reconcile_gate(proof, self.clock.now())
+        else:
+            out = self.gate.publish(proof, self.clock.now())
+            if out["outcome"] == "AMBIGUOUS":
+                out = self.gate.reconcile_gate(proof, self.clock.now())
+        if out["outcome"] == "PUBLISHED":
+            self._save(lease, d, step="REPORT")
+            return None
+        if out["outcome"] == "DENIED" and g is None:
+            return ("FAILED", out["code"])
+        return ("NEEDS_HUMAN", out.get("code") or "GATE_UNRESOLVED")
+
+    def _step_report(self, lease, job, job_id, d):
+        return ("DONE", None)
+
+    # -- the final report ----------------------------------------------------------------------------------------------
+
+    def _finish(self, lease, job_id, state, code):
+        now = self.clock.now()
+        d = self.store.job(job_id)["data"]
+        spend = self.store.spend(job_id)
+        proof, cand = d.get("proof") or {}, d.get("candidate") or {}
+        data = {"outcome": state, "code": code, "step": d.get("step", "DEVELOP"), "spent_cents": spend["total_cents"],
+                "anthropic_cents": spend["by_provider"].get("anthropic", 0),
+                "openai_cents": spend["by_provider"].get("openai", 0), "review_rounds": d.get("round", 0),
+                "revisions": d.get("revisions", 0), "candidate_sha256": cand.get("patch_sha256"),
+                "head_sha": proof.get("head_sha"), "pr_number": proof.get("pr_number"), "gate_published": state == "DONE"}
+        text = events.render(events.build_event("FINAL_REPORT", job_id, 1, datetime.fromtimestamp(now, timezone.utc),
+                                                self.pol.version, state=_STATE[state], data=data))
+        delivery = "POSTED"
+        try:
+            self.store.attempt(lease, self.clock.now(), "report", "1", provider="none", cents=0, stop=False)
+            try:
+                self.poster.post(job_id, text)
+                self.store.finish_attempt(lease, self.clock.now(), "report", "1", result={"delivery": "POSTED"}, actual_cents=0)
+            except Exception:  # noqa: BLE001  it may or may not have posted: never post twice
+                self.store.mark_ambiguous(lease, self.clock.now(), "report", "1")
+                delivery = "UNCONFIRMED"
+        except AdapterDenied as x:
+            if x.code in _LOST:
+                raise
+            delivery = "UNCONFIRMED"  # already attempted once: the stored report stands, no second post
+        report = {**data, "delivery": delivery}
+        self.store.finish_job(lease, self.clock.now(), state, report)
+        return {"outcome": state, "code": code, "report": report, "comment": text}
+
+
+class _Unfinished(Exception):
+    pass
