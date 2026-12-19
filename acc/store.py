@@ -28,6 +28,7 @@ from .agent import AdapterDenied, _need
 LEASE_SECONDS = 120
 TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN", "PAUSED", "EXPIRED"})
 _JOB = re.compile(r"job-[0-9]{1,9}")
+_SHA64 = re.compile(r"[0-9a-f]{64}")
 _IDEM = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,23}")
 _SCHEMA = """
@@ -35,10 +36,10 @@ create table if not exists meta(key text primary key, value text not null);
 create table if not exists cancels(job_id text primary key);
 create table if not exists jobs(job_id text primary key, idem_key text not null unique, state text not null,
   owner text not null, epoch integer not null, lease_until integer not null, deadline integer not null,
-  budget integer not null, data text not null default '{}', report text);
+  budget integer not null, data text not null default '{}', report text, contract_sha256 text not null, halt text);
 create table if not exists attempts(job_id text not null, kind text not null, akey text not null, state text not null,
   provider text not null, reserved integer not null, actual integer, counted integer not null, result text,
-  epoch integer not null, primary key(job_id, kind, akey));
+  epoch integer not null, uncertain integer not null default 0, primary key(job_id, kind, akey));
 create table if not exists auths(auth_id text primary key, job_id text not null, auth text not null, hash text not null,
   state text not null, reconciles integer not null default 0, proof_sha256 text, branch_attempted integer not null default 0,
   pr_attempted integer not null default 0, gate text);
@@ -124,6 +125,8 @@ class Store:
         _need(r["state"] not in TERMINAL, "JOB_FINISHED")
         _need(now < r["lease_until"], "LEASE_EXPIRED")
         if stop:
+            if r["halt"]:  # a sticky stop (unknown or over-reserve cost, ambiguous paid call) outlives every restart
+                raise AdapterDenied(r["halt"])
             _need(db.execute("select 1 from cancels where job_id=?", (lease.job_id,)).fetchone() is None, "JOB_CANCELLED")
             _need(now < r["deadline"], "JOB_EXPIRED")
         db.execute("update jobs set lease_until=? where job_id=?", (now + LEASE_SECONDS, lease.job_id))
@@ -131,21 +134,23 @@ class Store:
 
     # -- jobs ----------------------------------------------------------------------------------------------------------
 
-    def claim(self, job_id, idem_key, owner, now, *, timeout_seconds, budget_cents) -> Lease:
+    def claim(self, job_id, idem_key, owner, now, *, contract_sha256, timeout_seconds, budget_cents) -> Lease:
         _need(type(job_id) is str and _JOB.fullmatch(job_id) and type(idem_key) is str and _IDEM.fullmatch(idem_key)
               and type(owner) is str and _IDEM.fullmatch(owner), "BAD_CLAIM")
         _need(_int(timeout_seconds) and timeout_seconds >= 1 and _int(budget_cents), "BAD_CLAIM")
+        _need(type(contract_sha256) is str and _SHA64.fullmatch(contract_sha256), "BAD_CLAIM")
         with self._tx() as db:
             self._tick(db, now)
             _need(db.execute("select 1 from cancels where job_id=?", (job_id,)).fetchone() is None, "JOB_CANCELLED")
             _need(db.execute("select 1 from jobs where job_id=? or idem_key=?", (job_id, idem_key)).fetchone() is None,
                   "DUPLICATE_START")
-            db.execute("insert into jobs(job_id, idem_key, state, owner, epoch, lease_until, deadline, budget) "
-                       "values(?,?,?,?,?,?,?,?)", (job_id, idem_key, "RUNNING", owner, 1, now + LEASE_SECONDS,
-                                                   now + timeout_seconds, min(budget_cents, self.limits.per_job_cents)))
+            db.execute("insert into jobs(job_id, idem_key, state, owner, epoch, lease_until, deadline, budget, contract_sha256) "
+                       "values(?,?,?,?,?,?,?,?,?)", (job_id, idem_key, "RUNNING", owner, 1, now + LEASE_SECONDS,
+                                                     now + timeout_seconds, min(budget_cents, self.limits.per_job_cents),
+                                                     contract_sha256))
         return Lease(job_id, owner, 1)
 
-    def acquire(self, job_id, owner, now) -> Lease:
+    def acquire(self, job_id, owner, now, contract_sha256) -> Lease:
         """Take over a job whose lease has run out (a crashed or stalled process). In-flight work becomes AMBIGUOUS."""
         _need(type(owner) is str and _IDEM.fullmatch(owner), "BAD_CLAIM")
         with self._tx() as db:
@@ -153,10 +158,14 @@ class Store:
             r = db.execute("select * from jobs where job_id=?", (job_id,)).fetchone()
             _need(r is not None, "UNKNOWN_JOB")
             _need(r["state"] not in TERMINAL, "JOB_FINISHED")
+            _need(r["contract_sha256"] == contract_sha256, "CONTRACT_MISMATCH")  # only the exact contract claimed may resume
             _need(now >= r["lease_until"], "LEASE_HELD")
             epoch = r["epoch"] + 1
             db.execute("update jobs set owner=?, epoch=?, lease_until=? where job_id=?",
                        (owner, epoch, now + LEASE_SECONDS, job_id))
+            if db.execute("select 1 from attempts where job_id=? and state='STARTED' and provider!='none'", (job_id,)).fetchone():
+                db.execute("update jobs set halt=coalesce(halt,'AMBIGUOUS_ATTEMPT') where job_id=?", (job_id,))
+                db.execute("update attempts set uncertain=1 where job_id=? and state='STARTED' and provider!='none'", (job_id,))
             db.execute("update attempts set state='AMBIGUOUS' where job_id=? and state='STARTED'", (job_id,))
             db.execute("update auths set state='AMBIGUOUS' where job_id=? and state='WRITING'", (job_id,))
         return Lease(job_id, owner, epoch)
@@ -213,6 +222,8 @@ class Store:
             _need(db.execute("select 1 from attempts where job_id=? and kind=? and akey=?",
                              (lease.job_id, kind, key)).fetchone() is None, "ATTEMPT_EXISTS")
             if cents:
+                _need(db.execute("select 1 from attempts where provider=? and uncertain=1", (provider,)).fetchone() is None,
+                      "COST_UNCERTAIN")  # a provider with an unresolved cost takes no new paid action, for any job
                 lim, buf = self.limits, self.limits.buffer_cents
 
                 def total(where, *args):
@@ -234,6 +245,10 @@ class Store:
             db.execute("update attempts set state='DONE', result=?, actual=?, counted=? where job_id=? and kind=? and akey=?",
                        (json.dumps(result, sort_keys=True), None if unknown else actual_cents,
                         a["reserved"] if unknown else actual_cents, lease.job_id, kind, key))
+            if unknown or actual_cents > a["reserved"]:  # the sticky stop is written in the same transaction as the cost
+                db.execute("update attempts set uncertain=1 where job_id=? and kind=? and akey=?", (lease.job_id, kind, key))
+                db.execute("update jobs set halt=coalesce(halt,?) where job_id=?",
+                           ("COST_UNKNOWN" if unknown else "COST_OVER_RESERVE", lease.job_id))
         return {"unknown_cost": unknown, "overrun": (not unknown) and actual_cents > a["reserved"]}
 
     def mark_ambiguous(self, lease, now, kind, key) -> None:
@@ -241,8 +256,11 @@ class Store:
         with self._tx() as db:
             self._tick(db, now)
             self._fence(db, lease, now, stop=False)
-            db.execute("update attempts set state='AMBIGUOUS' where job_id=? and kind=? and akey=? and state='STARTED'",
-                       (lease.job_id, kind, key))
+            n = db.execute("update attempts set state='AMBIGUOUS', uncertain=(provider!='none') "
+                           "where job_id=? and kind=? and akey=? and state='STARTED'", (lease.job_id, kind, key)).rowcount
+            if n and db.execute("select provider from attempts where job_id=? and kind=? and akey=?",
+                                (lease.job_id, kind, key)).fetchone()[0] != "none":
+                db.execute("update jobs set halt=coalesce(halt,'AMBIGUOUS_ATTEMPT') where job_id=?", (lease.job_id,))
 
     def get_attempt(self, job_id, kind, key):
         r = self._db.execute("select * from attempts where job_id=? and kind=? and akey=?", (job_id, kind, key)).fetchone()
@@ -258,11 +276,26 @@ class Store:
 # --- the broker's ledger, durable and atomic -------------------------------------------------------------------------
 
 class DurableLedger(broker.Ledger):
-    """Same contract as broker.Ledger, kept in the store. issue and consume are single atomic transactions, so two
-    processes can never both consume one authorization. Cancellation is the store's durable flag."""
+    """Same contract as broker.Ledger, kept in the store and FENCED. Every mutation runs in one transaction that checks the
+    bound lease (owner and epoch), the fresh trusted clock, the stop flags (cancellation, deadline, sticky halt) for any
+    transition that starts an effect, and that the state change is a legal compare-and-set. A process that lost its lease
+    can therefore neither issue, consume nor mark anything. Cancellation is the store's durable flag."""
+
+    _NEXT = {"ISSUED": {"ISSUED", "WRITING", "CANCELLED", "FAILED"}, "WRITING": {"WRITING", "AMBIGUOUS", "WRITTEN", "FAILED"},
+             "AMBIGUOUS": {"AMBIGUOUS", "WRITING", "WRITTEN", "FAILED"}, "WRITTEN": {"WRITTEN"}, "FAILED": set(), "CANCELLED": set()}
 
     def __init__(self, store: Store):
-        self._s = store
+        self._s, self._lease, self._clock = store, None, None
+
+    def bind(self, lease: Lease, clock) -> None:
+        self._lease, self._clock = lease, clock
+
+    def _guard(self, db, *, stop):
+        _need(self._lease is not None and self._clock is not None, "LEDGER_UNBOUND")
+        now = self._clock.now()
+        self._s._tick(db, now)
+        self._s._fence(db, self._lease, now, stop=stop)
+        return now
 
     @staticmethod
     def _entry(r):
@@ -273,6 +306,8 @@ class DurableLedger(broker.Ledger):
 
     def issue(self, auth: dict) -> None:
         with self._s._tx() as db:
+            self._guard(db, stop=True)
+            _need(auth["job_id"] == self._lease.job_id, "LEASE_LOST")
             live = db.execute(f"select 1 from auths where job_id=? and state in ({','.join('?' * len(broker.LIVE))})",
                               (auth["job_id"], *sorted(broker.LIVE))).fetchone()
             _need(live is None, "JOB_HAS_LIVE_AUTHORIZATION")
@@ -294,8 +329,16 @@ class DurableLedger(broker.Ledger):
 
     def set(self, auth_id, state, **kw):
         _need(set(kw) <= {"reconciles", "proof_sha256", "branch_attempted", "pr_attempted", "gate"}, "BAD_LEDGER_FIELD")
-        cols = ", ".join(f"{k}=?" for k in kw)
+        starts_effect = kw.get("pr_attempted") is True or kw.get("gate") == "ATTEMPTED"  # recorded just before a request
         with self._s._tx() as db:
+            self._guard(db, stop=starts_effect)
+            r = db.execute("select * from auths where auth_id=?", (auth_id,)).fetchone()
+            _need(r is not None and r["job_id"] == self._lease.job_id, "UNKNOWN_AUTHORIZATION")
+            _need(state in self._NEXT[r["state"]], "BAD_TRANSITION")
+            _need("gate" not in kw or (r["gate"], kw["gate"]) in {(None, "ATTEMPTED"), ("ATTEMPTED", "ATTEMPTED"),
+                                                                 ("ATTEMPTED", "PUBLISHED"), ("PUBLISHED", "PUBLISHED")},
+                  "BAD_TRANSITION")  # a check can be marked published only after it was marked attempted
+            cols = ", ".join(f"{k}=?" for k in kw)
             db.execute(f"update auths set state=?{', ' + cols if cols else ''} where auth_id=?",
                        (state, *[int(v) if type(v) is bool else v for v in kw.values()], auth_id))
 
@@ -318,7 +361,9 @@ class DurableLedger(broker.Ledger):
         return e
 
     def consume(self, auth: dict, now: int) -> None:
-        with self._s._tx() as db:  # check and use in one transaction: single use even across processes
+        with self._s._tx() as db:  # fence, check and use in one transaction: single use, and only for the current lease
+            fresh = self._guard(db, stop=True)
+            _need(auth["job_id"] == self._lease.job_id, "LEASE_LOST")
             r = db.execute("select * from auths where auth_id=?", (auth["auth_id"],)).fetchone()
-            self._verify(self._entry(r), auth, now)
+            self._verify(self._entry(r), auth, max(now, fresh))
             db.execute("update auths set state='WRITING', branch_attempted=1 where auth_id=?", (auth["auth_id"],))

@@ -388,6 +388,24 @@ class Gate:
         return {"outcome": "NEEDS_HUMAN", "code": "GATE_NOT_FOUND"}  # no second publish: a human or a new authorization decides
 
 
+    def revalidate(self, proof, now: int) -> dict:
+        """Read-only: a PUBLISHED record found after a restart claims success only if the approved context still holds now
+        and the pinned check is really there. Never publishes."""
+        try:
+            e, a = self._verify(proof, now, need_unattempted=False)
+            _need(e["gate"] == "PUBLISHED", "NOT_PUBLISHED")
+            self._context(proof, a, now)
+            seen = self._c.list_checks(a["repo"], proof["head_sha"])
+            self._context(proof, a, now)
+        except AdapterDenied as d:
+            return {"outcome": "DENIED", "code": d.code}
+        except Exception:  # noqa: BLE001
+            return {"outcome": "NEEDS_HUMAN", "code": "GATE_UNAVAILABLE"}
+        if required_check_satisfied(seen, a["repo"], proof["head_sha"], self._app):
+            return {"outcome": "PUBLISHED", "code": None, "head_sha": proof["head_sha"]}
+        return {"outcome": "NEEDS_HUMAN", "code": "GATE_NOT_FOUND"}
+
+
 def required_check_satisfied(checks, repo: str, head_sha: str, pinned_app_id: int) -> bool:
     """Branch-protection view: a successful check named acc/gate for exactly this head, from the pinned app only."""
     return any(type(c) is dict and c.get("name") == CHECK_NAME and c.get("head_sha") == head_sha

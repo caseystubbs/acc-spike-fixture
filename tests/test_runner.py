@@ -2,6 +2,7 @@
 Everything external is a mock; the only real thing is a small SQLite file in a temporary directory."""
 import dataclasses
 import re
+from unittest import mock
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,7 @@ from tests.test_broker import BASE_FILES, FakeChecks, FakeRemote, apply_new_file
 from tests.test_review import Reviewer, ScriptSandbox, finding
 
 JOB = "job-7"
+CSHA = JC.sha256()
 APP = 6290994
 LIMITS = store.Limits(per_job_cents=150, global_cents=1000, buffer_cents=5, providers=(("anthropic", 400), ("openai", 200)))
 
@@ -105,11 +107,11 @@ class Rig:
     def start(self, job_id=JOB, key="issue-6-brief-1"):
         return self.runner.start(JC, job_id, key)
 
-    def restart(self, owner="proc-b", wait=store.LEASE_SECONDS + 1):
+    def restart(self, owner="proc-b", wait=store.LEASE_SECONDS + 1, job=JC):
         self.store.close()
         self.clock.t += wait
         self.boot(owner)
-        return self.runner.resume(JC, JOB)
+        return self.runner.resume(job, JOB)
 
     def calls(self):
         return {"dev": self.dev.starts, "revise": self.dev.revises, "review": self.reviewer.calls,
@@ -190,13 +192,13 @@ class StartAndAttemptTests(unittest.TestCase):
         r = rig(self)
         other = store.Store(r.path, LIMITS)
         self.addCleanup(other.close)
-        r.store.claim(JOB, "k1", "proc-a", r.clock.now(), timeout_seconds=100, budget_cents=100)
-        denied("DUPLICATE_START", other.claim, JOB, "k2", "proc-b", r.clock.now(), timeout_seconds=100, budget_cents=100)
-        denied("DUPLICATE_START", other.claim, "job-9", "k1", "proc-b", r.clock.now(), timeout_seconds=100, budget_cents=100)
+        r.store.claim(JOB, "k1", "proc-a", r.clock.now(), contract_sha256=CSHA, timeout_seconds=100, budget_cents=100)
+        denied("DUPLICATE_START", other.claim, JOB, "k2", "proc-b", r.clock.now(), contract_sha256=CSHA, timeout_seconds=100, budget_cents=100)
+        denied("DUPLICATE_START", other.claim, "job-9", "k1", "proc-b", r.clock.now(), contract_sha256=CSHA, timeout_seconds=100, budget_cents=100)
 
     def test_an_attempt_is_single_use_and_cannot_be_charged_twice(self):
         r = rig(self)
-        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), timeout_seconds=1000, budget_cents=150)
+        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=150)
         r.store.attempt(lease, r.clock.now(), "review", "1", provider="openai", cents=10)
         denied("ATTEMPT_EXISTS", r.store.attempt, lease, r.clock.now(), "review", "1", provider="openai", cents=10)
         self.assertEqual(r.store.finish_attempt(lease, r.clock.now(), "review", "1", result={}, actual_cents=4),
@@ -207,7 +209,7 @@ class StartAndAttemptTests(unittest.TestCase):
 
     def test_unknown_or_malformed_cost_is_never_started_and_unknown_actual_keeps_the_reservation(self):
         r = rig(self)
-        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), timeout_seconds=1000, budget_cents=150)
+        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=150)
         denied("UNKNOWN_COST", r.store.attempt, lease, r.clock.now(), "review", "1", provider="openai", cents=None)
         for bad in (-1, 1.5, True, "10", 0):
             with self.subTest(cents=bad):
@@ -314,10 +316,10 @@ class RestartTests(unittest.TestCase):
 
     def test_a_stale_process_cannot_record_anything_after_takeover(self):
         r = rig(self)
-        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), timeout_seconds=100_000, budget_cents=150)
+        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), contract_sha256=CSHA, timeout_seconds=100_000, budget_cents=150)
         r.store.attempt(lease, r.clock.now(), "develop", "1", provider="anthropic", cents=60)
         r.clock.t += store.LEASE_SECONDS + 1
-        new = r.store.acquire(JOB, "proc-b", r.clock.now())
+        new = r.store.acquire(JOB, "proc-b", r.clock.now(), CSHA)
         self.assertEqual(new.epoch, 2)
         self.assertEqual(r.store.get_attempt(JOB, "develop", "1")["state"], "AMBIGUOUS")
         for call in (lambda: r.store.checkpoint(lease, r.clock.now(), {"step": "X"}),
@@ -337,7 +339,7 @@ class RestartTests(unittest.TestCase):
         self.addCleanup(again.close)
         self.assertEqual(again.job(JOB)["state"], "DONE")
         self.assertTrue(again.is_cancelled("job-9"))
-        denied("JOB_CANCELLED", again.claim, "job-9", "k9", "proc-z", r.clock.now(), timeout_seconds=100, budget_cents=10)
+        denied("JOB_CANCELLED", again.claim, "job-9", "k9", "proc-z", r.clock.now(), contract_sha256=CSHA, timeout_seconds=100, budget_cents=10)
         self.assertEqual(again.spend(JOB)["total_cents"], 22)
 
 
@@ -358,7 +360,8 @@ class StopAndCostTests(unittest.TestCase):
 
     def test_cancelling_a_job_cancels_its_unused_authorization(self):
         r = rig(self)
-        r.store.claim(JOB, "k1", "p", r.clock.now(), timeout_seconds=1000, budget_cents=100)
+        r.store.claim(JOB, "k1", "p", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+        r.ledger.bind(store.Lease(JOB, "p", 1), r.clock)
         r.ledger.issue({"auth_id": "auth-" + "0" * 16, "job_id": JOB, "v": 1})
         r.runner.cancel(JOB)
         self.assertEqual(r.ledger.state("auth-" + "0" * 16), "CANCELLED")
@@ -376,8 +379,8 @@ class StopAndCostTests(unittest.TestCase):
         r.dev.hook = lambda _: setattr(r.clock, "t", r.clock.t + 45 * 60 + 1)
         self.assertEqual(r.start(), {"outcome": "STOPPED", "code": "LEASE_EXPIRED"})
         self.assertEqual(r.reviewer.calls, 0)
-        out = r.restart(wait=0)
-        self.assertEqual((out["outcome"], out["code"]), ("EXPIRED", "JOB_EXPIRED"))
+        out = r.restart(wait=0)  # the developer call was in flight when the lease ran out: its outcome is unknown
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT"))
         self.assertEqual((r.reviewer.calls, r.calls()["dev"], r.calls()["posts"]), (0, 1, 1))
 
     def test_a_clock_that_goes_backwards_stops_the_job_and_records_nothing(self):
@@ -428,6 +431,146 @@ class StopAndCostTests(unittest.TestCase):
         self.assertEqual(len(r.poster.posts), 1)
 
 
+def crash(*a, **k):
+    raise Crash()
+
+
+class RecoveryBlockerTests(unittest.TestCase):
+    """The three recovery blockers of review 6423233849."""
+
+    def crash_after_collect(self, r):
+        with mock.patch.object(runner.Runner, "_step_review", crash), self.assertRaises(Crash):
+            r.start()
+
+    def test_an_unknown_or_overrun_cost_stays_a_stop_after_a_crash_before_the_job_could_stop(self):
+        for name, cost, code, cents in (("unknown", None, "COST_UNKNOWN", 60), ("overrun", 61, "COST_OVER_RESERVE", 61)):
+            with self.subTest(name):
+                r = rig(self)
+                r.dev.cost = cost
+                with mock.patch.object(runner.Runner, "_cost_stop", crash), self.assertRaises(Crash):
+                    r.start()  # crash right after the cost and the COLLECT checkpoint were recorded
+                self.assertEqual(r.store.job(JOB)["halt"], code)  # written in the same transaction as the cost
+                out = r.restart()
+                self.assertEqual((out["outcome"], out["code"]), ("PAUSED", code))
+                self.assertEqual((r.reviewer.calls, r.calls()["branch"], r.calls()["pr"], r.calls()["publish"]), (0, 0, 0, 0))
+                self.assertEqual((out["report"]["halt"], out["report"]["anthropic_cents"]), (code, cents))
+
+    def test_an_uncertain_provider_cost_stops_other_paid_actions_for_every_job(self):
+        r = rig(self)
+        r.dev.cost = None
+        self.assertEqual(r.start()["code"], "COST_UNKNOWN")
+        out = r.start("job-8", "another-issue-brief")
+        self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "COST_UNCERTAIN"))
+        self.assertEqual(r.dev.starts, 1)
+
+    def test_a_changed_contract_cannot_resume_and_nothing_external_happens(self):
+        r = rig(self)
+        self.crash_after_collect(r)
+        before = r.calls()
+        for name, bad in (("goal", dataclasses.replace(JC, goal="NEW UNAUTHORIZED TASK")),
+                          ("paths", dataclasses.replace(JC, allowed_paths=("**",))),
+                          ("base", dataclasses.replace(JC, base_sha="b" * 40)),
+                          ("budget", dataclasses.replace(JC, budget_cents=1))):
+            with self.subTest(name):
+                self.assertEqual(r.restart(job=bad), {"outcome": "DENIED", "code": "CONTRACT_MISMATCH"})
+                self.assertEqual(r.calls(), before)
+        out = r.restart()  # the exact claimed contract still resumes
+        self.assertEqual(out["outcome"], "DONE")
+
+    def takeover_during(self, r, target, attr):
+        orig = getattr(target, attr)
+        done = []
+
+        def hooked(*a, **k):
+            if not done:
+                done.append(1)
+                r.clock.t += store.LEASE_SECONDS + 1
+                other = store.Store(r.path, LIMITS)
+                other.acquire(JOB, "proc-b", r.clock.now(), CSHA)  # another process takes the job over right now
+                other.close()
+            return orig(*a, **k)
+        setattr(target, attr, hooked)
+
+    def test_a_lease_taken_over_during_prepare_tree_leaves_the_old_owner_unable_to_write(self):
+        r = rig(self)
+        self.takeover_during(r, r.remote, "prepare_tree")
+        self.assertEqual(r.start(), {"outcome": "STOPPED", "code": "LEASE_LOST"})
+        self.assertEqual((r.calls()["branch"], r.calls()["pr"], r.calls()["publish"]), (0, 0, 0))
+        self.assertEqual(r.ledger.live_for_job(JOB)["state"], "ISSUED")
+        out = r.restart("proc-c")  # the new owner does it exactly once
+        self.assertEqual(out["outcome"], "DONE")
+        self.assertEqual((r.calls()["branch"], r.calls()["pr"], r.calls()["publish"]), (1, 1, 1))
+
+    def test_a_lease_taken_over_before_the_pr_request_stops_the_old_owner_and_the_pr_is_opened_once(self):
+        r = rig(self)
+        self.takeover_during(r, r.remote, "find_pr")  # first find_pr happens after the branch write, before the PR claim
+        self.assertEqual(r.start(), {"outcome": "STOPPED", "code": "LEASE_LOST"})
+        self.assertEqual((r.calls()["branch"], r.calls()["pr"]), (1, 0))
+        out = r.restart("proc-c")
+        self.assertEqual(out["outcome"], "DONE")
+        self.assertEqual((r.calls()["branch"], r.calls()["pr"], r.calls()["publish"]), (1, 1, 1))
+
+    def test_a_lease_taken_over_before_the_gate_claim_stops_the_old_owner_and_publishes_once(self):
+        r = rig(self)
+        self.takeover_during(r, r.checks, "identity")
+        self.assertEqual(r.start(), {"outcome": "STOPPED", "code": "LEASE_LOST"})
+        self.assertEqual(r.checks.publishes, 0)
+        self.assertEqual(r.restart("proc-c")["outcome"], "DONE")
+        self.assertEqual(r.checks.publishes, 1)
+
+    def test_deadline_and_cancellation_at_the_last_boundary_stop_the_write(self):
+        r = rig(self)
+        short = dataclasses.replace(JC, timeout_minutes=1)
+        orig = r.remote.prepare_tree
+        r.remote.prepare_tree = lambda *a: (setattr(r.clock, "t", r.clock.t + 61), orig(*a))[1]
+        out = r.runner.start(short, JOB, "k1")
+        self.assertEqual((out["outcome"], out["code"], r.calls()["branch"]), ("EXPIRED", "JOB_EXPIRED", 0))
+        r2 = rig(self)
+        orig2 = r2.remote.prepare_tree
+        r2.remote.prepare_tree = lambda *a: (r2.runner.cancel(JOB), orig2(*a))[1]
+        out = r2.start()
+        self.assertEqual((out["outcome"], out["code"], r2.calls()["branch"]), ("CANCELLED", "JOB_CANCELLED", 0))
+
+    def test_a_recovered_published_record_claims_success_only_if_the_context_still_holds(self):
+        for moved in (False, True):
+            with self.subTest(main_moved=moved):
+                r = rig(self)
+                orig = r.ledger.set
+
+                def set_then_die(aid, st, **kw):
+                    orig(aid, st, **kw)
+                    if kw.get("gate") == "PUBLISHED":
+                        raise Crash()
+                r.ledger.set = set_then_die
+                with self.assertRaises(Crash):
+                    r.start()
+                if moved:
+                    r.remote.main["head_sha"] = "e" * 40
+                out = r.restart()
+                self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "STALE_BASE") if moved else ("DONE", None))
+                self.assertEqual(r.checks.publishes, 1)
+
+    def test_ledger_changes_need_the_current_lease_and_a_legal_transition(self):
+        r = rig(self)
+        lease = r.store.claim(JOB, "k1", "proc-a", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+        r.ledger.bind(lease, r.clock)
+        auth = {"auth_id": "auth-" + "2" * 16, "job_id": JOB, "v": 1, "issued_at": 1, "expires_at": 99_999_999}
+        r.ledger.issue(auth)
+        denied("BAD_TRANSITION", r.ledger.set, auth["auth_id"], "WRITING", gate="PUBLISHED")  # never published before attempted
+        r.ledger.set(auth["auth_id"], "FAILED")
+        denied("BAD_TRANSITION", r.ledger.set, auth["auth_id"], "WRITING")  # a finished record cannot be revived
+        r.clock.t += store.LEASE_SECONDS + 1
+        r.store.acquire(JOB, "proc-b", r.clock.now(), CSHA)
+        for call in (lambda: r.ledger.issue({**auth, "auth_id": "auth-" + "3" * 16}),
+                     lambda: r.ledger.consume(auth, r.clock.now()),
+                     lambda: r.ledger.set(auth["auth_id"], "FAILED")):
+            with self.assertRaises(AdapterDenied) as c:
+                call()
+            self.assertEqual(c.exception.code, "LEASE_LOST")
+        unbound = store.DurableLedger(r.store)
+        denied("LEDGER_UNBOUND", unbound.set, auth["auth_id"], "FAILED")
+
+
 class RaceTests(unittest.TestCase):
     def run_threads(self, path, n, fn):
         out, bar = [], threading.Barrier(n)
@@ -453,7 +596,7 @@ class RaceTests(unittest.TestCase):
 
             def reserve(s, i):  # six jobs each reserve 40 openai cents; the cap is 200 with a buffer of 5 -> four fit
                 job = f"job-{i + 1}"
-                lease = s.claim(job, f"k{i}", f"p{i}", 100, timeout_seconds=1000, budget_cents=150)
+                lease = s.claim(job, f"k{i}", f"p{i}", 100, contract_sha256=CSHA, timeout_seconds=1000, budget_cents=150)
                 try:
                     s.attempt(lease, 100, "review", "1", provider="openai", cents=40)
                     return True
@@ -472,7 +615,7 @@ class RaceTests(unittest.TestCase):
 
             def claim(s, i):
                 try:
-                    s.claim(JOB, "same-key", f"p{i}", 100, timeout_seconds=1000, budget_cents=100)
+                    s.claim(JOB, "same-key", f"p{i}", 100, contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
                     return True
                 except AdapterDenied as x:
                     return x.code
@@ -483,7 +626,7 @@ class RaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "acc.db"
             s0 = store.Store(path, LIMITS)
-            lease = s0.claim(JOB, "k", "p", 100, timeout_seconds=1000, budget_cents=150)
+            lease = s0.claim(JOB, "k", "p", 100, contract_sha256=CSHA, timeout_seconds=1000, budget_cents=150)
             s0.close()
 
             def attempt(s, i):
@@ -500,12 +643,17 @@ class RaceTests(unittest.TestCase):
             path = Path(d) / "acc.db"
             s0 = store.Store(path, LIMITS)
             auth = {"auth_id": "auth-" + "1" * 16, "job_id": JOB, "v": 1, "issued_at": 100, "expires_at": 900}
-            store.DurableLedger(s0).issue(auth)
+            lease = s0.claim(JOB, "k", "p", 100, contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+            led = store.DurableLedger(s0)
+            led.bind(lease, Clock(150))
+            led.issue(auth)
             s0.close()
 
             def consume(s, i):
                 try:
-                    store.DurableLedger(s).consume(auth, 200)
+                    led = store.DurableLedger(s)
+                    led.bind(lease, Clock(200))
+                    led.consume(auth, 200)
                     return True
                 except AdapterDenied as x:
                     return x.code

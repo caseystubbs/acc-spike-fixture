@@ -24,7 +24,8 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _STATE = {"DONE": "COMPLETED", "FAILED": "FAILED", "CANCELLED": "CANCELLED", "NEEDS_HUMAN": "NEEDS_HUMAN",
           "PAUSED": "PAUSED", "EXPIRED": "FAILED"}
 _STOPS = {"JOB_CANCELLED": "CANCELLED", "JOB_EXPIRED": "EXPIRED", "BUDGET_EXHAUSTED": "PAUSED", "UNKNOWN_COST": "PAUSED",
-          "BAD_COST": "PAUSED"}
+          "BAD_COST": "PAUSED", "COST_UNKNOWN": "PAUSED", "COST_OVER_RESERVE": "PAUSED",
+          "COST_UNCERTAIN": "PAUSED", "AMBIGUOUS_ATTEMPT": "NEEDS_HUMAN"}
 _LOST = frozenset({"LEASE_LOST", "LEASE_EXPIRED", "JOB_FINISHED", "CLOCK_REGRESSED", "BAD_CLOCK"})
 
 
@@ -77,7 +78,7 @@ class Runner:
         """Claim the job (atomic, once per job and idempotency key) and run it. A repeated START is denied."""
         now = self.clock.now()
         try:
-            lease = self.store.claim(job_id, idem_key, self.owner, now,
+            lease = self.store.claim(job_id, idem_key, self.owner, now, contract_sha256=job.sha256(),
                                      timeout_seconds=min(job.timeout_minutes, self.pol.max_timeout_minutes) * 60,
                                      budget_cents=min(job.budget_cents, self.pol.max_budget_cents))
         except AdapterDenied as d:
@@ -87,7 +88,7 @@ class Runner:
     def resume(self, job, job_id):
         """After a crash or a stalled process: take the job over once its lease has run out and continue from the checkpoint."""
         try:
-            lease = self.store.acquire(job_id, self.owner, self.clock.now())
+            lease = self.store.acquire(job_id, self.owner, self.clock.now(), job.sha256())
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code}
         return self._drive(lease, job, job_id)
@@ -98,6 +99,7 @@ class Runner:
     # -- the loop ------------------------------------------------------------------------------------------------------
 
     def _drive(self, lease, job, job_id):
+        self.ledger.bind(lease, self.clock)  # every ledger change from here on is fenced by this lease and the trusted clock
         try:
             for _ in range(MAX_STEPS):
                 code = self.store.check(lease, self.clock.now())
@@ -281,6 +283,8 @@ class Runner:
             return None
         if out["outcome"] == "WRITING":
             return ("NEEDS_HUMAN", "WRITE_IN_FLIGHT")
+        if out["outcome"] == "DENIED" and (out.get("code") in _LOST or out.get("code") in _STOPS):
+            raise AdapterDenied(out["code"])  # lease lost, cancelled or past its deadline at the last boundary
         return ("FAILED", out.get("code") or "WRITE_FAILED")
 
     def _step_gate(self, lease, job, job_id, d):
@@ -292,8 +296,8 @@ class Runner:
                 return ("NEEDS_HUMAN", "PROOF_UNVERIFIED")
             self._save(lease, d, proof=proof)
         proof, g = d["proof"], self.ledger.entry(a["auth_id"])["gate"]
-        if g == "PUBLISHED":
-            out = {"outcome": "PUBLISHED"}
+        if g == "PUBLISHED":  # recorded before a restart: success is claimed only after a fresh read-only check of the context
+            out = self.gate.revalidate(proof, self.clock.now())
         elif g == "ATTEMPTED":  # a publish was started before: only a read-only look, never a second publish
             out = self.gate.reconcile_gate(proof, self.clock.now())
         else:
@@ -321,7 +325,8 @@ class Runner:
                 "anthropic_cents": spend["by_provider"].get("anthropic", 0),
                 "openai_cents": spend["by_provider"].get("openai", 0), "review_rounds": d.get("round", 0),
                 "revisions": d.get("revisions", 0), "candidate_sha256": cand.get("patch_sha256"),
-                "head_sha": proof.get("head_sha"), "pr_number": proof.get("pr_number"), "gate_published": state == "DONE"}
+                "head_sha": proof.get("head_sha"), "pr_number": proof.get("pr_number"), "gate_published": state == "DONE",
+                "halt": self.store.job(job_id)["halt"]}
         text = events.render(events.build_event("FINAL_REPORT", job_id, 1, datetime.fromtimestamp(now, timezone.utc),
                                                 self.pol.version, state=_STATE[state], data=data))
         delivery = "POSTED"
