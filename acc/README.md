@@ -109,3 +109,42 @@ triggers, the durable claim anchor and the real protected bootstrap gate are sti
   expected head and base that the transport must enforce (real transport semantics remain a prerequisite).
 - `reconcile_gate(proof, now)` and the final readback of `publish` re-run the full current context (trusted clock inside
   the authorization window, pinned identity, current base, exact branch, exact open PR) before reporting success. Never publishes.
+
+
+## P1E (offline): durable runner
+
+`acc/store.py` is a small SQLite store (one writer transaction at a time, `synchronous=full`); `acc/runner.py` joins the
+reviewed components over mocked transports; the broker's ledger is made durable by `store.DurableLedger`.
+
+- **Claim and START:** one claim per job and per idempotency key, ever. A repeated START, from any process, is `DUPLICATE_START`.
+- **Attempts and spend:** each external action first records one single-use attempt and reserves its cost in the same
+  transaction (integer cents; per job, per provider and global caps with a buffer). An unknown or malformed cost is never
+  started; an unknown actual cost keeps the whole reservation counted; an overrun is counted and pauses the job. An attempt
+  key can never be recorded twice, so a charge cannot repeat.
+- **Leases and recovery:** a lease with an epoch fences every write. After a crash, `resume` takes the job over only when the
+  lease has run out; attempts and git writes that were in flight become AMBIGUOUS and are never replayed. The PR/gate are
+  settled by reading the remote once (existing P1D reconciliation); anything else stops for a human with its cost still counted.
+- **Cancellation and time:** cancellation is a durable flag checked in the same transaction as every new attempt. The clock is
+  injected, must never go backwards across processes (`CLOCK_REGRESSED`) and must be an integer; the job deadline stops work at
+  the next boundary; the authorization lifetime is capped by the deadline. The final report is still posted once.
+- **Bounds:** at most three revisions and three blocked reviews (P1C), a step limit, per-job budget, and one report.
+
+### Local durability is not runner persistence
+The SQLite file is durable on the machine that holds it. A GitHub Actions runner is ephemeral: its disk is gone when the job
+ends, and a cache or artifact is not an atomic claim. So P1E proves the logic, not live persistence, and it must not be used
+live until a durable anchor exists.
+
+### Durable anchor proposal (not implemented, needs independent review)
+- **Claim:** a create-only Git ref, for example `refs/acc/claims/<idempotency key>`, created by the trusted coordinator app.
+  Creating a ref that exists fails atomically, so exactly one runner holds a claim. This is checked before any local work.
+- **State:** the journal (checkpoints, attempts, reservations, lease epoch) lives on a protected `acc-state` branch only the
+  coordinator can write, updated by compare-and-swap (a fast-forward from the expected head, never a force push). A lost race
+  means re-read and retry the read; it never repeats an external action.
+- **Spend:** one serialized writer per global ledger, using the same compare-and-swap, so reservations cannot race across runners.
+- **Prerequisites:** the real protected bootstrap gate, an independent app-pinned gate, scoped credentials with verified
+  limits, and the retirement of the old triggers (`acc/PROPOSAL_RETIRE_OLD_TRIGGERS.md`).
+
+### Known limits of P1E
+- Mock transports only; no live API, check, merge or write. Ledger writes from the broker carry no lease epoch yet, so a
+  zombie process could still touch an authorization it already holds; P1F must fence them.
+- Evidence runs are read-only and are not recorded as attempts; the sandbox itself must be safe to call twice.
