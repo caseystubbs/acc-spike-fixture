@@ -312,7 +312,9 @@ class Runner:
         return ("NEEDS_HUMAN", out.get("code") or "GATE_UNRESOLVED")
 
     def _step_report(self, lease, job, job_id, d):
-        return ("DONE", None)
+        # success is claimed only after a fresh read-only check of the exact current context (also after a restart)
+        out = self.gate.revalidate(d["proof"], self.clock.now())
+        return ("DONE", None) if out["outcome"] == "PUBLISHED" else ("NEEDS_HUMAN", out["code"] or "GATE_UNRESOLVED")
 
     # -- the final report ----------------------------------------------------------------------------------------------
 

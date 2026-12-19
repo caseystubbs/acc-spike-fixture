@@ -463,6 +463,55 @@ class RecoveryBlockerTests(unittest.TestCase):
         self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "COST_UNCERTAIN"))
         self.assertEqual(r.dev.starts, 1)
 
+    def test_unknown_cost_with_one_provider_blocks_paid_reservations_on_every_provider(self):
+        r = rig(self)
+        r.dev.cost = None
+        self.assertEqual(r.start()["code"], "COST_UNKNOWN")
+        lease = r.store.claim("job-8", "k8", "p", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+        denied("COST_UNCERTAIN", r.store.attempt, lease, r.clock.now(), "review", "1", provider="openai", cents=5)
+        denied("COST_UNCERTAIN", r.store.attempt, lease, r.clock.now(), "develop", "1", provider="anthropic", cents=5)
+        r.store.attempt(lease, r.clock.now(), "report", "1", provider="none", cents=0, stop=False)  # free records still work
+
+    def test_pr_and_gate_claims_are_single_use_and_need_a_fresh_authorization(self):
+        r = rig(self)
+        lease = r.store.claim(JOB, "k1", "p", r.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+        r.ledger.bind(lease, r.clock)
+        now = r.clock.now()
+        auth = {"auth_id": "auth-" + "4" * 16, "job_id": JOB, "v": 1, "issued_at": now, "expires_at": now + 30}
+        r.ledger.issue(auth)
+        r.ledger.consume(auth, now)
+        aid = auth["auth_id"]
+        r.ledger.set(aid, "WRITING", pr_attempted=True)
+        denied("ATTEMPT_EXISTS", r.ledger.set, aid, "WRITING", pr_attempted=True)
+        r.ledger.set(aid, "WRITTEN", proof_sha256="0" * 64)
+        r.ledger.set(aid, "WRITTEN", gate="ATTEMPTED")
+        denied("BAD_TRANSITION", r.ledger.set, aid, "WRITTEN", gate="ATTEMPTED")
+        r.ledger.set(aid, "WRITTEN", gate="PUBLISHED")
+        denied("BAD_TRANSITION", r.ledger.set, aid, "WRITTEN", gate="ATTEMPTED")
+        r2 = rig(self)
+        lease2 = r2.store.claim(JOB, "k1", "p", r2.clock.now(), contract_sha256=CSHA, timeout_seconds=1000, budget_cents=100)
+        r2.ledger.bind(lease2, r2.clock)
+        n2 = r2.clock.now()
+        a2 = {"auth_id": "auth-" + "5" * 16, "job_id": JOB, "v": 1, "issued_at": n2, "expires_at": n2 + 30}
+        r2.ledger.issue(a2)
+        r2.ledger.consume(a2, n2)
+        r2.clock.t += 31  # the lease is still live, the authorization is not
+        denied("AUTHORIZATION_EXPIRED", r2.ledger.set, a2["auth_id"], "WRITING", pr_attempted=True)
+        r2.ledger.set(a2["auth_id"], "WRITTEN", proof_sha256="0" * 64)
+        denied("AUTHORIZATION_EXPIRED", r2.ledger.set, a2["auth_id"], "WRITTEN", gate="ATTEMPTED")
+
+    def test_a_recovered_report_step_rechecks_the_exact_context_before_claiming_success(self):
+        for closed in (False, True):
+            with self.subTest(pr_closed=closed):
+                r = rig(self)
+                with mock.patch.object(runner.Runner, "_step_report", crash), self.assertRaises(Crash):
+                    r.start()  # crash right after the REPORT checkpoint
+                if closed:
+                    r.remote.prs["agent/job-7"]["state"] = "closed"
+                out = r.restart()
+                self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "PR_MISMATCH") if closed else ("DONE", None))
+                self.assertEqual((r.checks.publishes, r.calls()["pr"]), (1, 1))
+
     def test_a_changed_contract_cannot_resume_and_nothing_external_happens(self):
         r = rig(self)
         self.crash_after_collect(r)

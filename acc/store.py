@@ -222,8 +222,8 @@ class Store:
             _need(db.execute("select 1 from attempts where job_id=? and kind=? and akey=?",
                              (lease.job_id, kind, key)).fetchone() is None, "ATTEMPT_EXISTS")
             if cents:
-                _need(db.execute("select 1 from attempts where provider=? and uncertain=1", (provider,)).fetchone() is None,
-                      "COST_UNCERTAIN")  # a provider with an unresolved cost takes no new paid action, for any job
+                _need(db.execute("select 1 from attempts where uncertain=1").fetchone() is None,
+                      "COST_UNCERTAIN")  # combined spend is unknown while any cost is unresolved: no paid reservation, any job
                 lim, buf = self.limits, self.limits.buffer_cents
 
                 def total(where, *args):
@@ -331,13 +331,18 @@ class DurableLedger(broker.Ledger):
         _need(set(kw) <= {"reconciles", "proof_sha256", "branch_attempted", "pr_attempted", "gate"}, "BAD_LEDGER_FIELD")
         starts_effect = kw.get("pr_attempted") is True or kw.get("gate") == "ATTEMPTED"  # recorded just before a request
         with self._s._tx() as db:
-            self._guard(db, stop=starts_effect)
+            now = self._guard(db, stop=starts_effect)
             r = db.execute("select * from auths where auth_id=?", (auth_id,)).fetchone()
             _need(r is not None and r["job_id"] == self._lease.job_id, "UNKNOWN_AUTHORIZATION")
             _need(state in self._NEXT[r["state"]], "BAD_TRANSITION")
-            _need("gate" not in kw or (r["gate"], kw["gate"]) in {(None, "ATTEMPTED"), ("ATTEMPTED", "ATTEMPTED"),
-                                                                 ("ATTEMPTED", "PUBLISHED"), ("PUBLISHED", "PUBLISHED")},
-                  "BAD_TRANSITION")  # a check can be marked published only after it was marked attempted
+            _need("gate" not in kw or (r["gate"], kw["gate"]) in {(None, "ATTEMPTED"), ("ATTEMPTED", "PUBLISHED"),
+                                                                 ("PUBLISHED", "PUBLISHED")},
+                  "BAD_TRANSITION")  # one gate claim only; PUBLISHED only after ATTEMPTED
+            if kw.get("pr_attempted") is True:
+                _need(not r["pr_attempted"], "ATTEMPT_EXISTS")  # one PR claim only
+            if starts_effect:  # the claim itself needs a fresh, unexpired authorization
+                a = json.loads(r["auth"])
+                _need(type(a.get("expires_at")) is int and a.get("issued_at", 0) <= now < a["expires_at"], "AUTHORIZATION_EXPIRED")
             cols = ", ".join(f"{k}=?" for k in kw)
             db.execute(f"update auths set state=?{', ' + cols if cols else ''} where auth_id=?",
                        (state, *[int(v) if type(v) is bool else v for v in kw.values()], auth_id))
