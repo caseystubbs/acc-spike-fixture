@@ -483,7 +483,7 @@ class RealWitnessRequiresAuthority(unittest.TestCase):
         with self.assertRaises(p.Halted) as cm:
             c.execute(t, lambda: ran.append(1))
         self.assertEqual((cm.exception.code, ran), ("AUTHORITY_REQUIRED", []))
-        with self.assertRaises(p.Denied):
+        with self.assertRaises(p.Halted):                         # the effect-time denial is now a durable sticky halt, which wins
             c.begin("reservation", "job2", "k2", 10)
         self.assertEqual([k for _, k, _ in h.calls][before:].count("commit"), 2)       # the effect-start witness and the witnessed halt, nothing else
         c.close()
