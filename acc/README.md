@@ -85,15 +85,19 @@ reporting, and durable storage of `ReviewState` (P1E). Not in this package: the 
 
 All over strictly mocked transports; nothing is written, checked or merged for real.
 - **Authorization:** `authorize` issues one single-use, time-limited record bound to the repo, base, patch hash (recomputed
-  from the actual bytes), expected tree, evidence, review, contract and policy. It needs passing independent evidence, an
-  APPROVED review state and a matching approval. The trusted `Ledger` is the only source of valid authorizations, so a
+  from the actual bytes), expected tree, evidence, review, contract and policy. It recomputes the evidence digest and pass
+  result from the full evidence and compares everything with the review state's own read-only receipt of what was approved
+  (never with caller-supplied matching values). The trusted `Ledger` is the only source of valid authorizations, so a
   worker-invented one is refused. Cancel stops any unused authorization.
-- **Broker (writer credentials only):** re-checks everything immediately before writing, including current base head and an
-  absent branch, consumes the authorization, writes once (create-only), then reads the branch back and requires the exact
-  head, parent, tree and files before opening one PR from a fixed template (no agent text). An unclear outcome is
-  AMBIGUOUS: no retry; `reconcile` reads the remote once and may open the missing PR once, otherwise stops.
-- **Gate (separate reader and check credentials):** publishes the `acc/gate` check only for the exact proven head, once, and
-  only if the remote still shows the approved state. `required_check_satisfied` accepts only the pinned app, name and head.
+- **Broker (writer credentials only):** re-checks everything immediately before writing, including current base head, an
+  absent branch and a read-only dry run of the prepared tree (a known mismatch fails before any mutation), consumes the
+  authorization, writes once (create-only, expected base and tree), then reads the branch back and requires the exact head,
+  parent, tree and files before opening one PR from a fixed template (no agent text). Each mutation attempt is recorded
+  before it is made. An unclear outcome is AMBIGUOUS: no retry; `reconcile` only reads, and opens the PR only if no PR
+  request was ever made and cancellation, expiry and base are still fine; otherwise it stops for a human.
+- **Gate (separate reader and check credentials):** publishes the `acc/gate` check only for the exact proven head, once per
+  authorization (the attempt is recorded first), and only if the current base, exact PR, job and expiry are still as approved.
+  An unclear publish is resolved by reading only (`reconcile_gate`), never by publishing again, and success needs a read-back. `required_check_satisfied` accepts only the pinned app, name and head.
 - **No merge, no force, no other operation:** each role's transport is restricted to a fixed operation list.
 
 Unproven live assumptions and prerequisites: the real writer, reader and check transports and their error shapes; atomic

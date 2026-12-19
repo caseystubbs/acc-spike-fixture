@@ -27,9 +27,9 @@ _BRANCH = re.compile(r"agent/job-[0-9]{1,9}")
 _AUTH_KEYS = {"v", "auth_id", "job_id", "repo", "base_branch", "base_sha", "head_branch", "patch_sha256", "files",
               "tree_sha256", "evidence_sha256", "review_sha256", "contract_sha256", "policy_version", "issued_at",
               "expires_at"}
-WRITER_OPS = frozenset({"read_base", "read_branch", "find_pr", "create_branch_commit", "open_pr"})
+WRITER_OPS = frozenset({"read_base", "read_branch", "find_pr", "prepare_tree", "create_branch_commit", "open_pr"})
 READER_OPS = frozenset({"read_base", "read_branch", "find_pr"})
-CHECK_OPS = frozenset({"identity", "publish_check"})
+CHECK_OPS = frozenset({"identity", "publish_check", "list_checks"})
 LIVE = frozenset({"ISSUED", "WRITING", "AMBIGUOUS", "WRITTEN"})
 
 
@@ -61,7 +61,8 @@ class Ledger:
               "JOB_HAS_LIVE_AUTHORIZATION")
         _need(auth["auth_id"] not in self._e, "AUTHORIZATION_EXISTS")
         self._e[auth["auth_id"]] = {"auth": dict(auth), "hash": _h(auth), "state": "ISSUED", "reconciles": 0,
-                                    "proof_sha256": None, "gate_published": False}
+                                    "proof_sha256": None, "branch_attempted": False, "pr_attempted": False,
+                                    "gate": None}  # gate: None, ATTEMPTED (written before any publish) or PUBLISHED
 
     def state(self, auth_id):
         e = self._e.get(auth_id)
@@ -94,36 +95,41 @@ class Ledger:
 
     def consume(self, auth: dict, now: int) -> None:
         self.check(auth, now)
-        self._e[auth["auth_id"]]["state"] = "WRITING"  # single use: from here the authorization can never start another write
+        self._e[auth["auth_id"]].update(state="WRITING", branch_attempted=True)  # single use: from here the authorization can never start another write
 
 
 # --- authorization -------------------------------------------------------------------------------------------------
 
 def authorize(ledger: Ledger, job, pol: Policy, *, job_id: str, contract_sha256: str, candidate: dict, evidence: dict,
-              approval: dict, review_sha256: str, review_state, now: int, ttl_seconds: int) -> dict:
-    """Issue one single-use authorization for exactly this verified, independently approved candidate."""
+              approval: dict, review_state, now: int, ttl_seconds: int) -> dict:
+    """Issue one single-use authorization for exactly this verified, independently approved candidate. Everything is
+    compared with the review state's own receipt of what was approved, never with values supplied next to each other."""
     _need(type(job_id) is str and _JOB.fullmatch(job_id), "BAD_JOB_ID")
     _need(type(now) is int and type(ttl_seconds) is int and 1 <= ttl_seconds <= MAX_TTL_SECONDS, "BAD_TTL")
     _need(job.repository.lower() in pol.target_repos and job.repository.lower() in pol.control_repos, "REPO_NOT_ALLOWED")
     _need(job.release_policy == "pr_only" and job.release_policy in pol.release_policies, "RELEASE_POLICY")
     _need(type(contract_sha256) is str and contract_sha256 == job.sha256(), "CONTRACT_MISMATCH")
     review._valid_candidate(job, pol, candidate)  # actual bytes, hash, base and files re-derived
-    _need(type(evidence) is dict and evidence.get("tests_ok") is True, "EVIDENCE_NOT_PASSING")
-    _need(evidence.get("base_sha") == job.base_sha and evidence.get("patch_sha256") == candidate["patch_sha256"]
-          and evidence.get("applied_files") == sorted(candidate["files"]) and type(evidence.get("tree_sha256")) is str
-          and _SHA64.fullmatch(evidence["tree_sha256"]) and type(evidence.get("evidence_sha256")) is str,
-          "EVIDENCE_MISMATCH")
-    _need(all(_path_ok(p, job.allowed_paths, pol) for p in evidence["applied_files"]), "PATH_NOT_ALLOWED")
+    ev = review.verify_evidence(evidence)  # digest and pass/fail recomputed from the full evidence
+    _need(ev["tests_ok"] is True, "EVIDENCE_NOT_PASSING")
+    _need(ev["base_sha"] == job.base_sha and ev["patch_sha256"] == candidate["patch_sha256"]
+          and ev["applied_files"] == sorted(candidate["files"]), "EVIDENCE_MISMATCH")
+    _need(all(_path_ok(p, job.allowed_paths, pol) for p in ev["applied_files"]), "PATH_NOT_ALLOWED")
     _need(review_state.status == "APPROVED" and review_state.job_id == job_id
           and review_state.approved_candidate == candidate["patch_sha256"], "REVIEW_NOT_APPROVED")  # cancelled or paused jobs fail here
     _need(review_state.spent_cents <= review_state.review_budget_cents, "BUDGET_EXCEEDED")
-    _need(review.approval_matches(approval, candidate, job_id=job_id, evidence_sha256=evidence["evidence_sha256"],
-                                  review_sha256=review_sha256), "APPROVAL_MISMATCH")
+    rc = review_state.receipt
+    _need(rc is not None and rc.get("job_id") == job_id and rc.get("tests_ok") is True
+          and rc.get("contract_sha256") == job.sha256() and rc.get("policy_version") == pol.version
+          and rc.get("patch_sha256") == candidate["patch_sha256"] and rc.get("base_sha") == job.base_sha, "RECEIPT_MISMATCH")
+    _need(ev["evidence_sha256"] == rc.get("evidence_sha256") and ev["tree_sha256"] == rc.get("tree_sha256"), "EVIDENCE_MISMATCH")
+    _need(review.approval_matches(approval, candidate, job_id=job_id, evidence_sha256=rc["evidence_sha256"],
+                                  review_sha256=rc["review_sha256"]), "APPROVAL_MISMATCH")
     _need(not ledger.is_cancelled(job_id), "JOB_CANCELLED")
     body = {"v": 1, "job_id": job_id, "repo": job.repository.lower(), "base_branch": BASE_BRANCH, "base_sha": job.base_sha,
             "head_branch": f"agent/{job_id}", "patch_sha256": candidate["patch_sha256"], "files": list(candidate["files"]),
-            "tree_sha256": evidence["tree_sha256"], "evidence_sha256": evidence["evidence_sha256"],
-            "review_sha256": review_sha256, "contract_sha256": contract_sha256, "policy_version": pol.version,
+            "tree_sha256": rc["tree_sha256"], "evidence_sha256": rc["evidence_sha256"],
+            "review_sha256": rc["review_sha256"], "contract_sha256": contract_sha256, "policy_version": pol.version,
             "issued_at": now, "expires_at": now + ttl_seconds}
     auth = {"auth_id": "auth-" + _h(body)[:16], **body}
     ledger.issue(auth)
@@ -173,6 +179,9 @@ class Broker:
             self._ledger.check(a, now)
             _need(self._w.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
             _need(self._w.read_branch(a["repo"], a["head_branch"]) is None, "BRANCH_EXISTS")
+            prep = self._w.prepare_tree(a["repo"], a["base_sha"], candidate["patch"].decode("utf-8"))  # read-only dry run
+            _need(type(prep) is dict and set(prep) == {"tree_sha256", "files"} and prep["tree_sha256"] == a["tree_sha256"]
+                  and prep["files"] == sorted(a["files"]), "PREPARED_TREE_MISMATCH")  # known mismatch: fail before any mutation
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code, "proof": None}
         except Exception:  # noqa: BLE001  nothing was written, the authorization is still unused
@@ -181,7 +190,7 @@ class Broker:
             self._ledger.consume(a, now)
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code, "proof": None}
-        return self._write(a, candidate)
+        return self._write(a, candidate, now)
 
     @staticmethod
     def _revalidate(a, job, pol, candidate):
@@ -192,15 +201,15 @@ class Broker:
         _need(candidate["patch_sha256"] == a["patch_sha256"], "CANDIDATE_MISMATCH")
         _need(candidate["files"] == a["files"] and all(_path_ok(p, job.allowed_paths, pol) for p in a["files"]), "PATH_NOT_ALLOWED")
 
-    def _write(self, a, candidate) -> dict:
-        try:
+    def _write(self, a, candidate, now) -> dict:
+        try:  # create-only, expected base and expected tree: the host must refuse anything else
             res = self._w.create_branch_commit(a["repo"], a["head_branch"], a["base_sha"], candidate["patch"].decode("utf-8"),
-                                               _commit_message(a))
+                                               _commit_message(a), a["tree_sha256"])
         except Exception:  # noqa: BLE001  timeout or crash: the write may or may not have happened, so never write again
             return self._ambiguous(a, "WRITE_AMBIGUOUS")
         if type(res) is not dict or set(res) != {"head_sha", "tree_sha256"}:
             return self._ambiguous(a, "WRITE_AMBIGUOUS")
-        return self._prove_and_open(a)
+        return self._prove_and_open(a, now)
 
     def _ambiguous(self, a, code):
         self._ledger.set(a["auth_id"], "AMBIGUOUS")
@@ -221,7 +230,7 @@ class Broker:
               and b["files"] == sorted(a["files"]), "WRITE_MISMATCH")
         return b
 
-    def _prove_and_open(self, a) -> dict:
+    def _prove_and_open(self, a, now) -> dict:
         try:
             b = self._prove_branch(a)
         except AdapterDenied:
@@ -230,16 +239,32 @@ class Broker:
             return self._ambiguous(a, "PROOF_AMBIGUOUS")
         if b is None:
             return self._ambiguous(a, "PROOF_AMBIGUOUS")
-        return self._open_pr(a, b)
+        return self._open_pr(a, b, now)
 
-    def _open_pr(self, a, b) -> dict:
+    def _open_pr(self, a, b, now) -> dict:
+        """Read first. Open the PR only if it was never attempted and cancellation, expiry and base are still fine now.
+        An attempt is recorded before the request, so an unclear outcome is resolved by reading, never by asking again."""
         try:
             pr = self._w.find_pr(a["repo"], a["head_branch"])
-            if pr is None:
-                self._w.open_pr(a["repo"], a["head_branch"], a["base_branch"], _pr_title(a), _pr_body(a))
-                pr = self._w.find_pr(a["repo"], a["head_branch"])
         except Exception:  # noqa: BLE001
             return self._ambiguous(a, "PR_AMBIGUOUS")
+        if pr is None:
+            if self._ledger.entry(a["auth_id"])["pr_attempted"]:
+                return self._failed(a, "NEEDS_HUMAN")  # a PR request was made and nothing is there: unresolved, no more writes
+            try:
+                _need(not self._ledger.is_cancelled(a["job_id"]), "JOB_CANCELLED")
+                _need(now < a["expires_at"], "AUTHORIZATION_EXPIRED")
+                _need(self._w.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
+            except AdapterDenied as d:
+                return self._failed(a, d.code)  # the branch stays for a human; no PR is written
+            except Exception:  # noqa: BLE001
+                return self._ambiguous(a, "PR_AMBIGUOUS")
+            self._ledger.set(a["auth_id"], self._ledger.state(a["auth_id"]), pr_attempted=True)
+            try:
+                self._w.open_pr(a["repo"], a["head_branch"], a["base_branch"], _pr_title(a), _pr_body(a))
+                pr = self._w.find_pr(a["repo"], a["head_branch"])
+            except Exception:  # noqa: BLE001
+                return self._ambiguous(a, "PR_AMBIGUOUS")
         if not _pr_ok(pr, a, b["head_sha"]):
             return self._failed(a, "PR_MISMATCH")
         proof = {"job_id": a["job_id"], "auth_id": a["auth_id"], "repo": a["repo"], "branch": a["head_branch"],
@@ -250,7 +275,8 @@ class Broker:
         return {"outcome": "WRITTEN", "code": None, "proof": proof}
 
     def reconcile(self, auth, now: int) -> dict:
-        """One read-only look at the remote after an ambiguous write. It may open the PR once if the proven branch has none."""
+        """One read-only look at the remote after an ambiguous outcome. It never repeats an attempted mutation; it may open
+        the PR only if no PR request was ever made and every current condition still holds."""
         try:
             a = _auth_shape(auth)
             e = self._ledger.entry(a["auth_id"])
@@ -268,7 +294,7 @@ class Broker:
             return self._ambiguous(a, "RECONCILE_AMBIGUOUS")
         if b is None:
             return self._failed(a, "NO_WRITE_FOUND")  # the write never happened; a new authorization is needed to try again
-        out = self._open_pr(a, b)
+        out = self._open_pr(a, b, now)
         if out["outcome"] == "AMBIGUOUS":  # the second unclear outcome is not retried
             return self._failed(a, "NEEDS_HUMAN")
         return out
@@ -290,29 +316,60 @@ class Gate:
         self._c = _Restricted(checks, CHECK_OPS)   # cannot write branches or merge
         self._app = pinned_app_id
 
-    def publish(self, proof) -> dict:
-        """Publish the gate check for exactly the proven head, once, only if the remote still shows the approved state."""
+    def _verify(self, proof, now, *, need_unattempted):
+        _need(type(proof) is dict and type(proof.get("auth_id")) is str, "PROOF_MISMATCH")
+        e = self._ledger.entry(proof["auth_id"])
+        _need(e is not None and e["state"] == "WRITTEN", "NOT_WRITTEN")
+        _need(e["proof_sha256"] == _h(proof), "PROOF_MISMATCH")  # a forged or edited proof has a different hash
+        a = e["auth"]
+        _need(not self._ledger.is_cancelled(a["job_id"]), "JOB_CANCELLED")
+        if need_unattempted:
+            _need(e["gate"] != "PUBLISHED", "ALREADY_PUBLISHED")
+            _need(e["gate"] is None, "ALREADY_ATTEMPTED")  # one attempt per authorization, even after an unclear result
+        return e, a
+
+    def publish(self, proof, now: int) -> dict:
+        """Publish the gate check for exactly the proven head, once, only if the remote and the job are still as approved."""
         try:
-            _need(type(proof) is dict and type(proof.get("auth_id")) is str, "PROOF_MISMATCH")
-            e = self._ledger.entry(proof["auth_id"])
-            _need(e is not None and e["state"] == "WRITTEN", "NOT_WRITTEN")
-            _need(e["proof_sha256"] == _h(proof), "PROOF_MISMATCH")  # a forged or edited proof has a different hash
-            a = e["auth"]
-            _need(not self._ledger.is_cancelled(a["job_id"]), "JOB_CANCELLED")
-            _need(not e["gate_published"], "ALREADY_PUBLISHED")
+            e, a = self._verify(proof, now, need_unattempted=True)
+            _need(type(now) is int and now < a["expires_at"], "AUTHORIZATION_EXPIRED")
             _need(self._c.identity() == self._app, "GATE_IDENTITY_MISMATCH")
+            _need(self._r.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
             b = self._r.read_branch(a["repo"], a["head_branch"])
             _need(type(b) is dict and b.get("head_sha") == proof["head_sha"], "HEAD_MOVED")  # a new head has no check
             _need(b.get("parent_sha") == a["base_sha"] and b.get("tree_sha256") == a["tree_sha256"]
                   and b.get("files") == sorted(a["files"]), "TREE_MISMATCH")
-            _need(_pr_ok(self._r.find_pr(a["repo"], a["head_branch"]), a, proof["head_sha"]), "PR_MISMATCH")
-            self._c.publish_check(a["repo"], proof["head_sha"], CHECK_NAME)
+            pr = self._r.find_pr(a["repo"], a["head_branch"])
+            _need(_pr_ok(pr, a, proof["head_sha"]) and pr["number"] == proof["pr_number"], "PR_MISMATCH")
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code}
-        except Exception:  # noqa: BLE001  unknown failure: assume nothing was published and do not report success
+        except Exception:  # noqa: BLE001  a read failed before anything was attempted
             return {"outcome": "DENIED", "code": "GATE_UNAVAILABLE"}
-        self._ledger.set(proof["auth_id"], "WRITTEN", gate_published=True)
+        self._ledger.set(proof["auth_id"], "WRITTEN", gate="ATTEMPTED")  # recorded before the request is made
+        try:
+            self._c.publish_check(a["repo"], proof["head_sha"], CHECK_NAME)
+            seen = self._c.list_checks(a["repo"], proof["head_sha"])
+        except Exception:  # noqa: BLE001  unknown whether a check exists: never claim success, never publish again
+            return {"outcome": "AMBIGUOUS", "code": "GATE_AMBIGUOUS"}
+        if not required_check_satisfied(seen, a["repo"], proof["head_sha"], self._app):
+            return {"outcome": "AMBIGUOUS", "code": "GATE_AMBIGUOUS"}
+        self._ledger.set(proof["auth_id"], "WRITTEN", gate="PUBLISHED")
         return {"outcome": "PUBLISHED", "code": None, "head_sha": proof["head_sha"]}
+
+    def reconcile_gate(self, proof) -> dict:
+        """Read-only follow-up to an unclear publish: record success only if the pinned check is really there."""
+        try:
+            e, a = self._verify(proof, 0, need_unattempted=False)
+            _need(e["gate"] == "ATTEMPTED", "NOT_ATTEMPTED")
+            seen = self._c.list_checks(a["repo"], proof["head_sha"])
+        except AdapterDenied as d:
+            return {"outcome": "DENIED", "code": d.code}
+        except Exception:  # noqa: BLE001
+            return {"outcome": "NEEDS_HUMAN", "code": "GATE_UNAVAILABLE"}
+        if required_check_satisfied(seen, a["repo"], proof["head_sha"], self._app):
+            self._ledger.set(proof["auth_id"], "WRITTEN", gate="PUBLISHED")
+            return {"outcome": "PUBLISHED", "code": None, "head_sha": proof["head_sha"]}
+        return {"outcome": "NEEDS_HUMAN", "code": "GATE_NOT_FOUND"}  # no second publish: a human or a new authorization decides
 
 
 def required_check_satisfied(checks, repo: str, head_sha: str, pinned_app_id: int) -> bool:

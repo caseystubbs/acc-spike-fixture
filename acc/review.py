@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 
 from . import agent
 from .agent import AdapterDenied, _clean, _need, _path_ok, contains_secret
@@ -64,6 +65,31 @@ def _h(o) -> str:
 
 # --- independent evidence ---------------------------------------------------------------------------------------
 
+_DIGEST_KEYS = ("base_sha", "patch_sha256", "tree_sha256", "applied_files", "command", "exit_code", "tests_passed",
+                "tests_failed", "log_sha256")
+
+
+def _digest(ev: dict) -> str:
+    return _h({k: ev[k] for k in _DIGEST_KEYS})
+
+
+def tests_ok_of(ev: dict) -> bool:
+    return ev["exit_code"] == 0 and ev["tests_failed"] == 0 and ev["tests_passed"] >= 1
+
+
+def verify_evidence(ev) -> dict:
+    """Recompute the digest and the pass/fail result from the full evidence. A copy with any field changed is refused."""
+    _need(type(ev) is dict and set(ev) == set(_DIGEST_KEYS) | {"evidence_sha256", "tests_ok"}, "EVIDENCE_TAMPERED")
+    ok = (all(type(ev[k]) is str and _HEX64.fullmatch(ev[k]) for k in ("patch_sha256", "tree_sha256", "log_sha256", "evidence_sha256"))
+          and all(type(ev[k]) is int and not isinstance(ev[k], bool) and 0 <= ev[k] <= 100_000
+                  for k in ("exit_code", "tests_passed", "tests_failed"))
+          and type(ev["base_sha"]) is str and type(ev["command"]) is str
+          and type(ev["applied_files"]) is list and all(type(p) is str for p in ev["applied_files"])
+          and ev["applied_files"] == sorted(ev["applied_files"]))
+    _need(ok and ev["evidence_sha256"] == _digest(ev) and ev["tests_ok"] is tests_ok_of(ev), "EVIDENCE_TAMPERED")
+    return ev
+
+
 def gather_evidence(sandbox, job, pol: Policy, candidate: dict, request_id: str) -> dict:
     """Ask the isolated evidence sandbox to apply the patch to the base and run the allowed command, then verify the
     answer against the candidate, the job scope and this request. Nothing from the agent's own claims is trusted."""
@@ -88,8 +114,8 @@ def gather_evidence(sandbox, job, pol: Policy, candidate: dict, request_id: str)
     _need(set(applied) == set(candidate["files"]), "SCOPE_MISMATCH")
     ev = {k: raw[k] for k in sorted(_EVIDENCE_KEYS - {"request_id"})}
     ev["applied_files"] = sorted(applied)
-    ev["tests_ok"] = raw["exit_code"] == 0 and raw["tests_failed"] == 0 and raw["tests_passed"] >= 1
-    ev["evidence_sha256"] = _h({k: v for k, v in ev.items() if k != "tests_ok"})  # excludes the per-call request id
+    ev["tests_ok"] = tests_ok_of(ev)
+    ev["evidence_sha256"] = _digest(ev)  # excludes the per-call request id
     return ev
 
 
@@ -146,6 +172,7 @@ class ReviewState:
     requests: frozenset = frozenset()   # evidence request ids already used
     status: str = "ACTIVE"              # ACTIVE APPROVED REJECTED NEEDS_HUMAN PAUSED CANCELLED
     approved_candidate: str | None = None
+    receipt: object = None              # read-only record of exactly what was approved; set only by an APPROVED review
 
 
 def new_state(job_id: str, review_budget_cents: int) -> ReviewState:
@@ -217,7 +244,7 @@ def review_candidate(state: ReviewState, job, pol: Policy, candidate: dict, sand
     except Exception:  # noqa: BLE001  anything unforeseen in reviewer data is a malformed review, still accounted
         return _blocked(state, "MALFORMED_REVIEW")
     state = replace(state, reviews=state.reviews + 1, seen=state.seen | {key})
-    return _decide(state, candidate, ev, review)
+    return _decide(state, candidate, ev, review, job, pol)
 
 
 def _blocked(state, code):
@@ -227,7 +254,7 @@ def _blocked(state, code):
     return _done(state, "BLOCKED", code)
 
 
-def _decide(state, candidate, ev, review):
+def _decide(state, candidate, ev, review, job, pol):
     d, blocking = review["decision"], list(review["blocking_findings"])
     base = {"nonblocking_count": len(review["non_blocking_findings"]), "reviews": state.reviews}
     if d == "REJECT":
@@ -243,8 +270,10 @@ def _decide(state, candidate, ev, review):
     if not blocking:
         approval = {"job_id": state.job_id, "patch_sha256": candidate["patch_sha256"], "base_sha": candidate["base_sha"],
                     "evidence_sha256": ev["evidence_sha256"], "review_sha256": _h(review), "files": list(candidate["files"])}
-        return _done(replace(state, status="APPROVED", approved_candidate=candidate["patch_sha256"]), "APPROVED",
-                     approval=approval, **base)
+        receipt = MappingProxyType({**approval, "tree_sha256": ev["tree_sha256"], "tests_ok": True,
+                                    "contract_sha256": job.sha256(), "policy_version": pol.version})
+        return _done(replace(state, status="APPROVED", approved_candidate=candidate["patch_sha256"], receipt=receipt),
+                     "APPROVED", approval=approval, **base)
     if state.revisions_used >= MAX_REVISIONS:  # the third revision also failed: stop, do not loop
         return _done(replace(state, status="PAUSED"), "PAUSED", "REVISIONS_EXHAUSTED", **base)
     return _done(replace(state, revisions_used=state.revisions_used + 1), "REVISE", code, blocking_findings=blocking,

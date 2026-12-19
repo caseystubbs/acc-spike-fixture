@@ -15,6 +15,7 @@ from tests.test_review import Reviewer, ScriptSandbox, candidate, expected, go, 
 REPO = "caseystubbs/acc-spike-fixture"
 APP = 6290994
 NOW_S, TTL = 1000, 600
+GATE_NOW = NOW_S + 5
 BASE_FILES = {"fixture/test_helper.py": "# tests\n", "acc/policy.json": "{}\n"}
 
 
@@ -37,6 +38,7 @@ class FakeRemote:
     def __init__(self):
         self.main = {"head_sha": JC.base_sha, "files": dict(BASE_FILES)}
         self.branches, self.prs, self.calls, self.faults, self.messages = {}, {}, [], {}, []
+        self.after_create = None
 
     def _fault(self, op):
         return self.faults.get(op)
@@ -54,25 +56,40 @@ class FakeRemote:
         b = self.branches.get(branch)
         return None if b is None else {k: copy.deepcopy(b[k]) for k in ("head_sha", "parent_sha", "tree_sha256", "files")}
 
-    def _put(self, branch, base_sha, patch, extra=None):
+    def _tree(self, patch, extra=None):
         files = apply_new_files(self.main["files"], patch)
         if extra:
             files[extra] = "extra\n"
+        return files
+
+    def prepare_tree(self, repo, base_sha, patch):  # read-only dry run of what a commit would contain
+        self.calls.append("prepare_tree")
+        if self._fault("prepare") == "raise":
+            raise TimeoutError("x")
+        files = self._tree(patch, extra="fixture/sneaky.py" if self._fault("prepare") == "wrong_tree" else None)
+        return {"tree_sha256": tree_hash(files), "files": sorted(k for k in files if self.main["files"].get(k) != files[k])}
+
+    def _put(self, branch, base_sha, patch, extra=None):
+        files = self._tree(patch, extra)
         changed = sorted(k for k in files if self.main["files"].get(k) != files[k])
         self.branches[branch] = {"head_sha": hashlib.sha256((base_sha + patch + (extra or "")).encode()).hexdigest()[:40],
                                  "parent_sha": base_sha, "tree_sha256": tree_hash(files), "files": changed}
 
-    def create_branch_commit(self, repo, branch, base_sha, patch, message):
+    def create_branch_commit(self, repo, branch, base_sha, patch, message, expected_tree_sha256):
         self.calls.append("create_branch_commit")
         self.messages.append(message)
+        f = self._fault("create")
         if base_sha != self.main["head_sha"] or branch in self.branches:
             raise ValueError("create-only write refused")
-        f = self._fault("create")
+        if tree_hash(self._tree(patch)) != expected_tree_sha256 and f != "violate_contract":
+            raise ValueError("expected-tree write refused")  # refused before anything is written
         if f == "before":
             raise TimeoutError("x")
-        self._put(branch, base_sha, patch, extra="fixture/sneaky.py" if f == "wrong_tree" else None)
+        self._put(branch, base_sha, patch, extra="fixture/sneaky.py" if f == "violate_contract" else None)
         if f == "after":
             raise TimeoutError("x")
+        if self.after_create:
+            self.after_create()
         if f == "garbage":
             return "ok"
         b = self.branches[branch]
@@ -104,15 +121,24 @@ class FakeRemote:
 
 class FakeChecks:
     def __init__(self, app_id=APP):
-        self.app_id, self.store, self.fail = app_id, [], False
+        self.app_id, self.store, self.mode, self.publishes = app_id, [], None, 0  # mode: before, after, drop
 
     def identity(self):
         return self.app_id
 
     def publish_check(self, repo, head_sha, name):
-        if self.fail:
+        self.publishes += 1
+        if self.mode == "before":
             raise TimeoutError("x")
-        self.store.append({"repo": repo, "head_sha": head_sha, "name": name, "conclusion": "success", "app_id": self.app_id})
+        if self.mode != "drop":
+            self.store.append({"repo": repo, "head_sha": head_sha, "name": name, "conclusion": "success", "app_id": self.app_id})
+        if self.mode == "after":
+            raise TimeoutError("x")
+
+    def list_checks(self, repo, head_sha):
+        if self.mode == "list_fails":
+            raise TimeoutError("x")
+        return [dict(c) for c in self.store if c["head_sha"] == head_sha]
 
     def forge(self, app_id, repo, head_sha, name="acc/gate", conclusion="success"):  # what a worker could try
         self.store.append({"repo": repo, "head_sha": head_sha, "name": name, "conclusion": conclusion, "app_id": app_id})
@@ -140,7 +166,7 @@ class World:
 
     def authorize(self, **over):
         kw = dict(job_id=JOB, contract_sha256=JC.sha256(), candidate=self.cand, evidence=self.ev, approval=self.approval,
-                  review_sha256=self.rh, review_state=self.rs, now=NOW_S, ttl_seconds=TTL)
+                  review_state=self.rs, now=NOW_S, ttl_seconds=TTL)
         kw.update(over)
         job = kw.pop("job", JC)
         return broker.authorize(self.ledger, job, POL, **kw)
@@ -166,7 +192,7 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(w.remote.main, {"head_sha": JC.base_sha, "files": BASE_FILES})  # main untouched, nothing merged
         self.assertEqual((w.remote.count("create_branch_commit"), w.remote.count("open_pr"), w.remote.count("merge_pr")), (1, 1, 0))
         self.assertEqual(w.checks.store, [])  # the broker published no check
-        g = w.gate.publish(p)
+        g = w.gate.publish(p, GATE_NOW)
         self.assertEqual((g["outcome"], g["head_sha"]), ("PUBLISHED", p["head_sha"]))
         self.assertTrue(broker.required_check_satisfied(w.checks.store, REPO, p["head_sha"], APP))
         self.assertEqual(w.state(), "WRITTEN")
@@ -187,6 +213,66 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(w.remote.count("merge_pr"), 0)
 
 
+def reseal(ev, **changes):
+    """What a forger would do: change fields, then recompute a self-consistent digest and pass flag."""
+    ev = {**ev, **changes}
+    ev["tests_ok"] = review.tests_ok_of(ev)
+    ev["evidence_sha256"] = review._digest(ev)
+    return ev
+
+
+class ReceiptBindingTests(unittest.TestCase):
+    """Review blocker 1: authorization compares full recomputed evidence and the approval with the review's own receipt."""
+
+    def setUp(self):
+        self.w = World(authorize=False)
+
+    def test_tampered_tree_and_test_result_with_unchanged_digest_are_refused(self):
+        w = self.w
+        reproduced = {**w.ev, "tree_sha256": sha(b"another tree"), "tests_failed": 8, "exit_code": 1}  # digest and tests_ok unchanged
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence=reproduced)
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence={**w.ev, "tree_sha256": sha(b"another tree")})
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence={**w.ev, "tests_failed": 8, "exit_code": 1})
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence={**w.ev, "tests_ok": False})
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence={**w.ev, "extra": 1})
+        denied("EVIDENCE_TAMPERED", w.authorize, evidence={**w.ev, "exit_code": True})
+        self.assertEqual(w.ledger._e, {})
+
+    def test_a_forger_who_reseals_the_digest_still_does_not_match_the_reviewed_receipt(self):
+        w = self.w
+        other_tree = reseal(w.ev, tree_sha256=sha(b"another tree"))  # internally consistent, passing, but not what was reviewed
+        self.assertTrue(review.verify_evidence(other_tree)["tests_ok"])
+        denied("EVIDENCE_MISMATCH", w.authorize, evidence=other_tree)
+        denied("EVIDENCE_NOT_PASSING", w.authorize, evidence=reseal(w.ev, exit_code=1, tests_failed=8))
+        denied("EVIDENCE_MISMATCH", w.authorize, evidence=reseal(w.ev, log_sha256=sha(b"other log")))
+        self.assertEqual(w.ledger._e, {})
+
+    def test_substituted_review_digest_in_the_approval_is_refused(self):
+        w = self.w
+        denied("APPROVAL_MISMATCH", w.authorize, approval={**w.approval, "review_sha256": sha(b"another review")})
+        denied("APPROVAL_MISMATCH", w.authorize, approval={**w.approval, "evidence_sha256": sha(b"another")})
+        import inspect
+        self.assertNotIn("review_sha256", inspect.signature(broker.authorize).parameters)  # no caller-supplied review digest
+
+    def test_receipt_binds_contract_policy_job_and_candidate(self):
+        w = self.w
+        rc = dict(w.rs.receipt)
+        for name, bad in (("contract", {**rc, "contract_sha256": sha(b"other contract")}), ("policy", {**rc, "policy_version": "other"}),
+                          ("job", {**rc, "job_id": "job-8"}), ("candidate", {**rc, "patch_sha256": sha(b"other")}),
+                          ("tests", {**rc, "tests_ok": False}), ("base", {**rc, "base_sha": "c" * 40})):
+            with self.subTest(name=name):
+                denied("RECEIPT_MISMATCH", w.authorize, review_state=dataclasses.replace(w.rs, receipt=bad))
+        denied("RECEIPT_MISMATCH", w.authorize, review_state=dataclasses.replace(w.rs, receipt=None))
+        changed = dataclasses.replace(JC, goal="a different goal")  # a different contract with its own consistent hash
+        denied("RECEIPT_MISMATCH", w.authorize, job=changed, contract_sha256=changed.sha256())
+        with self.assertRaises(TypeError):
+            w.rs.receipt["tree_sha256"] = "x"  # the receipt cannot be edited in place
+        self.assertEqual(rc["review_sha256"], w.approval["review_sha256"])
+
+    def test_the_valid_path_still_issues(self):
+        self.assertEqual(self.w.authorize()["tree_sha256"], self.w.tree)
+
+
 class AuthorizeNegativeTests(unittest.TestCase):
     def test_each_bad_input_is_refused_and_nothing_is_issued(self):
         w = World(authorize=False)
@@ -200,15 +286,14 @@ class AuthorizeNegativeTests(unittest.TestCase):
             ("CANDIDATE_INVALID", dict(candidate={**w.cand, "patch": w.cand["patch"].replace(b"return 1", b"return 2")})),
             ("CANDIDATE_INVALID", dict(candidate={**w.cand, "base_sha": "b" * 40})),
             ("EVIDENCE_NOT_PASSING", dict(evidence=fail_ev)),
-            ("EVIDENCE_MISMATCH", dict(evidence={**w.ev, "patch_sha256": sha(b"x")})),
-            ("EVIDENCE_MISMATCH", dict(evidence={**w.ev, "base_sha": "b" * 40})),
-            ("EVIDENCE_MISMATCH", dict(evidence={**w.ev, "applied_files": ["fixture/other.py"]})),
+            ("EVIDENCE_TAMPERED", dict(evidence={**w.ev, "patch_sha256": sha(b"x")})),
+            ("EVIDENCE_TAMPERED", dict(evidence={**w.ev, "base_sha": "b" * 40})),
+            ("EVIDENCE_TAMPERED", dict(evidence={**w.ev, "applied_files": ["fixture/other.py"]})),
             ("REVIEW_NOT_APPROVED", dict(review_state=state())),
             ("REVIEW_NOT_APPROVED", dict(review_state=review.cancel(w.rs))),
             ("REVIEW_NOT_APPROVED", dict(review_state=dataclasses.replace(w.rs, approved_candidate=sha(b"other")))),
             ("BUDGET_EXCEEDED", dict(review_state=dataclasses.replace(w.rs, spent_cents=w.rs.review_budget_cents + 1))),
             ("APPROVAL_MISMATCH", dict(approval={k: v for k, v in w.approval.items() if k not in ("evidence_sha256", "review_sha256")})),
-            ("APPROVAL_MISMATCH", dict(review_sha256=sha(b"other"))),
             ("EVIDENCE_MISMATCH", dict(candidate=other)),  # a different valid candidate with the first one's evidence and approval
             ("BAD_TTL", dict(ttl_seconds=0)), ("BAD_TTL", dict(ttl_seconds=broker.MAX_TTL_SECONDS + 1)),
             ("BAD_JOB_ID", dict(job_id="job-7; rm")),
@@ -282,11 +367,11 @@ class ExecuteNegativeTests(unittest.TestCase):
         again = w.execute()
         self.assertEqual((again["outcome"], again["code"]), ("DENIED", "AUTHORIZATION_USED"))
         self.assertEqual(w.remote.count("create_branch_commit", "open_pr"), 2)  # one write and one PR, no more
-        w = World(faults={"create": "wrong_tree"})  # the remote ends up with an extra file: not the approved tree
+        w = World(faults={"create": "violate_contract"})
         out = w.execute()
         self.assertEqual((out["outcome"], out["code"], w.state()), ("FAILED", "WRITE_MISMATCH", "FAILED"))
         self.assertEqual((w.remote.count("open_pr"), w.remote.prs), (0, {}))
-        self.assertEqual(w.gate.publish({"auth_id": w.auth["auth_id"]})["code"], "NOT_WRITTEN")
+        self.assertEqual(w.gate.publish({"auth_id": w.auth["auth_id"]}, GATE_NOW)["code"], "NOT_WRITTEN")
         self.assertEqual(w.checks.store, [])
 
 
@@ -297,13 +382,13 @@ class AmbiguousWriteTests(unittest.TestCase):
         self.assertEqual((out["outcome"], out["code"], w.state()), ("AMBIGUOUS", "WRITE_AMBIGUOUS", "AMBIGUOUS"))
         self.assertEqual(w.execute()["code"], "AUTHORIZATION_USED")  # no blind retry
         self.assertEqual(w.remote.count("create_branch_commit"), 1)
-        self.assertEqual(w.gate.publish({"auth_id": w.auth["auth_id"]})["code"], "NOT_WRITTEN")
+        self.assertEqual(w.gate.publish({"auth_id": w.auth["auth_id"]}, GATE_NOW)["code"], "NOT_WRITTEN")
         rec = w.broker.reconcile(w.auth, NOW_S + 2)
         self.assertEqual((rec["outcome"], w.state()), ("WRITTEN", "WRITTEN"))
         self.assertEqual((w.remote.count("create_branch_commit"), w.remote.count("open_pr")), (1, 1))
         self.assertEqual(rec["proof"]["tree_sha256"], w.tree)
         self.assertEqual(w.broker.reconcile(w.auth, NOW_S + 3)["code"], "NOT_AMBIGUOUS")
-        self.assertEqual(w.gate.publish(rec["proof"])["outcome"], "PUBLISHED")
+        self.assertEqual(w.gate.publish(rec["proof"], GATE_NOW)["outcome"], "PUBLISHED")
 
     def test_timeout_before_the_write_finds_nothing_and_needs_a_new_authorization(self):
         w = World(faults={"create": "before"})
@@ -350,30 +435,132 @@ class AmbiguousWriteTests(unittest.TestCase):
         w = World()
         orig = w.remote.create_branch_commit
 
-        def other_parent(repo, branch, base_sha, patch, message):  # the host answers normally but the commit has another parent
-            res = orig(repo, branch, base_sha, patch, message)
+        def other_parent(repo, branch, base_sha, patch, message, tree):  # the host answers normally but the commit has another parent
+            res = orig(repo, branch, base_sha, patch, message, tree)
             w.remote.branches[branch]["parent_sha"] = "d" * 40
             return res
         w.remote.create_branch_commit = other_parent
         out = w.execute()
         self.assertEqual((out["outcome"], out["code"], w.remote.count("open_pr")), ("FAILED", "WRITE_MISMATCH", 0))
 
-    def test_pr_timeouts_reconcile_without_opening_a_second_pr(self):
-        w = World(faults={"pr": "after"})
+    def test_pr_timeouts_are_resolved_by_reading_and_never_by_asking_again(self):
+        w = World(faults={"pr": "after"})  # the PR was created, the reply was lost
         self.assertEqual((w.execute()["code"], w.state()), ("PR_AMBIGUOUS", "AMBIGUOUS"))
         rec = w.broker.reconcile(w.auth, NOW_S + 2)
         self.assertEqual((rec["outcome"], w.remote.count("open_pr"), len(w.remote.prs)), ("WRITTEN", 1, 1))
-        w = World(faults={"pr": "before"})
+        w = World(faults={"pr": "before"})  # the request failed in an unknown way: nothing found, so stop; do not ask twice
         self.assertEqual(w.execute()["code"], "PR_AMBIGUOUS")
-        w.remote.faults["pr"] = "before"
-        rec = w.broker.reconcile(w.auth, NOW_S + 2)  # the one allowed attempt also times out: stop for a human
+        rec = w.broker.reconcile(w.auth, NOW_S + 2)
         self.assertEqual((rec["outcome"], rec["code"], w.state()), ("FAILED", "NEEDS_HUMAN", "FAILED"))
-        self.assertEqual(w.remote.count("open_pr"), 2)
+        self.assertEqual((w.remote.count("open_pr"), w.remote.prs), (1, {}))
+        self.assertEqual(w.broker.reconcile(w.auth, NOW_S + 3)["code"], "NOT_AMBIGUOUS")
+
+    def test_a_pr_that_was_never_attempted_is_opened_once_only_when_everything_is_still_current(self):
+        w = World(faults={"create": "after"})  # branch exists, no PR request was ever made
+        w.execute()
+        rec = w.broker.reconcile(w.auth, NOW_S + 2)
+        self.assertEqual((rec["outcome"], w.remote.count("open_pr")), ("WRITTEN", 1))
+
+
+class ReconcileStopsWritingTests(unittest.TestCase):
+    """Review blocker 2: cancellation, expiry, base change and earlier attempts stop every further write."""
+
+    def ambiguous_branch(self):
+        w = World(faults={"create": "after"})
+        self.assertEqual(w.execute()["code"], "WRITE_AMBIGUOUS")
+        return w
+
+    def test_reconcile_after_cancel_expiry_or_base_change_opens_no_pr(self):
+        for name, setup, now, code in (("cancel", lambda w: w.ledger.cancel(JOB), NOW_S + 2, "JOB_CANCELLED"),
+                                       ("expiry", lambda w: None, NOW_S + TTL, "AUTHORIZATION_EXPIRED"),
+                                       ("both", lambda w: w.ledger.cancel(JOB), NOW_S + TTL + 50, "JOB_CANCELLED"),
+                                       ("base moved", lambda w: w.remote.main.update(head_sha="e" * 40), NOW_S + 2, "STALE_BASE")):
+            with self.subTest(name=name):
+                w = self.ambiguous_branch()
+                setup(w)
+                rec = w.broker.reconcile(w.auth, now)
+                self.assertEqual((rec["outcome"], rec["code"], w.state()), ("FAILED", code, "FAILED"))
+                self.assertEqual((w.remote.count("open_pr"), w.remote.count("create_branch_commit"), w.remote.prs), (0, 1, {}))
+                self.assertEqual(w.checks.store, [])
+
+    def test_cancel_between_the_branch_write_and_the_pr_stops_the_first_run_too(self):
+        w = World()
+        w.remote.after_create = lambda: w.ledger.cancel(JOB)
+        out = w.execute()
+        self.assertEqual((out["outcome"], out["code"], w.remote.count("open_pr"), w.remote.prs), ("FAILED", "JOB_CANCELLED", 0, {}))
+        w = World()
+        out = w.execute(now=NOW_S + TTL - 1)  # still valid on entry
+        self.assertEqual(out["outcome"], "WRITTEN")
+
+    def test_an_unresolved_pr_request_is_never_repeated_even_if_the_reconcile_is_current(self):
         w = World(faults={"pr": "before"})
         w.execute()
-        w.remote.faults.clear()
-        self.assertEqual(w.broker.reconcile(w.auth, NOW_S + 2)["outcome"], "WRITTEN")  # opens the missing PR exactly once
-        self.assertEqual(w.remote.count("open_pr"), 2)
+        rec = w.broker.reconcile(w.auth, NOW_S + 2)
+        self.assertEqual((rec["code"], w.remote.count("open_pr")), ("NEEDS_HUMAN", 1))
+        w2 = World(faults={"pr": "before"})
+        w2.execute()
+        w2.remote.faults.clear()  # even if the host recovers, the earlier request is not repeated
+        rec = w2.broker.reconcile(w2.auth, NOW_S + 2)
+        self.assertEqual((rec["code"], w2.remote.count("open_pr"), w2.remote.prs), ("NEEDS_HUMAN", 1, {}))
+
+    def test_a_failed_read_during_reconcile_stops_for_a_human_without_writing(self):
+        w = self.ambiguous_branch()
+        w.remote.find_pr = lambda repo, head: (_ for _ in ()).throw(TimeoutError("x"))
+        rec = w.broker.reconcile(w.auth, NOW_S + 2)
+        self.assertEqual((rec["outcome"], rec["code"], w.state(), w.remote.count("open_pr")), ("FAILED", "NEEDS_HUMAN", "FAILED", 0))
+
+    def test_a_branch_write_attempt_is_never_repeated_by_reconcile(self):
+        w = World(faults={"create": "before"})
+        w.execute()
+        for now in (NOW_S + 2, NOW_S + TTL + 5):
+            rec = w.broker.reconcile(w.auth, now)
+            self.assertIn(rec["code"], ("NO_WRITE_FOUND", "NOT_AMBIGUOUS"))
+        self.assertEqual(w.remote.count("create_branch_commit"), 1)
+        self.assertTrue(w.ledger.entry(w.auth["auth_id"])["branch_attempted"])
+
+
+class PreparedTreeTests(unittest.TestCase):
+    """Review blocker 1 (second half): known tree mismatches fail before any mutation; readback is the second defence."""
+
+    def test_a_prepared_tree_with_extra_files_is_refused_before_anything_is_created(self):
+        w = World(faults={"prepare": "wrong_tree"})
+        out = w.execute()
+        self.assertEqual((out["outcome"], out["code"], w.state()), ("DENIED", "PREPARED_TREE_MISMATCH", "ISSUED"))
+        self.assertEqual((w.remote.count("create_branch_commit", "open_pr"), w.remote.branches, w.remote.prs), (0, {}, {}))
+        self.assertNotIn("fixture/sneaky.py", json.dumps(w.remote.branches))
+
+    def test_a_prepared_tree_must_match_in_both_hash_and_file_list(self):
+        for name, change in (("hash only", lambda prep: {**prep, "tree_sha256": sha(b"other")}),
+                             ("files only", lambda prep: {**prep, "files": prep["files"] + ["fixture/more.py"]}),
+                             ("extra key", lambda prep: {**prep, "note": "x"}), ("not a dict", lambda prep: None)):
+            with self.subTest(name=name):
+                w = World()
+                orig = w.remote.prepare_tree
+                w.remote.prepare_tree = lambda *a, orig=orig, change=change: change(orig(*a))
+                out = w.execute()
+                self.assertEqual((out["code"], w.state(), w.remote.count("create_branch_commit"), w.remote.branches),
+                                 ("PREPARED_TREE_MISMATCH", "ISSUED", 0, {}))
+
+    def test_an_unreadable_prepare_denies_without_consuming(self):
+        w = World(faults={"prepare": "raise"})
+        out = w.execute()
+        self.assertEqual((out["code"], w.state(), w.remote.count("create_branch_commit")), ("REMOTE_READ_FAILED", "ISSUED", 0))
+
+    def test_the_write_carries_the_expected_tree_and_the_host_refuses_a_different_one(self):
+        w = World()
+        w.execute()
+        self.assertEqual(w.remote.branches["agent/job-7"]["tree_sha256"], w.tree)
+        w2 = World()
+        with self.assertRaises(ValueError):  # the mock host enforces create-only, expected base and expected tree
+            w2.remote.create_branch_commit(REPO, "agent/job-7", JC.base_sha, w2.cand["patch"].decode(), "m", sha(b"not the tree"))
+        self.assertEqual(w2.remote.branches, {})
+
+    def test_a_host_that_ignores_the_expected_tree_is_still_caught_by_readback(self):
+        w = World(faults={"create": "violate_contract"})
+        out = w.execute()
+        self.assertEqual((out["outcome"], out["code"], w.state(), w.remote.count("open_pr")), ("FAILED", "WRITE_MISMATCH", "FAILED", 0))
+        self.assertEqual(w.checks.store, [])
+
 
     def test_reconcile_is_limited_and_needs_a_known_ambiguous_authorization(self):
         w = World(faults={"create": "after"})
@@ -393,6 +580,80 @@ class AmbiguousWriteTests(unittest.TestCase):
         self.assertEqual((out["outcome"], out["code"]), ("FAILED", "PR_MISMATCH"))
 
 
+class GateAttemptTests(unittest.TestCase):
+    """Review blocker 3: the gate checks the current base, exact PR, job and expiry, and makes one attempt only."""
+
+    def written(self, **kw):
+        w = World(**kw)
+        return w, w.execute()["proof"]
+
+    def test_current_base_pr_identity_and_expiry_are_required(self):
+        w, p = self.written()
+        w.remote.main["head_sha"] = "e" * 40  # main moved since the authorization
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "STALE_BASE")
+        w.remote.main["head_sha"] = JC.base_sha
+        self.assertEqual(w.gate.publish(p, NOW_S + TTL)["code"], "AUTHORIZATION_EXPIRED")
+        self.assertEqual(w.gate.publish(p, NOW_S + TTL + 100)["code"], "AUTHORIZATION_EXPIRED")
+        self.assertEqual(w.gate.publish(p, "soon")["code"], "AUTHORIZATION_EXPIRED")
+        pr = w.remote.prs["agent/job-7"]
+        for name, change in (("another PR number", {"number": 42}), ("closed", {"state": "closed"}), ("merged", {"merged": True}),
+                             ("other base", {"base": "release"}), ("other head", {"head_sha": "9" * 40})):
+            with self.subTest(name=name):
+                saved = dict(pr)
+                pr.update(change)
+                self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "PR_MISMATCH")
+                pr.clear()
+                pr.update(saved)
+        w.ledger.cancel(JOB)
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "JOB_CANCELLED")
+        self.assertEqual((w.checks.store, w.checks.publishes), ([], 0))
+        self.assertIsNone(w.ledger.entry(w.auth["auth_id"])["gate"])  # refusals before an attempt leave it unattempted
+
+    def test_publish_then_timeout_cannot_publish_twice(self):
+        w, p = self.written()
+        w.checks.mode = "after"  # the check was created, the reply was lost
+        out = w.gate.publish(p, GATE_NOW)
+        self.assertEqual((out["outcome"], out["code"]), ("AMBIGUOUS", "GATE_AMBIGUOUS"))
+        w.checks.mode = None
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_ATTEMPTED")
+        self.assertEqual((len(w.checks.store), w.checks.publishes), (1, 1))
+        rec = w.gate.reconcile_gate(p)
+        self.assertEqual((rec["outcome"], rec["head_sha"]), ("PUBLISHED", p["head_sha"]))
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_PUBLISHED")
+        self.assertEqual((len(w.checks.store), w.checks.publishes), (1, 1))
+
+    def test_an_unclear_publish_with_no_check_found_pauses_and_never_claims_success(self):
+        for mode in ("before", "drop"):
+            with self.subTest(mode=mode):
+                w, p = self.written()
+                w.checks.mode = mode
+                self.assertEqual(w.gate.publish(p, GATE_NOW)["outcome"], "AMBIGUOUS")
+                w.checks.mode = None
+                self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_ATTEMPTED")
+                rec = w.gate.reconcile_gate(p)
+                self.assertEqual((rec["outcome"], rec["code"]), ("NEEDS_HUMAN", "GATE_NOT_FOUND"))
+                self.assertEqual((w.checks.store, w.checks.publishes), ([], 1))
+                self.assertFalse(broker.required_check_satisfied(w.checks.store, REPO, p["head_sha"], APP))
+                self.assertEqual(w.ledger.entry(w.auth["auth_id"])["gate"], "ATTEMPTED")
+
+    def test_success_needs_the_check_to_be_read_back(self):
+        w, p = self.written()
+        w.checks.mode = "list_fails"
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "GATE_AMBIGUOUS")
+        self.assertEqual(w.gate.reconcile_gate(p)["outcome"], "NEEDS_HUMAN")
+        self.assertEqual(w.checks.publishes, 1)
+
+    def test_reconcile_gate_needs_an_attempt_a_valid_proof_and_a_live_job(self):
+        w, p = self.written()
+        self.assertEqual(w.gate.reconcile_gate(p)["code"], "NOT_ATTEMPTED")
+        self.assertEqual(w.gate.reconcile_gate({**p, "pr_number": 99})["code"], "PROOF_MISMATCH")
+        w.checks.mode = "after"
+        w.gate.publish(p, GATE_NOW)
+        w.ledger.cancel(JOB)
+        self.assertEqual(w.gate.reconcile_gate(p)["code"], "JOB_CANCELLED")
+        self.assertEqual(w.checks.publishes, 1)
+
+
 class GateAndRoleTests(unittest.TestCase):
     def written(self, **kw):
         w = World(**kw)
@@ -401,33 +662,28 @@ class GateAndRoleTests(unittest.TestCase):
     def test_gate_refuses_forged_stale_moved_or_repeated_publication(self):
         w, p = self.written()
         for bad in ({**p, "head_sha": "9" * 40}, {**p, "tree_sha256": sha(b"x")}, {**p, "pr_number": 99}, None, {}):
-            self.assertEqual(w.gate.publish(bad)["outcome"], "DENIED")
+            self.assertEqual(w.gate.publish(bad, GATE_NOW)["outcome"], "DENIED")
         self.assertEqual(w.checks.store, [])
         w.remote.branches["agent/job-7"]["head_sha"] = "7" * 40  # the head moved after the write (a worker pushed again)
-        self.assertEqual(w.gate.publish(p)["code"], "HEAD_MOVED")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "HEAD_MOVED")
         w.remote.branches["agent/job-7"]["head_sha"] = p["head_sha"]
         w.remote.branches["agent/job-7"]["tree_sha256"] = sha(b"x")
-        self.assertEqual(w.gate.publish(p)["code"], "TREE_MISMATCH")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "TREE_MISMATCH")
         w.remote.branches["agent/job-7"]["tree_sha256"] = w.tree
-        self.assertEqual(w.gate.publish(p)["outcome"], "PUBLISHED")
-        self.assertEqual(w.gate.publish(p)["code"], "ALREADY_PUBLISHED")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["outcome"], "PUBLISHED")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_PUBLISHED")
         self.assertEqual(len(w.checks.store), 1)
         self.assertFalse(broker.required_check_satisfied(w.checks.store, REPO, "7" * 40, APP))  # a new head has no check
 
-    def test_gate_stops_on_cancel_wrong_identity_pr_changes_and_service_failure(self):
+    def test_gate_stops_on_cancel_wrong_identity_and_a_merged_pr(self):
         w, p = self.written()
         w.ledger.cancel(JOB)
-        self.assertEqual(w.gate.publish(p)["code"], "JOB_CANCELLED")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "JOB_CANCELLED")
         w, p = self.written(app=1234)
-        self.assertEqual(w.gate.publish(p)["code"], "GATE_IDENTITY_MISMATCH")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "GATE_IDENTITY_MISMATCH")
         w, p = self.written()
         w.remote.prs["agent/job-7"]["merged"] = True
-        self.assertEqual(w.gate.publish(p)["code"], "PR_MISMATCH")
-        w, p = self.written()
-        w.checks.fail = True
-        self.assertEqual(w.gate.publish(p)["code"], "GATE_UNAVAILABLE")
-        w.checks.fail = False
-        self.assertEqual(w.gate.publish(p)["outcome"], "PUBLISHED")
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "PR_MISMATCH")
 
     def test_a_worker_forged_check_never_satisfies_the_pinned_requirement(self):
         w, p = self.written()
