@@ -1,0 +1,36 @@
+# ACC trusted intake (P1A)
+
+Stdlib-only controller. Runs from protected `main` via `.github/workflows/acc-intake.yml`. No secrets, no environment,
+no model calls. It decides what one `issue_comment` may do and writes one bot record.
+
+**Job issue:** exactly one fenced block starting with ```` ```acc-job ```` holding the strict `acc.job.v1` JSON
+(see `contract.py`; unknown, missing, mistyped, out-of-policy or duplicate fields are all denied).
+
+**Commands** (the whole comment, case-sensitive; anything else is ignored):
+
+| Comment | Effect |
+|---|---|
+| `ACC CHECK job-<n>` | Validates the brief. Reply carries the brief's SHA-256 and the exact START command. Claims nothing. |
+| `ACC START job-<n> <sha256>` | Starts exactly that brief, once. `<n>` must be this issue's number. |
+
+**Who may start:** `caseystubbs` (a User, not a bot), on an open issue they authored, in an allowlisted repository, posting
+from GitHub itself or the `chatgpt-codex-connector` app (`policy.json`). Other apps, including `claude`, are denied.
+
+**Outcomes:** silent (nothing posted): `BOT_ACTOR NOT_OWNER NOT_A_COMMAND PULL_REQUEST ALREADY_HANDLED IGNORED_EVENT
+MALFORMED_EVENT CONTROL_REPO_NOT_ALLOWED`. Recorded as `INTAKE_DENIED`: `MALFORMED_COMMAND JOB_ID_MISMATCH
+BRIEF_HASH_MISMATCH UNAUTHORIZED_ORIGIN ISSUE_NOT_OPEN ISSUE_NOT_OWNER_AUTHORED INVALID_BRIEF OUT_OF_SCOPE
+DUPLICATE_START ISSUE_ALREADY_BOUND`. Accepted: `BRIEF_VALIDATED`, `ASSIGNED` (state `QUEUED`, with `idem_key`).
+
+**Idempotency:** one issue is one job (`job-<n>`) bound to one brief hash. The claim is the bot's `ASSIGNED` record.
+Runs are serialized per issue (`concurrency`); a rerun of the same comment id writes nothing.
+
+**Tests:** `python -m unittest discover -s tests -t .` (offline; the HTTP client is tested against a loopback stub).
+
+## Known limits (not hidden)
+
+- The workflow cannot run until it is on `main`; until then it is covered by a static lint test, not a live run.
+- The owner, the ChatGPT connector and a Claude Code session all post as `caseystubbs`; the origin allowlist is the only
+  separation, and the connector slug on *comments* is assumed from what was observed on issue creation.
+- The `ASSIGNED` record is an issue comment; the owner identity can edit or delete it. Anchor it somewhere the owner
+  identity cannot write (git ref or database) before concurrent jobs (P2A).
+- `allowed_paths` is declared scope. Enforcement on the real diff belongs to the broker (P1D).

@@ -1,0 +1,34 @@
+name: acc-intake
+# Trusted job intake (P1A). Runs the copy on the default branch. No secrets, no environment, no model calls.
+on:
+  issue_comment:
+    types: [created]
+permissions: {}
+concurrency:
+  group: acc-intake-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  intake:
+    # Cheap pre-filter only; acc/intake.py makes the real, exact decision. Comment text is never used in a shell.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.login == github.repository_owner &&
+      github.event.comment.user.type == 'User' &&
+      (startsWith(github.event.comment.body, 'ACC START') || startsWith(github.event.comment.body, 'ACC CHECK'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: intake
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m acc.run_intake
