@@ -333,6 +333,7 @@ class Gate:
 
     def _context(self, proof, a, now):
         """Everything that must still be true right now: not expired, pinned identity, base, exact branch, exact open PR."""
+        _need(not self._ledger.is_cancelled(a["job_id"]), "JOB_CANCELLED")
         _need(type(now) is int and not isinstance(now, bool) and a["issued_at"] <= now < a["expires_at"],
               "AUTHORIZATION_EXPIRED")
         _need(self._c.identity() == self._app, "GATE_IDENTITY_MISMATCH")
@@ -376,6 +377,7 @@ class Gate:
             _need(e["gate"] == "ATTEMPTED", "NOT_ATTEMPTED")
             self._context(proof, a, now)
             seen = self._c.list_checks(a["repo"], proof["head_sha"])
+            self._context(proof, a, now)  # and again after the read: cancellation or a moved remote during it counts
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code}
         except Exception:  # noqa: BLE001

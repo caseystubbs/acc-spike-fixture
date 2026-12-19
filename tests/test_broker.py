@@ -751,6 +751,41 @@ class RemoteStateGapTests(unittest.TestCase):
         self.assertEqual(w.ledger.entry(w.auth["auth_id"])["gate"], "ATTEMPTED")
 
 
+class ReadbackRaceTests(unittest.TestCase):
+    written = RemoteStateGapTests.written
+    ambiguous_publish = RemoteStateGapTests.ambiguous_publish
+
+    def _during_list(self, w, change):
+        orig = w.checks.list_checks
+        def racing(repo, head):
+            change()
+            return orig(repo, head)
+        w.checks.list_checks = racing
+
+    def test_cancellation_during_the_readback_means_publish_is_not_successful(self):
+        w, p = self.written()
+        self._during_list(w, lambda: w.ledger.cancel(JOB))
+        out = w.gate.publish(p, GATE_NOW)
+        self.assertEqual((out["outcome"], out["code"]), ("AMBIGUOUS", "GATE_AMBIGUOUS"))
+        self.assertEqual((w.ledger.entry(w.auth["auth_id"])["gate"], w.checks.publishes), ("ATTEMPTED", 1))
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["outcome"], "DENIED")
+        self.assertEqual(w.checks.publishes, 1)
+
+    def test_closing_the_pr_during_the_reconcile_readback_is_not_success(self):
+        w, p = self.ambiguous_publish()
+        self._during_list(w, lambda: w.remote.prs["agent/job-7"].update(state="closed"))
+        rec = w.gate.reconcile_gate(p, GATE_NOW)
+        self.assertEqual((rec["outcome"], rec["code"]), ("DENIED", "PR_MISMATCH"))
+        self.assertEqual((w.ledger.entry(w.auth["auth_id"])["gate"], w.checks.publishes), ("ATTEMPTED", 1))
+
+    def test_cancellation_during_the_reconcile_readback_is_not_success(self):
+        w, p = self.ambiguous_publish()
+        self._during_list(w, lambda: w.ledger.cancel(JOB))
+        rec = w.gate.reconcile_gate(p, GATE_NOW)
+        self.assertEqual((rec["outcome"], rec["code"]), ("DENIED", "JOB_CANCELLED"))
+        self.assertEqual(w.ledger.entry(w.auth["auth_id"])["gate"], "ATTEMPTED")
+
+
 class GateAndRoleTests(unittest.TestCase):
     def written(self, **kw):
         w = World(**kw)
