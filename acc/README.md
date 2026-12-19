@@ -80,3 +80,22 @@ Pure logic over two injected transports (`sandbox.evaluate(request)` and `review
 
 Unproven live assumptions: the real sandbox transport and its evidence fields, the real reviewer API call and its cost
 reporting, and durable storage of `ReviewState` (P1E). Not in this package: the broker, the gate, any push or merge (P1D).
+
+## P1D (offline): candidate-bound authorization, broker and gate logic (`acc/broker.py`)
+
+All over strictly mocked transports; nothing is written, checked or merged for real.
+- **Authorization:** `authorize` issues one single-use, time-limited record bound to the repo, base, patch hash (recomputed
+  from the actual bytes), expected tree, evidence, review, contract and policy. It needs passing independent evidence, an
+  APPROVED review state and a matching approval. The trusted `Ledger` is the only source of valid authorizations, so a
+  worker-invented one is refused. Cancel stops any unused authorization.
+- **Broker (writer credentials only):** re-checks everything immediately before writing, including current base head and an
+  absent branch, consumes the authorization, writes once (create-only), then reads the branch back and requires the exact
+  head, parent, tree and files before opening one PR from a fixed template (no agent text). An unclear outcome is
+  AMBIGUOUS: no retry; `reconcile` reads the remote once and may open the missing PR once, otherwise stops.
+- **Gate (separate reader and check credentials):** publishes the `acc/gate` check only for the exact proven head, once, and
+  only if the remote still shows the approved state. `required_check_satisfied` accepts only the pinned app, name and head.
+- **No merge, no force, no other operation:** each role's transport is restricted to a fixed operation list.
+
+Unproven live assumptions and prerequisites: the real writer, reader and check transports and their error shapes; atomic
+create-only ref creation on the host; the ledger is in memory (durability and orchestration are P1E); the old `spike.yml`
+triggers, the durable claim anchor and the real protected bootstrap gate are still required before any live execution.
