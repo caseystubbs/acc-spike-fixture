@@ -219,7 +219,8 @@ cron duty cycle; none is a guaranteed ceiling. Limit-setting is a Casey step.
 
 **No-spend rollback.** Any time: set the hard limit to the floor, or delete the gate and coordinator services, then the database
 and volume (Casey, because deletion is irreversible and he should first export what he wants kept), then the workspace
-subscription. After deletion nothing bills. Safety on removal: no gate means no `acc/approval`, so merges stay blocked; the
+subscription. After deletion nothing bills. Safety on removal: with no gate no new `acc/approval` is posted, but a success check already
+posted for a head stays satisfied until that head changes, so removal does not revoke or block anything already approved; the
 ruleset is restored from the M0 snapshot if desired. Nothing in this design depends on production.
 
 ## 8. Proven versus assumed (so far)
