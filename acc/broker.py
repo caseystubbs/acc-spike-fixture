@@ -255,13 +255,16 @@ class Broker:
                 _need(not self._ledger.is_cancelled(a["job_id"]), "JOB_CANCELLED")
                 _need(now < a["expires_at"], "AUTHORIZATION_EXPIRED")
                 _need(self._w.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
+                cur = self._prove_branch(a)  # the exact branch again, immediately before the mutation
+                _need(cur is not None and cur == b, "HEAD_MOVED")
             except AdapterDenied as d:
-                return self._failed(a, d.code)  # the branch stays for a human; no PR is written
+                return self._failed(a, "HEAD_MOVED" if d.code == "WRITE_MISMATCH" else d.code)  # no PR is written
             except Exception:  # noqa: BLE001
                 return self._ambiguous(a, "PR_AMBIGUOUS")
             self._ledger.set(a["auth_id"], self._ledger.state(a["auth_id"]), pr_attempted=True)
             try:
-                self._w.open_pr(a["repo"], a["head_branch"], a["base_branch"], _pr_title(a), _pr_body(a))
+                self._w.open_pr(a["repo"], a["head_branch"], a["base_branch"], _pr_title(a), _pr_body(a),
+                                expected_head_sha=b["head_sha"], expected_base_sha=a["base_sha"])
                 pr = self._w.find_pr(a["repo"], a["head_branch"])
             except Exception:  # noqa: BLE001
                 return self._ambiguous(a, "PR_AMBIGUOUS")
@@ -328,19 +331,24 @@ class Gate:
             _need(e["gate"] is None, "ALREADY_ATTEMPTED")  # one attempt per authorization, even after an unclear result
         return e, a
 
+    def _context(self, proof, a, now):
+        """Everything that must still be true right now: not expired, pinned identity, base, exact branch, exact open PR."""
+        _need(type(now) is int and not isinstance(now, bool) and a["issued_at"] <= now < a["expires_at"],
+              "AUTHORIZATION_EXPIRED")
+        _need(self._c.identity() == self._app, "GATE_IDENTITY_MISMATCH")
+        _need(self._r.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
+        b = self._r.read_branch(a["repo"], a["head_branch"])
+        _need(type(b) is dict and b.get("head_sha") == proof["head_sha"], "HEAD_MOVED")  # a new head has no check
+        _need(b.get("parent_sha") == a["base_sha"] and b.get("tree_sha256") == a["tree_sha256"]
+              and b.get("files") == sorted(a["files"]), "TREE_MISMATCH")
+        pr = self._r.find_pr(a["repo"], a["head_branch"])
+        _need(_pr_ok(pr, a, proof["head_sha"]) and pr["number"] == proof["pr_number"], "PR_MISMATCH")
+
     def publish(self, proof, now: int) -> dict:
         """Publish the gate check for exactly the proven head, once, only if the remote and the job are still as approved."""
         try:
             e, a = self._verify(proof, now, need_unattempted=True)
-            _need(type(now) is int and now < a["expires_at"], "AUTHORIZATION_EXPIRED")
-            _need(self._c.identity() == self._app, "GATE_IDENTITY_MISMATCH")
-            _need(self._r.read_base(a["repo"], a["base_branch"]) == {"head_sha": a["base_sha"]}, "STALE_BASE")
-            b = self._r.read_branch(a["repo"], a["head_branch"])
-            _need(type(b) is dict and b.get("head_sha") == proof["head_sha"], "HEAD_MOVED")  # a new head has no check
-            _need(b.get("parent_sha") == a["base_sha"] and b.get("tree_sha256") == a["tree_sha256"]
-                  and b.get("files") == sorted(a["files"]), "TREE_MISMATCH")
-            pr = self._r.find_pr(a["repo"], a["head_branch"])
-            _need(_pr_ok(pr, a, proof["head_sha"]) and pr["number"] == proof["pr_number"], "PR_MISMATCH")
+            self._context(proof, a, now)
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code}
         except Exception:  # noqa: BLE001  a read failed before anything was attempted
@@ -353,14 +361,20 @@ class Gate:
             return {"outcome": "AMBIGUOUS", "code": "GATE_AMBIGUOUS"}
         if not required_check_satisfied(seen, a["repo"], proof["head_sha"], self._app):
             return {"outcome": "AMBIGUOUS", "code": "GATE_AMBIGUOUS"}
+        try:
+            self._context(proof, a, now)  # success is claimed only if the approved context still holds at readback
+        except Exception:  # noqa: BLE001
+            return {"outcome": "AMBIGUOUS", "code": "GATE_AMBIGUOUS"}
         self._ledger.set(proof["auth_id"], "WRITTEN", gate="PUBLISHED")
         return {"outcome": "PUBLISHED", "code": None, "head_sha": proof["head_sha"]}
 
-    def reconcile_gate(self, proof) -> dict:
-        """Read-only follow-up to an unclear publish: record success only if the pinned check is really there."""
+    def reconcile_gate(self, proof, now: int) -> dict:
+        """Read-only follow-up to an unclear publish. Success is recorded only if the pinned check is there AND the whole
+        approved context (base, branch, PR, job, expiry, identity) still holds now. Never publishes."""
         try:
-            e, a = self._verify(proof, 0, need_unattempted=False)
+            e, a = self._verify(proof, now, need_unattempted=False)
             _need(e["gate"] == "ATTEMPTED", "NOT_ATTEMPTED")
+            self._context(proof, a, now)
             seen = self._c.list_checks(a["repo"], proof["head_sha"])
         except AdapterDenied as d:
             return {"outcome": "DENIED", "code": d.code}

@@ -103,3 +103,9 @@ All over strictly mocked transports; nothing is written, checked or merged for r
 Unproven live assumptions and prerequisites: the real writer, reader and check transports and their error shapes; atomic
 create-only ref creation on the host; the ledger is in memory (durability and orchestration are P1E); the old `spike.yml`
 triggers, the durable claim anchor and the real protected bootstrap gate are still required before any live execution.
+
+### P1D second revision
+- The PR is opened only after the exact branch is read again immediately before the write, and the write carries an
+  expected head and base that the transport must enforce (real transport semantics remain a prerequisite).
+- `reconcile_gate(proof, now)` and the final readback of `publish` re-run the full current context (trusted clock inside
+  the authorization window, pinned identity, current base, exact branch, exact open PR) before reporting success. Never publishes.

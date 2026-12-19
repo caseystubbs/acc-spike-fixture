@@ -39,6 +39,7 @@ class FakeRemote:
         self.main = {"head_sha": JC.base_sha, "files": dict(BASE_FILES)}
         self.branches, self.prs, self.calls, self.faults, self.messages = {}, {}, [], {}, []
         self.after_create = None
+        self.hide_once = None
 
     def _fault(self, op):
         return self.faults.get(op)
@@ -95,8 +96,10 @@ class FakeRemote:
         b = self.branches[branch]
         return {"head_sha": b["head_sha"], "tree_sha256": b["tree_sha256"]}
 
-    def open_pr(self, repo, head, base, title, body):
+    def open_pr(self, repo, head, base, title, body, expected_head_sha, expected_base_sha):
         self.calls.append("open_pr")
+        if self.branches[head]["head_sha"] != expected_head_sha or self.main["head_sha"] != expected_base_sha:
+            raise ValueError("expected-head precondition refused")  # refused before anything is written
         f = self._fault("pr")
         if f == "before":
             raise TimeoutError("x")
@@ -108,6 +111,10 @@ class FakeRemote:
 
     def find_pr(self, repo, head):
         self.calls.append("find_pr")
+        if self.hide_once:
+            move, self.hide_once = self.hide_once, None
+            move()
+            return None
         pr = self.prs.get(head)
         return None if pr is None else {k: pr[k] for k in ("number", "head_sha", "base", "state", "merged")}
 
@@ -617,7 +624,7 @@ class GateAttemptTests(unittest.TestCase):
         w.checks.mode = None
         self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_ATTEMPTED")
         self.assertEqual((len(w.checks.store), w.checks.publishes), (1, 1))
-        rec = w.gate.reconcile_gate(p)
+        rec = w.gate.reconcile_gate(p, GATE_NOW)
         self.assertEqual((rec["outcome"], rec["head_sha"]), ("PUBLISHED", p["head_sha"]))
         self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_PUBLISHED")
         self.assertEqual((len(w.checks.store), w.checks.publishes), (1, 1))
@@ -630,7 +637,7 @@ class GateAttemptTests(unittest.TestCase):
                 self.assertEqual(w.gate.publish(p, GATE_NOW)["outcome"], "AMBIGUOUS")
                 w.checks.mode = None
                 self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_ATTEMPTED")
-                rec = w.gate.reconcile_gate(p)
+                rec = w.gate.reconcile_gate(p, GATE_NOW)
                 self.assertEqual((rec["outcome"], rec["code"]), ("NEEDS_HUMAN", "GATE_NOT_FOUND"))
                 self.assertEqual((w.checks.store, w.checks.publishes), ([], 1))
                 self.assertFalse(broker.required_check_satisfied(w.checks.store, REPO, p["head_sha"], APP))
@@ -640,18 +647,108 @@ class GateAttemptTests(unittest.TestCase):
         w, p = self.written()
         w.checks.mode = "list_fails"
         self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "GATE_AMBIGUOUS")
-        self.assertEqual(w.gate.reconcile_gate(p)["outcome"], "NEEDS_HUMAN")
+        self.assertEqual(w.gate.reconcile_gate(p, GATE_NOW)["outcome"], "NEEDS_HUMAN")
         self.assertEqual(w.checks.publishes, 1)
 
     def test_reconcile_gate_needs_an_attempt_a_valid_proof_and_a_live_job(self):
         w, p = self.written()
-        self.assertEqual(w.gate.reconcile_gate(p)["code"], "NOT_ATTEMPTED")
-        self.assertEqual(w.gate.reconcile_gate({**p, "pr_number": 99})["code"], "PROOF_MISMATCH")
+        self.assertEqual(w.gate.reconcile_gate(p, GATE_NOW)["code"], "NOT_ATTEMPTED")
+        self.assertEqual(w.gate.reconcile_gate({**p, "pr_number": 99}, GATE_NOW)["code"], "PROOF_MISMATCH")
         w.checks.mode = "after"
         w.gate.publish(p, GATE_NOW)
         w.ledger.cancel(JOB)
-        self.assertEqual(w.gate.reconcile_gate(p)["code"], "JOB_CANCELLED")
+        self.assertEqual(w.gate.reconcile_gate(p, GATE_NOW)["code"], "JOB_CANCELLED")
         self.assertEqual(w.checks.publishes, 1)
+
+
+def _move_head(w):
+    def move():
+        b = w.remote.branches["agent/job-7"]
+        b["head_sha"], b["tree_sha256"] = "f" * 40, sha(b"moved")
+    return move
+
+
+class RemoteStateGapTests(unittest.TestCase):
+    def test_a_branch_that_moves_before_the_pr_write_gets_no_pr(self):
+        w = World()
+        w.remote.hide_once = _move_head(w)  # proof passed, then find_pr reads nothing while the head moves
+        out = w.execute()
+        self.assertEqual((out["outcome"], out["code"]), ("FAILED", "HEAD_MOVED"))
+        self.assertEqual((w.remote.count("open_pr"), w.remote.prs), (0, {}))
+
+    def test_the_pr_transport_itself_refuses_a_changed_head(self):
+        w = World()
+        w.remote.hide_once = None
+        orig = w.remote.open_pr
+        def moved(*a, **k):  # a race after the last read: the precondition must stop the write
+            _move_head(w)()
+            return orig(*a, **k)
+        w.remote.open_pr = moved
+        out = w.execute()
+        self.assertEqual(out["outcome"], "AMBIGUOUS")  # refused, so nothing exists; never retried
+        self.assertEqual(w.remote.prs, {})
+        self.assertEqual(w.remote.count("open_pr"), 1)
+        self.assertEqual(w.ledger.entry(w.auth["auth_id"])["pr_attempted"], True)
+
+    def test_reconcile_also_rechecks_the_branch_before_opening(self):
+        w2 = World(faults={"create": "after"})
+        self.assertEqual(w2.execute()["outcome"], "AMBIGUOUS")
+        w2.remote.hide_once = _move_head(w2)
+        out = w2.broker.reconcile(w2.auth, NOW_S + 2)
+        self.assertEqual(out["outcome"], "FAILED")
+        self.assertEqual((w2.remote.count("open_pr"), w2.remote.prs), (0, {}))
+
+    def written(self):
+        w = World()
+        return w, w.execute()["proof"]
+
+    def ambiguous_publish(self):
+        w, p = self.written()
+        w.checks.mode = "after"
+        self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "GATE_AMBIGUOUS")
+        w.checks.mode = None
+        return w, p
+
+    def test_reconcile_gate_never_reports_published_for_a_moved_main_or_closed_pr(self):
+        for name, change in (("main", lambda w: w.remote.main.update(head_sha="e" * 40)),
+                             ("closed", lambda w: w.remote.prs["agent/job-7"].update(state="closed")),
+                             ("merged", lambda w: w.remote.prs["agent/job-7"].update(merged=True)),
+                             ("head", lambda w: _move_head(w)()),
+                             ("other pr", lambda w: w.remote.prs["agent/job-7"].update(number=42))):
+            with self.subTest(name=name):
+                w, p = self.ambiguous_publish()
+                change(w)
+                rec = w.gate.reconcile_gate(p, GATE_NOW)
+                self.assertNotEqual(rec["outcome"], "PUBLISHED")
+                self.assertEqual(w.ledger.entry(w.auth["auth_id"])["gate"], "ATTEMPTED")
+                self.assertEqual(w.gate.publish(p, GATE_NOW)["code"], "ALREADY_ATTEMPTED")
+                self.assertEqual(w.checks.publishes, 1)
+
+    def test_reconcile_gate_needs_a_trusted_unexpired_now_and_the_pinned_identity(self):
+        for bad in (NOW_S + TTL, NOW_S + TTL + 1, 0, "soon", None, True):
+            with self.subTest(now=bad):
+                w, p = self.ambiguous_publish()
+                self.assertNotEqual(w.gate.reconcile_gate(p, bad)["outcome"], "PUBLISHED")
+        w, p = self.ambiguous_publish()
+        w.checks.app_id = 999
+        self.assertEqual(w.gate.reconcile_gate(p, GATE_NOW)["outcome"], "DENIED")
+
+    def test_valid_current_reconciliation_still_confirms_without_a_second_publish(self):
+        w, p = self.ambiguous_publish()
+        rec = w.gate.reconcile_gate(p, GATE_NOW)
+        self.assertEqual((rec["outcome"], rec["head_sha"]), ("PUBLISHED", p["head_sha"]))
+        self.assertEqual(w.checks.publishes, 1)
+
+    def test_a_publish_is_not_reported_successful_if_the_context_moved_before_readback(self):
+        w, p = self.written()
+        orig = w.checks.list_checks
+        def moving(repo, head):
+            w.remote.prs["agent/job-7"]["state"] = "closed"
+            return orig(repo, head)
+        w.checks.list_checks = moving
+        out = w.gate.publish(p, GATE_NOW)
+        self.assertEqual((out["outcome"], out["code"]), ("AMBIGUOUS", "GATE_AMBIGUOUS"))
+        self.assertEqual(w.ledger.entry(w.auth["auth_id"])["gate"], "ATTEMPTED")
 
 
 class GateAndRoleTests(unittest.TestCase):
