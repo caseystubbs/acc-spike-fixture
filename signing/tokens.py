@@ -40,11 +40,14 @@ class BoundedTransport:
     def __init__(self, opener=None):
         self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
 
+    @staticmethod
+    def _allowed(method, path, body):
+        return bool((method == "GET" and body is None and PATHS[0].fullmatch(path)) or (
+            method == "POST" and isinstance(body, dict) and PATHS[1].fullmatch(path)))
+
     def request(self, method, path, bearer, body=None):
         clean = isinstance(path, str) and path.isascii() and path.isprintable()  # no control characters, no newline
-        ok = clean and ((method == "GET" and body is None and PATHS[0].fullmatch(path)) or (
-            method == "POST" and isinstance(body, dict) and PATHS[1].fullmatch(path)))
-        if not ok or not isinstance(bearer, str) or not bearer or not bearer.isascii() or not bearer.isprintable():
+        if not (clean and self._allowed(method, path, body)) or not isinstance(bearer, str) or not bearer or not bearer.isascii() or not bearer.isprintable():
             raise sjwt.SigningError("REQUEST_NOT_ALLOWED") from None
         data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
         req = urllib.request.Request(HOST + path, data=data, method=method, headers={

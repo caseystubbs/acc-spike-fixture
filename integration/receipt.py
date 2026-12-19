@@ -34,6 +34,22 @@ def _reject(report, comment, why):
     report.append({"comment": comment.get("id") if isinstance(comment, dict) else None, "rejected": why})
 
 
+def attribution_rejection(c):
+    """None if the comment came through the OpenAI connector app, by the owner's account, never edited; else the reason."""
+    app = c.get("performed_via_github_app")
+    if not isinstance(app, dict) or app.get("id") is None:
+        return "NO_APP_ATTRIBUTION"
+    if app.get("id") == config.WORKER_APP_ID:
+        return "WORKER_APP"
+    if app.get("id") != config.CONNECTOR_APP_ID or app.get("slug") != config.CONNECTOR_APP_SLUG:
+        return "OTHER_APP"
+    if (c.get("user") or {}).get("login") != config.OWNER:
+        return "NOT_OWNER_ACCOUNT"
+    if not c.get("created_at") or c.get("created_at") != c.get("updated_at"):
+        return "EDITED"
+    return None
+
+
 def read_receipts(comments):
     """Return (TrustedReceipts built from attested rows, receipt comment ids by PR, report)."""
     report, found = [], {}
@@ -41,21 +57,9 @@ def read_receipts(comments):
         if not isinstance(c, dict):
             _reject(report, c, "NOT_A_COMMENT")
             continue
-        app = c.get("performed_via_github_app")
-        if not isinstance(app, dict) or app.get("id") is None:
-            _reject(report, c, "NO_APP_ATTRIBUTION")
-            continue
-        if app.get("id") == config.WORKER_APP_ID:
-            _reject(report, c, "WORKER_APP")
-            continue
-        if app.get("id") != config.CONNECTOR_APP_ID or app.get("slug") != config.CONNECTOR_APP_SLUG:
-            _reject(report, c, "OTHER_APP")
-            continue
-        if (c.get("user") or {}).get("login") != config.OWNER:
-            _reject(report, c, "NOT_OWNER_ACCOUNT")
-            continue
-        if not c.get("created_at") or c.get("created_at") != c.get("updated_at"):
-            _reject(report, c, "EDITED")
+        why = attribution_rejection(c)
+        if why:
+            _reject(report, c, why)
             continue
         body = c.get("body")
         lines = [ln for ln in (body.strip().split("\n") if isinstance(body, str) else []) if ln.strip()]
