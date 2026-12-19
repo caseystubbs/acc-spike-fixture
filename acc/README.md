@@ -63,3 +63,20 @@ Unproven live assumptions: exact JSON of `agent.custom_tool_use` and `session.st
 sample), event-list order and pagination (the adapter orders by `processed_at`), that session outputs are downloadable
 through the Files API with `scope_id`, `size_bytes` and `filename` present, outputs appearing a few seconds after idle,
 the budget `amount` unit (copied from the spike), and the real HTTP transport (not written here).
+
+## P1C (offline): review schema, independent evidence, bounded revisions (`acc/review.py`)
+
+Pure logic over two injected transports (`sandbox.evaluate(request)` and `reviewer(request)`); it executes nothing.
+- **Evidence:** the sandbox applies the patch to the job base and runs the allowed command. The adapter checks the answer
+  against this request id (stale or replayed evidence is refused), the base SHA, the patch hash, the command, and the
+  files the applied tree really changed (each must be allowed and equal the candidate's file list). Agent claims are not used.
+- **Review schema:** strict JSON bound to the candidate hash, base SHA and evidence hash; blocking findings use material
+  categories only (no style class) and must point at files inside the candidate. Malformed or unbound reviews block.
+- **Approval:** needs a clean reviewer APPROVE and passing independent evidence. Failed tests turn an APPROVE into REVISE.
+  The approval record carries the exact patch hash, base, evidence hash and files; `approval_matches` is false for any other candidate.
+- **Stop rules:** at most three revisions (the fourth failing review pauses), no review of the same candidate and evidence
+  twice, no work after approval, rejection, escalation, cancellation or pause, worst-case budget reserved before any work,
+  three blocked reviews pause the job.
+
+Unproven live assumptions: the real sandbox transport and its evidence fields, the real reviewer API call and its cost
+reporting, and durable storage of `ReviewState` (P1E). Not in this package: the broker, the gate, any push or merge (P1D).
