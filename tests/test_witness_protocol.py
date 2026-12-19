@@ -58,9 +58,11 @@ class Env:
     def witness(self, **faults):
         return FaultyWitness(self.wpath, **faults)
 
-    def coord(self, limits=LIM, crash_at=None, **faults):
+    def coord(self, limits=LIM, crash_at=None, start=True, **faults):
         c = p.Coordinator(self.ledger, self.witness(**faults), limits, crash_at)
         self.tc.addCleanup(c.close)
+        if start:
+            c.start()
         return c
 
     def effect(self, tag="e"):
@@ -71,14 +73,13 @@ class Happy(unittest.TestCase):
     def test_claim_reservation_attempt_each_witnessed_before_effect(self):
         e = Env(self)
         c = e.coord()
-        c.recover()
         for kind, key, cents in (("claim", "k1", 0), ("reservation", "r1", 100), ("attempt", "a1", 0)):
             t = c.begin(kind, "job1", key, cents)
             self.assertEqual(e.witness().read_all()[t.gen - 1], (t.gen, t.digest))  # witnessed before any effect
             r = c.execute(t, e.effect(kind))
             self.assertTrue(r.mock_only)
         self.assertEqual(e.effects, ["claim", "reservation", "attempt"])
-        self.assertEqual([g for g, _ in e.witness().read_all()], [1, 2, 3])
+        self.assertEqual([g for g, _ in e.witness().read_all()], [1, 2, 3, 4, 5, 6])  # each effect also has a witnessed start
         self.assertEqual(c.totals(), 100)
 
     def test_order_is_append_then_readback_then_effect(self):
@@ -86,6 +87,7 @@ class Happy(unittest.TestCase):
         w = e.witness()
         c = p.Coordinator(e.ledger, w, LIM)
         self.addCleanup(c.close)
+        c.start()
         t = c.begin("reservation", "j", "r", 10)
         w.log.append("effect-gate")
         c.execute(t, lambda: w.log.append("EFFECT"))
@@ -95,7 +97,7 @@ class Happy(unittest.TestCase):
         self.assertLess(log.index("append"), log.index("EFFECT"))
 
     def test_unproven_items_are_listed_and_results_are_mock_only(self):
-        self.assertEqual(len(p.UNPROVEN), 4)
+        self.assertEqual(len(p.UNPROVEN), 5)
         e = Env(self)
         c = e.coord()
         r = c.execute(c.begin("claim", "j", "k", 0), e.effect())
@@ -104,8 +106,8 @@ class Happy(unittest.TestCase):
 
 class Failures(unittest.TestCase):
     def sticky(self, e, key="again"):
-        c2 = e.coord()
-        code = c2.recover()
+        c2 = e.coord(start=False)
+        code = c2.start()
         self.assertTrue(code, "must stay halted after restart")
         with self.assertRaises(p.Halted):
             c2.begin("reservation", "j2", key, 1)
@@ -181,7 +183,7 @@ class Failures(unittest.TestCase):
         c = e.coord()
         c.begin("claim", "j", "k", 0)
         with self.assertRaises(p.Halted):
-            c.execute(p.Token(1, "0" * 64, "claim", "j", "k", 0), e.effect())
+            c.execute(p.Token(1, "0" * 64, "claim", "j", "k", 0, "s"), e.effect())
         self.assertEqual(e.effects, [])
 
     def test_budget_denial_is_not_a_halt_and_writes_nothing(self):
@@ -229,8 +231,8 @@ class Rollback(unittest.TestCase):
         c.execute(c.begin("reservation", "j", "r1", 10), e.effect())  # a paid effect after the backup
         c.close()
         shutil.copy(e.ledger + ".old", e.ledger)  # restore the older database
-        c2 = e.coord()
-        self.assertEqual(c2.recover(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
+        c2 = e.coord(start=False)
+        self.assertEqual(c2.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
         before = list(e.effects)
         with self.assertRaises(p.Halted):
             c2.begin("reservation", "j", "r1", 10)  # same key that already spent: not allowed again
@@ -240,28 +242,28 @@ class Rollback(unittest.TestCase):
         e = Env(self)
         self.three(e)
         os.remove(e.ledger)
-        c = e.coord()
-        self.assertEqual(c.recover(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
+        c = e.coord(start=False)
+        self.assertEqual(c.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
 
     def test_nonempty_ledger_with_missing_or_empty_witness(self):
         e = Env(self)
         self.three(e)
         wr(e.wpath, b"")
-        c = e.coord()
-        self.assertEqual(c.recover(), "LEDGER_UNWITNESSED")
+        c = e.coord(start=False)
+        self.assertEqual(c.start(), "LEDGER_UNWITNESSED")
         with self.assertRaises(p.Halted):
             c.begin("reservation", "j", "x", 1)
         os.remove(e.wpath)
-        e2 = e.coord()
-        self.assertEqual(e2.recover(), "LEDGER_UNWITNESSED")
+        e2 = e.coord(start=False)
+        self.assertEqual(e2.start(), "LEDGER_UNWITNESSED")
 
     def test_ledger_ahead_by_more_than_one_pending(self):
         e = Env(self)
         self.three(e)
         w = rd(e.wpath).splitlines(True)
         wr(e.wpath, b"".join(w[:1]))
-        c = e.coord()
-        self.assertEqual(c.recover(), "LEDGER_UNWITNESSED")
+        c = e.coord(start=False)
+        self.assertEqual(c.start(), "LEDGER_UNWITNESSED")
 
     def test_hash_mismatch_unknown_generation_and_tamper(self):
         e = Env(self)
@@ -269,32 +271,33 @@ class Rollback(unittest.TestCase):
         lines = rd(e.wpath).splitlines(True)
         bad = lines[0].split(b" ")[0] + b" " + b"e" * 64 + b"\n"
         wr(e.wpath, bad + b"".join(lines[1:]))
-        c = e.coord()
-        self.assertEqual(c.recover(), "WITNESS_MISMATCH")
+        c = e.coord(start=False)
+        self.assertEqual(c.start(), "WITNESS_MISMATCH")
         e2 = Env(self)
         self.three(e2)
         import sqlite3
         db = sqlite3.connect(e2.ledger)
-        db.execute("UPDATE entries SET cents=0 WHERE gen=2")  # edit a row without fixing the chain
+        db.execute("UPDATE entries SET cents=0 WHERE gen=3")  # edit a row without fixing the chain
         db.commit()
         db.close()
-        self.assertEqual(e2.coord().recover(), "CHAIN_BROKEN")
+        self.assertEqual(e2.coord(start=False).start(), "CHAIN_BROKEN")
         e3 = Env(self)
         self.three(e3)
         with open(e3.wpath, "ab") as f:
             f.write(b"9 " + b"a" * 64 + b"\n")  # a generation the ledger never had
-        self.assertTrue(e3.coord().recover())
+        self.assertTrue(e3.coord(start=False).start())
         e4 = Env(self)
         self.three(e4)
         with open(e4.wpath, "ab") as f:
             f.write(b"garbage")
-        self.assertEqual(e4.coord().recover(), "WITNESS_UNAVAILABLE")
+        self.assertEqual(e4.coord(start=False).start(), "WITNESS_UNAVAILABLE")
 
 
 class Crashes(unittest.TestCase):
     POINTS = {  # point -> effects performed before the crash
         "after_ledger_commit": 0, "after_witness_append": 0, "after_readback_before_mark": 0,
-        "after_witnessed_before_effect_start": 0, "after_effect_start_before_effect": 0, "after_effect_before_done": 1,
+        "after_witnessed_before_effect_start": 0, "after_start_ledger_commit": 0, "after_start_witness_append": 0,
+        "after_start_readback_before_mark": 0, "after_effect_start_before_effect": 0, "after_effect_before_done": 1,
     }
 
     def test_every_crash_point_halts_on_restart_without_replay_even_with_no_final_report(self):
@@ -308,8 +311,11 @@ class Crashes(unittest.TestCase):
                     c.execute(token, e.effect("paid"))
                 self.assertEqual(len(e.effects), n_effects)
                 c.close()
-                c2 = e.coord()
-                self.assertTrue(c2.recover(), "restart must halt on an unresolved entry")
+                c2 = e.coord(start=False)
+                with self.assertRaises(p.Halted) as cm:  # startup is enforced, not an optional call
+                    c2.begin("reservation", "j", "other", 100)
+                self.assertEqual(cm.exception.code, "NOT_STARTED")
+                self.assertTrue(c2.start(), "start must halt on an unresolved entry")
                 with self.assertRaises(p.Halted):
                     c2.begin("reservation", "j", "r", 100)  # same key never replays
                 with self.assertRaises(p.Halted):
@@ -320,14 +326,108 @@ class Crashes(unittest.TestCase):
                 self.assertEqual(len(e.effects), n_effects)  # never a second effect
                 self.assertEqual(c2.totals(), 100)  # the reservation is still counted
 
+    def test_crash_after_effect_before_done_then_reopen_without_start_cannot_proceed(self):
+        e = Env(self)
+        c = e.coord(crash_at="after_effect_before_done")
+        with self.assertRaises(p.Crash):
+            c.execute(c.begin("reservation", "j", "r", 100), e.effect("paid"))
+        c.close()
+        c2 = e.coord(start=False)  # a reopened Coordinator that never calls start()
+        for call in (lambda: c2.begin("reservation", "j", "new", 100), lambda: c2.begin("claim", "j2", "c", 0)):
+            with self.assertRaises(p.Halted) as cm:
+                call()
+            self.assertEqual(cm.exception.code, "NOT_STARTED")
+        self.assertEqual(e.effects, ["paid"])
+
+    def test_snapshot_at_witnessed_execute_restore_then_replay_is_refused(self):
+        for how in ("reopen_without_start", "reopen_with_start", "same_live_coordinator"):
+            with self.subTest(how):
+                e = Env(self)
+                c = e.coord()
+                token = c.begin("reservation", "j", "r", 100)
+                shutil.copy(e.ledger, e.ledger + ".snap")  # snapshot while WITNESSED
+                c.execute(token, e.effect("paid"))
+                self.assertEqual(e.effects, ["paid"])
+                if how == "same_live_coordinator":
+                    c.db.close()
+                    shutil.copy(e.ledger + ".snap", e.ledger)
+                    c.db = __import__("sqlite3").connect(e.ledger, timeout=10, isolation_level=None)
+                    target = c
+                else:
+                    c.close()
+                    shutil.copy(e.ledger + ".snap", e.ledger)  # restore the same-generation snapshot
+                    target = e.coord(start=(how == "reopen_with_start"))
+                with self.assertRaises(p.Halted):
+                    target.execute(token, e.effect("paid"))
+                self.assertEqual(e.effects, ["paid"])  # no replay
+
+    def test_stale_or_restarted_process_is_fenced_but_workers_of_one_run_are_not(self):
+        e = Env(self)
+        run = e.coord()
+        w1 = run.worker()
+        self.addCleanup(w1.close)
+        t = w1.begin("reservation", "j", "r", 10)
+        run.execute(t, e.effect("a"))  # another worker of the same run may execute the token
+        t2 = run.begin("reservation", "j", "r2", 10)
+        restarted = e.coord(start=False)
+        self.assertTrue(restarted.start())  # unresolved t2 from the earlier session: halt
+        for stale in (run, w1):  # the old run's connections are fenced out
+            with self.assertRaises(p.Halted):
+                stale.execute(t2, e.effect("b"))
+        self.assertEqual(e.effects, ["a"])
+
+    def test_clean_restart_with_nothing_unresolved_is_allowed_but_old_tokens_are_dead(self):
+        e = Env(self)
+        c = e.coord()
+        t = c.begin("reservation", "j", "r", 10)
+        c.execute(t, e.effect("a"))
+        t2 = c.begin("reservation", "j", "r2", 10)
+        c.execute(t2, e.effect("b"))
+        c.close()
+        c2 = e.coord(start=False)
+        self.assertIsNone(c2.start())
+        t3 = c2.begin("reservation", "j", "r3", 10)
+        c2.execute(t3, e.effect("c"))
+        with self.assertRaises(p.Halted) as cm:
+            c2.execute(t, e.effect("again"))  # a token of the earlier session is refused and halts
+        self.assertEqual(cm.exception.code, "TOKEN_MISMATCH")
+        self.assertEqual(e.effects, ["a", "b", "c"])
+
+    def test_forged_token_metadata_halts_without_effect(self):
+        for field, value in (("gen", 1), ("digest", "0" * 64), ("kind", "attempt"), ("job", "other"), ("key", "other"),
+                             ("cents", 1), ("session", "forged")):
+            with self.subTest(field):
+                e = Env(self)
+                c = e.coord()
+                good = c.begin("reservation", "j", "r", 100)
+                if field == "gen":
+                    c.execute(c.begin("claim", "j", "c0", 0), e.effect("x"))
+                    e.effects.clear()
+                    good = c.begin("reservation", "j", "r1", 50)
+                bad = p.Token(**{**good.__dict__, field: value})
+                if bad == good:
+                    continue
+                with self.assertRaises(p.Halted):
+                    c.execute(bad, e.effect("paid"))
+                self.assertEqual(e.effects, [])
+                with self.assertRaises(p.Halted):
+                    c.execute(good, e.effect("paid"))  # sticky: even the real token is refused after the halt
+
+    def test_non_token_is_denied(self):
+        e = Env(self)
+        c = e.coord()
+        for bad in (None, (1, "x"), {"gen": 1}):
+            with self.assertRaises(p.Denied):
+                c.execute(bad, e.effect())
+
     def test_crash_after_done_is_clean(self):
         e = Env(self)
         c = e.coord(crash_at="after_done")
         with self.assertRaises(p.Crash):
             c.execute(c.begin("reservation", "j", "r", 100), e.effect("paid"))
         c.close()
-        c2 = e.coord()
-        self.assertIsNone(c2.recover())
+        c2 = e.coord(start=False)
+        self.assertIsNone(c2.start())
         with self.assertRaises(p.Denied):
             c2.begin("reservation", "j", "r", 100)  # still single use
         self.assertEqual(e.effects, ["paid"])
@@ -337,7 +437,9 @@ class Crashes(unittest.TestCase):
         c = e.coord(crash_at="after_ledger_commit")
         with self.assertRaises(p.Crash):
             c.begin("reservation", "j", "r", 10)
-        other = e.coord()
+        other = c.worker()
+        other.crash_at = None
+        self.addCleanup(other.close)
         with self.assertRaises(p.Busy):
             other.begin("reservation", "j", "r2", 10)
 
@@ -345,24 +447,27 @@ class Crashes(unittest.TestCase):
 class Concurrency(unittest.TestCase):
     def race(self, jobs, threads_per_job, cents, limits):
         e = Env(self)
-        e.coord().close()
+        root = e.coord(limits)
         ok, lock = [], threading.Lock()
 
+        def retry(fn):
+            while True:
+                try:
+                    return fn()
+                except p.Busy:
+                    continue
+
         def worker(job, i):
-            c = p.Coordinator(e.ledger, e.witness(), limits)
+            c = root.worker()
             try:
                 for n in range(6):
-                    while True:
-                        try:
-                            t = c.begin("reservation", job, f"{job}-{i}-{n}", cents)
-                            c.execute(t, e.effect())
-                            with lock:
-                                ok.append((job, t.gen))
-                            break
-                        except p.Busy:
-                            continue
-                        except p.Denied:
-                            return
+                    try:
+                        t = retry(lambda: c.begin("reservation", job, f"{job}-{i}-{n}", cents))
+                    except p.Denied:
+                        return
+                    retry(lambda: c.execute(t, e.effect()))
+                    with lock:
+                        ok.append((job, t.gen))
             finally:
                 c.close()
 
@@ -378,12 +483,10 @@ class Concurrency(unittest.TestCase):
         self.assertEqual(len(gens), len(set(gens)))
         per = {j: sum(1 for x, _ in ok if x == j) * 200 for j in "ABC"}
         self.assertTrue(all(v <= 600 for v in per.values()), per)
-        self.assertLessEqual(sum(per.values()), 1000)
         self.assertEqual(sum(per.values()), 1000)  # the global cap is reached exactly, never crossed
         w = e.witness().read_all()
         self.assertEqual([g for g, _ in w], list(range(1, len(w) + 1)))
-        c = e.coord(lim)
-        self.assertIsNone(c.recover())
+        self.assertIsNone(e.coord(lim, start=False).start())
         self.assertEqual(len(e.effects), len(ok))
 
     def test_single_job_cap(self):
