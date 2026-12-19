@@ -2,7 +2,10 @@
 normal startup. Order: every read-side prerequisite first (config, canonical commit, fresh two-ruleset check, main ruleset,
 branch absent, fresh owner-side membership evidence, exact App C installation), and only then the three writes: an empty tree,
 a parentless commit whose hash was computed locally, and a CREATE-ONLY ref refs/heads/acc-state. Each write is sent at most once.
-Any failure or unknown outcome stops with no retry and no further write. The result is read back independently and reported
+Any failure or unknown outcome stops with no retry and no further write. Prerequisites are re-run immediately before the
+ref POST and the rulesets again after read-back; drift after the ref exists is reported for manual reconciliation. The owner can
+still change a ruleset between a check and the next call (administration is trusted, not prevented): the window is narrowed,
+not closed. The result is read back independently and reported
 for pinning; this module never edits config and never touches any other ref."""
 import hashlib
 import json
@@ -88,7 +91,7 @@ def check_membership_evidence(comment, cfg, repo_id, now):
         observed = timegm(strptime(d["observed_at"], "%Y-%m-%dT%H:%M:%SZ"))
     except (KeyError, TypeError, ValueError):
         return "EVIDENCE_MALFORMED"
-    if not (0 <= now - created <= MAX_EVIDENCE_AGE and 0 <= created - observed <= MAX_EVIDENCE_AGE):
+    if not (observed <= created <= now and now - observed <= MAX_EVIDENCE_AGE):   # the observation itself must be fresh
         return "EVIDENCE_STALE"
     return None
 
@@ -135,6 +138,11 @@ def run(cfg, key_pem, gh, signing_transport, write_transport, clock, evidence_id
                 ("ref", "/refs", {"ref": REF, "sha": EXPECTED_COMMIT},
                  lambda d: d.get("ref") == REF and (d.get("object") or {}).get("sha") == EXPECTED_COMMIT))
         for name, path, body, ok in plan:
+            if name == "ref":
+                report["step"] = "pre_ref_recheck"
+                why = prerequisites(gh, cfg, evidence_id, clock())   # same checks, current clock, immediately before the ref
+                if why:
+                    return _fail(report, f"DRIFT_BEFORE_REF_{why}", outcome="NO_REF_WRITTEN_UNREFERENCED_OBJECTS_ONLY")
             report["step"] = name
             report["writes_sent"].append(name)     # recorded before sending: an unknown outcome must never be retried blind
             try:
@@ -167,6 +175,8 @@ def readback(report, cfg, gh):
         pinned = type(cfg)(**dict(cfg.__dict__, witness_head_sha=EXPECTED_COMMIT, witness_genesis_sha=EXPECTED_COMMIT))
         if preflight.check_witness_branch(gh, pinned).status != "OK":
             return _fail(report, "READBACK_CHAIN_NOT_VERIFIED")
+        if preflight.check_witness_rulesets(gh, cfg).status != "OK" or preflight.check_main_ruleset(gh).status != "OK":
+            return _fail(report, "DRIFT_AFTER_REF_MANUAL_RECONCILIATION", outcome="REF_WRITTEN_UNKNOWN_PROTECTION_STATE_NO_RETRY")
     except http.TransportError as e:
         return _fail(report, f"READBACK_{e}")
     report.update(status="OK", code=None, pin={"witness_head_sha": EXPECTED_COMMIT, "witness_genesis_sha": EXPECTED_COMMIT})

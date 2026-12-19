@@ -74,7 +74,8 @@ class Resp:
 class World:
     """GitHub stand-in: read routes for the read-only credential, scripted POST handlers for App C's write transport."""
 
-    def __init__(self, route_over=None, tree_sha=None, commit_sha=None, fail=None, readback=None, signing=None):
+    def __init__(self, route_over=None, tree_sha=None, commit_sha=None, fail=None, readback=None, signing=None, after=None):
+        self.after, self.now = after or {}, [ts.NOW]
         self.routes = routes()
         self.routes.update(route_over or {})
         self.gh = ti.FakeGH(self.routes)
@@ -92,6 +93,12 @@ class World:
             if kind == "network":
                 raise urllib.error.URLError("Bearer SECRETVALUE")
             raise urllib.error.HTTPError(req.full_url, kind, "x", {}, None)
+        resp = self.respond(req, step, body)
+        if step in self.after:
+            self.after[step](self)
+        return resp
+
+    def respond(self, req, step, body):
         if step == "trees":
             return Resp(201, {"sha": self.tree_sha or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"})
         if step == "commits":
@@ -109,7 +116,7 @@ class World:
         return Resp(201, {"ref": body["ref"], "object": {"sha": sha}})
 
     def run(self, cfg=CFG, key=None, evidence=EID, expected=None):
-        return genesis.run(cfg, key or ts.PC, self.gh, self.signing, self.write, lambda: ts.NOW, evidence,
+        return genesis.run(cfg, key or ts.PC, self.gh, self.signing, self.write, lambda: self.now[0], evidence,
                            expected or genesis.EXPECTED_COMMIT)
 
 
@@ -180,12 +187,54 @@ class PrerequisitesFailClosedWithoutAnyTokenOrWrite(unittest.TestCase):
                           (c(app_id=CFG.app_b_id), "EVIDENCE_MISMATCH"), (c(installation_id=CFG.app_b_installation_id), "EVIDENCE_MISMATCH"),
                           (c(repository_id=5), "EVIDENCE_MISMATCH"), (c(repository_id=True), "EVIDENCE_MISMATCH"),
                           (c(repositories=[R, "caseystubbs/other"]), "EVIDENCE_MISMATCH"), (c(repositories=[]), "EVIDENCE_MISMATCH"),
-                          (c(age=genesis.MAX_EVIDENCE_AGE + 1), "EVIDENCE_STALE"), (c(age=-10), "EVIDENCE_STALE"),
+                          (c(age=genesis.MAX_EVIDENCE_AGE + 1), "EVIDENCE_STALE"), (c(age=1799, observed_gap=1799), "EVIDENCE_STALE"),
+                          (c(age=900, observed_gap=901), "EVIDENCE_STALE"), (c(age=-10), "EVIDENCE_STALE"),
                           (c(observed_gap=genesis.MAX_EVIDENCE_AGE + 1), "EVIDENCE_STALE"), (c(observed_gap=-5), "EVIDENCE_STALE"),
                           (c(observed_at="yesterday"), "EVIDENCE_MALFORMED")):
             with self.subTest(code=code, comment=bad["body"][:60]):
                 self.blocked(code, World({f"/repos/{R}/issues/comments/{EID}": bad}))
+        w = World({f"/repos/{R}/issues/comments/{EID}": evidence_comment(age=900, observed_gap=900)})   # exactly the bound: allowed
+        self.assertEqual(w.run()["status"], "OK")
         self.blocked("EVIDENCE_MISMATCH", World({f"/repos/{R}": {"default_branch": "main", "full_name": R, "id": 77}}))
+
+
+class Drift(unittest.TestCase):
+    NOBYPASS = f"/repos/{R}/rulesets/30000415"
+
+    def before_ref(self, hook, code):
+        w = World(after={"commits": hook})
+        r = w.run()
+        self.assertEqual((r["status"], r["step"], r["writes_sent"], r["pin"]), ("FAIL", "pre_ref_recheck", ["tree", "commit"], None), r)
+        self.assertEqual(r["code"], "DRIFT_BEFORE_REF_" + code)
+        self.assertEqual([s for _, s, _ in w.posts], ["trees", "commits"])       # the ref was never posted
+        self.assertEqual(r["outcome"], "NO_REF_WRITTEN_UNREFERENCED_OBJECTS_ONLY")
+
+    def test_drift_after_the_commit_post_blocks_the_ref(self):
+        self.before_ref(lambda w: w.routes.pop(self.NOBYPASS), "WITNESS_RULESETS_NOT_VERIFIED")
+        self.before_ref(lambda w: w.routes.update({self.NOBYPASS: ref_rule(["deletion", "non_fast_forward"], [
+            {"actor_id": 1, "actor_type": "User", "bypass_mode": "always"}])}), "WITNESS_RULESETS_NOT_VERIFIED")
+        weak = ti.main_ruleset()
+        weak["rules"] = weak["rules"][:2]
+        self.before_ref(lambda w: w.routes.update({f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": weak}), "MAIN_RULESET_CHANGED")
+        self.before_ref(lambda w: w.routes.update({f"/repos/{R}/branches/acc-state": {"name": "acc-state", "commit": {"sha": "1" * 40}}}),
+                        "BRANCH_ALREADY_EXISTS")
+        self.before_ref(lambda w: w.routes.update({f"/repos/{R}/git/ref/heads/acc-state": {"ref": REF}}), "BRANCH_ALREADY_EXISTS")
+        self.before_ref(lambda w: w.routes.pop(f"/repos/{R}/issues/comments/{EID}"), "EVIDENCE_NOT_ATTRIBUTED")
+
+    def test_evidence_that_goes_stale_during_the_run_blocks_the_ref(self):
+        age = genesis.MAX_EVIDENCE_AGE
+        self.before_ref(lambda w: w.now.__setitem__(0, ts.NOW + age), "EVIDENCE_STALE")
+
+    def test_drift_after_the_ref_is_reported_for_manual_reconciliation_with_no_pin(self):
+        weak = ti.main_ruleset()
+        weak["rules"] = weak["rules"][:2]
+        for hook in (lambda w: w.routes.pop(self.NOBYPASS),
+                     lambda w: w.routes.update({f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": weak})):
+            w = World(after={"refs": hook})
+            r = w.run()
+            self.assertEqual((r["status"], r["code"], r["pin"]), ("FAIL", "DRIFT_AFTER_REF_MANUAL_RECONCILIATION", None), r)
+            self.assertEqual((r["writes_sent"], r["outcome"]), (["tree", "commit", "ref"], "REF_WRITTEN_UNKNOWN_PROTECTION_STATE_NO_RETRY"))
+            self.assertEqual([s for _, s, _ in w.posts].count("refs"), 1)
 
 
 class IdentityAndWrites(unittest.TestCase):
