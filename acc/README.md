@@ -18,8 +18,14 @@ from GitHub itself or the `chatgpt-codex-connector` app (`policy.json`). Other a
 
 **Outcomes:** silent (nothing posted): `BOT_ACTOR NOT_OWNER NOT_A_COMMAND PULL_REQUEST ALREADY_HANDLED IGNORED_EVENT
 MALFORMED_EVENT CONTROL_REPO_NOT_ALLOWED`. Recorded as `INTAKE_DENIED`: `MALFORMED_COMMAND JOB_ID_MISMATCH
-BRIEF_HASH_MISMATCH UNAUTHORIZED_ORIGIN ISSUE_NOT_OPEN ISSUE_NOT_OWNER_AUTHORED INVALID_BRIEF OUT_OF_SCOPE
+BRIEF_HASH_MISMATCH UNAUTHORIZED_ORIGIN ORIGIN_UNVERIFIABLE COMMAND_CHANGED ISSUE_NOT_OPEN ISSUE_NOT_OWNER_AUTHORED INVALID_BRIEF OUT_OF_SCOPE
 DUPLICATE_START ISSUE_ALREADY_BOUND`. Accepted: `BRIEF_VALIDATED`, `ASSIGNED` (state `QUEUED`, with `idem_key`).
+
+**Authoritative re-read:** the event payload is only a trigger. Before any CHECK/START the controller re-reads the issue
+and the original comment by id and requires: issue open and owner-authored, comment body/author/issue unchanged, an
+explicit origin (`performed_via_github_app` present; null = person, else a slug on the allowlist), and the brief and
+hash taken from the re-read issue body. A deleted comment is a recorded `COMMAND_CHANGED`; a failed or malformed read
+raises and writes nothing (run fails closed). A different brief is never substituted.
 
 **Idempotency:** one issue is one job (`job-<n>`) bound to one brief hash. The claim is the bot's `ASSIGNED` record.
 Runs are serialized per issue (`concurrency`); a rerun of the same comment id writes nothing.
@@ -27,6 +33,10 @@ Runs are serialized per issue (`concurrency`); a rerun of the same comment id wr
 **Tests:** `python -m unittest discover -s tests -t .` (offline; the HTTP client is tested against a loopback stub).
 
 ## Known limits (not hidden)
+
+- A short window remains between the re-read and the claim write; the per-issue concurrency group and the
+  duplicate guard bound it, but it is not a transaction.
+- A null `performed_via_github_app` on a human comment is assumed from the API contract, not sampled live.
 
 - The workflow cannot run until it is on `main`; until then it is covered by a static lint test, not a live run.
 - The owner, the ChatGPT connector and a Claude Code session all post as `caseystubbs`; the origin allowlist is the only

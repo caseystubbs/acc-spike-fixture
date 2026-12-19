@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from acc import run_intake
 from acc.github import GitHub, GitHubError
-from tests.helpers import NOW, REPO, issue_body, payload, start
+from tests.helpers import NOW, REPO, authoritative, issue_body, payload, start
 
 TOKEN = "test-token-NOT-A-REAL-SECRET"
 
@@ -19,6 +19,8 @@ TOKEN = "test-token-NOT-A-REAL-SECRET"
 class Stub:
     def __init__(self, fail_post=False):
         self.comments, self.requests, self.fail_post = [], [], fail_post
+        self.issue = self.comment = None
+        self.get_status = {}  # {"issue": 500, "comment": 404} to make a read fail
         stub = self
 
         class H(BaseHTTPRequestHandler):
@@ -34,6 +36,12 @@ class Stub:
 
             def do_GET(self):
                 stub.requests.append(("GET", self.path, self.headers.get("Authorization")))
+                path = urllib.parse.urlsplit(self.path).path
+                kind = "comment" if "/issues/comments/" in path else "issue" if not path.endswith("/comments") else None
+                if kind:
+                    if kind in stub.get_status:
+                        return self._send(stub.get_status[kind], {})
+                    return self._send(200, stub.comment if kind == "comment" else stub.issue)
                 page = int(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("page", ["1"])[0])
                 self._send(200, stub.comments[(page - 1) * 100:page * 100])
 
@@ -67,6 +75,7 @@ class EntryPointTests(unittest.TestCase):
         path = os.path.join(self.tmp.name, "event.json")
         with open(path, "w") as f:
             json.dump(p, f)
+        self.stub.issue, self.stub.comment = authoritative(p)
         return {"GITHUB_EVENT_NAME": "issue_comment", "GITHUB_EVENT_PATH": path, "GITHUB_REPOSITORY": REPO,
                 "GITHUB_TOKEN": TOKEN, "GITHUB_API_URL": self.stub.url,
                 "GITHUB_STEP_SUMMARY": os.path.join(self.tmp.name, "summary.md"), **extra}
@@ -115,6 +124,22 @@ class EntryPointTests(unittest.TestCase):
         self.assertNotIn(TOKEN, out + err)
         self.assertEqual(len([r for r in self.stub.requests if r[0] == "POST"]), 1)  # no blind retry of a write
 
+    def test_failed_authoritative_read_writes_nothing_and_fails_the_run(self):
+        for kind, status in (("issue", 500), ("comment", 500), ("comment", 403), ("issue", 404)):
+            with self.subTest(kind=kind, status=status):
+                self.stub.get_status, self.stub.requests = {kind: status}, []
+                code, out, err = self.run_main(payload(start(), cid=1))
+                self.assertEqual((code, out), (1, ""))
+                self.assertNotIn(TOKEN, err)
+                self.assertEqual([r for r in self.stub.requests if r[0] == "POST"], [])
+        self.assertEqual(self.stub.comments, [])
+
+    def test_deleted_command_is_a_recorded_denial_not_a_start(self):
+        self.stub.get_status = {"comment": 404}
+        code, out, _ = self.run_main(payload(start(), cid=1))
+        self.assertEqual((code, out.strip()), (0, "acc-intake: post COMMAND_CHANGED"))
+        self.assertFalse(any("**ACC · ASSIGNED**" in c["body"] for c in self.stub.comments))
+
     def test_missing_token_or_event_file_fails_closed(self):
         self.assertEqual(self.run_main(payload(start()), GITHUB_TOKEN="")[0], 1)
         env = self.env(payload(start()))
@@ -129,6 +154,21 @@ class ClientTests(unittest.TestCase):
             with self.subTest(url), self.assertRaises(GitHubError):
                 GitHub(REPO, TOKEN, url)
         GitHub(REPO, TOKEN, "https://api.github.com")
+
+    def test_authoritative_reads_use_the_right_paths_and_report_status(self):
+        s = Stub()
+        self.addCleanup(s.close)
+        s.issue, s.comment = authoritative(payload("x", cid=77))
+        gh = GitHub(REPO, TOKEN, s.url)
+        self.assertEqual(gh.get_issue(6)["number"], 6)
+        self.assertEqual(gh.get_comment(77)["id"], 77)
+        self.assertEqual([r[1] for r in s.requests], [f"/repos/{REPO}/issues/6", f"/repos/{REPO}/issues/comments/77"])
+        with self.assertRaises(GitHubError):  # a response for a different issue is rejected, not trusted
+            gh.get_issue(7)
+        s.get_status = {"comment": 404}
+        with self.assertRaises(GitHubError) as cm:
+            gh.get_comment(77)
+        self.assertEqual(cm.exception.status, 404)
 
     def test_pagination_reads_every_comment(self):
         s = Stub()

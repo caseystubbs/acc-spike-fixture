@@ -60,6 +60,29 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(errs)
         self.assertNotIn("EVIL", json.dumps(errs))
 
+    def test_unhashable_list_items_are_invalid_not_a_crash(self):
+        for field in ("allowed_paths", "allowed_commands", "acceptance_criteria"):
+            for items in ([{}], [[]], [{"a": 1}], [[1]], ["fixture/a", {}], [None], [1], [True]):
+                with self.subTest(field=field, items=items):
+                    j, errs = contract.validate(brief(**{field: items}), POL)
+                    self.assertIsNone(j)
+                    self.assertTrue(errs)
+                    self.assertTrue(all(c in ("type", "format", "range", "scope") for _, c in errs))
+
+    def test_no_field_type_can_make_validation_raise(self):
+        weird = [None, True, 0, -1, 1.5, "", "x", "\x00", [], {}, [{}], [[]], [None], [1], {"a": 1}, {"a": {}}, [["a"]]]
+        for key in contract.KEYS:
+            for w in weird:
+                with self.subTest(key=key, value=w):
+                    contract.validate(brief(**{key: w}), POL)  # must return, never raise
+        for sub in ("developer", "reviewer"):
+            for w in weird:
+                with self.subTest(sub=sub, value=w):
+                    m = {"developer": "claude-sonnet-5-5", "reviewer": "gpt-6.2-sol", sub: w}
+                    contract.validate(brief(models=m), POL)
+        for w in weird:  # the top-level value itself
+            contract.validate(w, POL)
+
     def test_path_rules(self):
         ok = ["fixture/**", "fixture/a.py", "fixture/*.py", "docs"]
         bad = ["", "/abs", "a/../b", "a//b", "a/./b", ".github/workflows/x.yml", "ACC/x", "Spike/x", "tests/t.py", "*", "**",

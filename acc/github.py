@@ -11,7 +11,9 @@ MAX_PAGES = 10  # more than 1000 comments on one issue: fail closed rather than 
 
 
 class GitHubError(RuntimeError):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def _check_api_url(url: str) -> str:
@@ -38,7 +40,9 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=20) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
-            raise GitHubError(f"{method} {path.split('?')[0]} failed: http {e.code}") from None
+            code = e.code
+            e.close()
+            raise GitHubError(f"{method} {path.split('?')[0]} failed: http {code}", code) from None
         except (OSError, http.client.HTTPException, ValueError):  # URLError, timeouts, dropped connections, bad JSON
             raise GitHubError(f"{method} {path.split('?')[0]} failed: network or response error") from None
 
@@ -55,3 +59,16 @@ class GitHub:
 
     def post_comment(self, issue_number: int, body: str) -> dict:
         return self._call("POST", f"/repos/{self.repo}/issues/{issue_number}/comments", {"body": body})
+
+    def get_issue(self, issue_number: int) -> dict:
+        """The issue as it is now (authoritative), not as an old event described it."""
+        d = self._call("GET", f"/repos/{self.repo}/issues/{issue_number}")
+        if type(d) is not dict or d.get("number") != issue_number:
+            raise GitHubError("unexpected response")
+        return d
+
+    def get_comment(self, comment_id: int) -> dict:
+        d = self._call("GET", f"/repos/{self.repo}/issues/comments/{comment_id}")
+        if type(d) is not dict or d.get("id") != comment_id:
+            raise GitHubError("unexpected response")
+        return d

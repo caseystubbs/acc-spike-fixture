@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 from acc import contract, intake
+from acc.github import GitHubError
 from acc.policy import load_policy
 
 POL = load_policy()
@@ -43,8 +44,10 @@ def start(n=6, b=None):
 
 
 def payload(body, n=6, cid=1001, login="caseystubbs", typ="User", app=None, ibody=None, state="open",
-            issue_login="caseystubbs", pr=False, action="created", repo=REPO):
+            issue_login="caseystubbs", pr=False, action="created", repo=REPO, omit_origin=False):
     comment = {"id": cid, "body": body, "user": {"login": login, "type": typ}, "performed_via_github_app": app}
+    if omit_origin:
+        del comment["performed_via_github_app"]
     issue = {"number": n, "state": state, "body": issue_body() if ibody is None else ibody,
              "user": {"login": issue_login, "type": "User"}}
     if pr:
@@ -53,11 +56,42 @@ def payload(body, n=6, cid=1001, login="caseystubbs", typ="User", app=None, ibod
             "repository": {"full_name": repo, "owner": {"login": "caseystubbs"}}}
 
 
+def authoritative(p):
+    """What GitHub's REST API would return for the issue and comment an event points at."""
+    issue = copy.deepcopy(p["issue"])
+    comment = copy.deepcopy(p["comment"])
+    comment.setdefault("performed_via_github_app", None)  # REST always carries the key
+    comment["issue_url"] = f"https://api.github.com/repos/{REPO}/issues/{issue['number']}"
+    return issue, comment
+
+
 class FakeGitHub:
-    """list_comments / post_comment, like acc.github.GitHub. Bot posts are authored by github-actions[bot]."""
+    """Like acc.github.GitHub. Bot posts are authored by github-actions[bot].
+
+    `issue` and `comment` are the authoritative state a re-read returns; tests change them to simulate drift."""
 
     def __init__(self):
         self.comments, self.posted, self._id = [], [], 5000
+        self.issue = self.comment = None
+        self.fail = set()  # {"issue", "comment", "comment404"}
+        self.reads = []
+
+    def sync(self, p):
+        self.issue, self.comment = authoritative(p)
+
+    def get_issue(self, n):
+        self.reads.append("issue")
+        if "issue" in self.fail:
+            raise GitHubError("GET issue failed: http 500", 500)
+        return copy.deepcopy(self.issue)
+
+    def get_comment(self, cid):
+        self.reads.append("comment")
+        if "comment404" in self.fail or self.comment is None:
+            raise GitHubError("GET comment failed: http 404", 404)
+        if "comment" in self.fail:
+            raise GitHubError("GET comment failed: http 500", 500)
+        return copy.deepcopy(self.comment)
 
     def list_comments(self, n):
         return copy.deepcopy(self.comments)
@@ -73,5 +107,10 @@ class FakeGitHub:
         return sum(1 for b in self.posted if f"**ACC · {etype}**" in b)
 
 
-def run(client, body, **kw):
-    return intake.process(payload(body, **kw), POL, REPO, client, NOW)
+def run(client, body, mutate=None, **kw):
+    """Deliver a comment event. `mutate(client)` runs after the authoritative state is set, to simulate drift."""
+    p = payload(body, **kw)
+    client.sync(p)
+    if mutate:
+        mutate(client)
+    return intake.process(p, POL, REPO, client, NOW)

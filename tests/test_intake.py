@@ -1,6 +1,7 @@
 import unittest
 
 from acc import events
+from acc.github import GitHubError
 from tests.helpers import DEL, FakeGitHub, brief, digest, issue_body, payload, run, start, POL, REPO, NOW
 from acc import intake
 
@@ -135,8 +136,9 @@ class VisibleDenialTests(unittest.TestCase):
     def test_origin_not_allowed(self):
         self.assertDenied("UNAUTHORIZED_ORIGIN", app={"slug": "claude"})
         self.assertDenied("UNAUTHORIZED_ORIGIN", app={"slug": "evil-app"})
-        self.assertDenied("UNAUTHORIZED_ORIGIN", app={})
-        self.assertDenied("UNAUTHORIZED_ORIGIN", app="x")
+        self.assertDenied("ORIGIN_UNVERIFIABLE", app={})
+        self.assertDenied("ORIGIN_UNVERIFIABLE", app="x")
+        self.assertDenied("ORIGIN_UNVERIFIABLE", app={"slug": ""})
 
     def test_issue_state_and_author(self):
         self.assertDenied("ISSUE_NOT_OPEN", state="closed")
@@ -198,6 +200,102 @@ class VisibleDenialTests(unittest.TestCase):
         out = run(gh, "ACC CHECK job-6", ibody=issue_body(brief(allowed_paths=[".github/x"])))
         self.assertEqual(out.event["data"]["reason"], "OUT_OF_SCOPE")
         self.assertEqual(out.event["data"]["fields"], ["allowed_paths[0]:scope"])
+
+
+class AuthoritativeStateTests(unittest.TestCase):
+    """The event is only a pointer: START acts on the issue and comment as GitHub reports them now."""
+
+    def denied(self, reason, mutate, body=None, **kw):
+        gh = FakeGitHub()
+        out = run(gh, start() if body is None else body, mutate=mutate, **kw)
+        self.assertEqual((out.action, out.event["data"]["reason"]), ("post", reason))
+        self.assertEqual(gh.count("ASSIGNED"), 0)
+        return gh
+
+    def test_deleted_command_does_not_start(self):
+        self.denied("COMMAND_CHANGED", lambda g: g.fail.add("comment404"))
+        self.denied("COMMAND_CHANGED", lambda g: setattr(g, "comment", None))
+
+    def test_edited_command_does_not_start(self):
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(body="ACC CHECK job-6"))
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(body=start() + " "))
+
+    def test_changed_author_or_wrong_issue_does_not_start(self):
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(user={"login": "mallory", "type": "User"}))
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(user={"login": "caseystubbs", "type": "Bot"}))
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(issue_url="https://api.github.com/repos/x/y/issues/6"))
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.update(issue_url="https://api.github.com/repos/%s/issues/7" % REPO))
+        self.denied("COMMAND_CHANGED", lambda g: g.comment.pop("issue_url"))
+
+    def test_issue_closed_or_changed_after_the_event_does_not_start(self):
+        self.denied("ISSUE_NOT_OPEN", lambda g: g.issue.update(state="closed"))
+        self.denied("ISSUE_NOT_OPEN", lambda g: g.issue.pop("state"))
+        self.denied("ISSUE_NOT_OWNER_AUTHORED", lambda g: g.issue.update(user={"login": "mallory", "type": "User"}))
+        self.denied("ISSUE_NOT_OWNER_AUTHORED", lambda g: g.issue.pop("user"))
+
+    def test_brief_edited_after_the_event_is_never_substituted(self):
+        edited = issue_body(brief(goal="A different goal entirely, edited later."))
+        gh = self.denied("BRIEF_HASH_MISMATCH", lambda g: g.issue.update(body=edited))
+        self.assertEqual(gh.count("ASSIGNED"), 0)
+        self.denied("INVALID_BRIEF", lambda g: g.issue.update(body="the brief was removed"))
+        self.denied("OUT_OF_SCOPE", lambda g: g.issue.update(body=issue_body(brief(repository="caseystubbs/members-site"))))
+
+    def test_check_reports_the_authoritative_brief_not_the_event_snapshot(self):
+        edited = brief(budget_cents=200)
+        out = run(FakeGitHub(), "ACC CHECK job-6", mutate=lambda g: g.issue.update(body=issue_body(edited)))
+        self.assertEqual(out.event["data"]["start_command"], start(b=edited))
+        self.assertEqual(out.event["data"]["budget_cents"], 200)
+
+    def test_origin_must_be_explicit_and_verifiable(self):
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.pop("performed_via_github_app"))
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.update(performed_via_github_app={}))
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.update(performed_via_github_app={"slug": 5}))
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.update(performed_via_github_app="chatgpt-codex-connector"))
+        self.denied("UNAUTHORIZED_ORIGIN", None, app={"slug": "claude"})  # event and GitHub agree: a disallowed app
+        self.denied("UNAUTHORIZED_ORIGIN", None, app={"slug": "unknown-app"})
+
+    def test_event_and_github_must_agree_about_origin(self):
+        # the event says a person, GitHub says an allowed app (and the reverse): ambiguous, so denied
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.update(performed_via_github_app={"slug": "chatgpt-codex-connector"}))
+        self.denied("ORIGIN_UNVERIFIABLE", lambda g: g.comment.update(performed_via_github_app=None),
+                    app={"slug": "chatgpt-codex-connector"})
+
+    def test_origin_absent_from_the_event_is_fine_when_github_states_it(self):
+        out = run(FakeGitHub(), start(), omit_origin=True)
+        self.assertEqual((out.event["type"], out.event["data"]["origin"]), ("ASSIGNED", "human"))
+        out = run(FakeGitHub(), start(), omit_origin=True,
+                  mutate=lambda g: g.comment.update(performed_via_github_app={"slug": "chatgpt-codex-connector"}))
+        self.assertEqual(out.event["data"]["origin"], "chatgpt-codex-connector")
+
+    def test_failed_read_fails_closed_and_writes_nothing(self):
+        for failure in ("issue", "comment"):
+            with self.subTest(failure):
+                gh = FakeGitHub()
+                with self.assertRaises(GitHubError):
+                    run(gh, start(), mutate=lambda g: g.fail.add(failure))
+                self.assertEqual(gh.posted, [])
+
+    def test_unexpected_response_shape_fails_closed(self):
+        for change in (lambda g: g.issue.update(number=7), lambda g: g.comment.update(id=5)):
+            gh = FakeGitHub()
+            with self.assertRaises(GitHubError):
+                run(gh, start(), mutate=change)
+            self.assertEqual(gh.posted, [])
+
+    def test_start_reads_both_authoritative_objects_and_silent_paths_read_nothing(self):
+        gh = FakeGitHub()
+        run(gh, start())
+        self.assertEqual(sorted(gh.reads), ["comment", "issue"])
+        gh = FakeGitHub()
+        run(gh, "hello", login="mallory")
+        run(gh, start(), login="github-actions[bot]", typ="Bot")
+        self.assertEqual(gh.reads, [])
+
+    def test_a_clean_run_still_starts_exactly_once(self):
+        gh = FakeGitHub()
+        self.assertEqual(run(gh, start(), cid=1).event["type"], "ASSIGNED")
+        self.assertEqual(run(gh, start(), cid=2).event["data"]["reason"], "DUPLICATE_START")
+        self.assertEqual(gh.count("ASSIGNED"), 1)
 
 
 class NoUntrustedTextTests(unittest.TestCase):

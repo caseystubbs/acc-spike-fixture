@@ -193,7 +193,7 @@ def validate(obj, pol: Policy):
                 errs.append((f"allowed_paths[{i}]", "type"))
             elif (code := _path_error(p, pol)):
                 errs.append((f"allowed_paths[{i}]", code))
-        if len(set(v)) != len(v):
+        if all(type(p) is str for p in v) and len(set(v)) != len(v):
             errs.append(("allowed_paths", "format"))
         paths = tuple(v)
     v = _list(obj["allowed_commands"], "allowed_commands", errs, 0, 5)
@@ -201,7 +201,7 @@ def validate(obj, pol: Policy):
         for i, c in enumerate(v):
             if type(c) is not str or c not in pol.allowed_commands:
                 errs.append((f"allowed_commands[{i}]", "type" if type(c) is not str else "scope"))
-        if len(set(map(str, v))) != len(v):
+        if all(type(c) is str for c in v) and len(set(v)) != len(v):
             errs.append(("allowed_commands", "format"))
         cmds = tuple(v)
     risk = _enum(obj["risk_class"], "risk_class", errs, pol.risk_classes)
