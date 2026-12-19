@@ -318,6 +318,13 @@ class TreeRejected(unittest.TestCase):
                      {"sha": genesis.TREE_SHA, "truncated": False, "tree": [dict(marker, sha="1" * 40)]},
                      {"sha": genesis.TREE_SHA, "truncated": False, "tree": [dict(marker, mode="100755")]},
                      {"sha": genesis.TREE_SHA, "truncated": True, "tree": [marker]},
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [marker, None]},       # extra non-dict entry
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [None]},
+                     {"sha": genesis.TREE_SHA, "truncated": False, "tree": [marker, marker]},
+                     {"sha": genesis.TREE_SHA, "tree": [marker]},                                  # truncated omitted
+                     {"sha": genesis.TREE_SHA, "truncated": 0, "tree": [marker]},                  # falsy but not exactly False
+                     {"sha": genesis.TREE_SHA, "truncated": None, "tree": [marker]},
+                     {"sha": genesis.TREE_SHA, "truncated": "false", "tree": [marker]},
                      {"sha": "9" * 40, "truncated": False, "tree": [marker]}, {"sha": genesis.TREE_SHA, "tree": "x"}):
             r = World(readback={"tree": tree}).run()
             self.assertEqual((r["status"], r["code"], r["pin"]), ("FAIL", "READBACK_TREE_MISMATCH", None), tree)

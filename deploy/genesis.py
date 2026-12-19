@@ -175,10 +175,10 @@ def readback(report, cfg, gh):
         if not isinstance(br, dict) or (br.get("commit") or {}).get("sha") != EXPECTED_COMMIT:
             return _fail(report, "READBACK_HEAD_MISMATCH")
         t = gh.json(f"/repos/{config.REPO}/git/trees/{TREE_SHA}")
-        entries = [{k: e.get(k) for k in ("path", "mode", "type", "sha")} for e in t.get("tree", []) if isinstance(e, dict)] \
-            if isinstance(t, dict) and isinstance(t.get("tree"), list) else None
-        if not isinstance(t, dict) or t.get("sha") != TREE_SHA or t.get("truncated") or entries != [
-                {"path": MARKER_PATH, "mode": MARKER_MODE, "type": "blob", "sha": BLOB_SHA}]:
+        want = {"path": MARKER_PATH, "mode": MARKER_MODE, "type": "blob", "sha": BLOB_SHA}
+        ents = t.get("tree") if isinstance(t, dict) else None
+        if not isinstance(t, dict) or t.get("sha") != TREE_SHA or t.get("truncated") is not False or not isinstance(ents, list) \
+                or len(ents) != 1 or not isinstance(ents[0], dict) or {k: ents[0].get(k) for k in want} != want:
             return _fail(report, "READBACK_TREE_MISMATCH")
         same = isinstance(c, dict) and c.get("sha") == EXPECTED_COMMIT and c.get("parents") == [] \
             and (c.get("tree") or {}).get("sha") == TREE_SHA and c.get("message") == MESSAGE
