@@ -73,16 +73,40 @@ def check_witness_rulesets(gh, cfg):
     return Check("witness_rulesets", "FAIL" if problems else "OK", ",".join(problems))
 
 
-def check_witness_branch(gh, cfg):
+def check_witness_chain(gh, cfg, ledger_rows=None):
+    """The witness head is never taken on trust and never re-pinned. The strict chain from the live head to the pinned canonical
+    genesis is read and verified (witness.github_witness), then compared with the actual durable ledger rows using the
+    coordinator's own consistency rule. Without the ledger only an untouched genesis can be OK; an advanced head is UNSET."""
+    from witness import github_witness, protocol
+    if None in (cfg.witness_branch, cfg.witness_genesis_sha):
+        return Check("witness_branch", "UNSET", "branch or pinned genesis unset")
+    try:
+        head, entries = github_witness.GitHubWitness(cfg, gh, None, None, None)._read()
+    except protocol.WitnessUnavailable:
+        return Check("witness_branch", "FAIL", "witness chain unverifiable")
+    if ledger_rows is None:
+        if head == cfg.witness_genesis_sha and not entries:
+            return Check("witness_branch", "OK", "untouched genesis; nothing witnessed yet")
+        return Check("witness_branch", "UNSET", f"verified chain of {len(entries)} generations needs the durable ledger to be accepted")
+    code = protocol.check_consistency(ledger_rows, entries)
+    if code is None:
+        return Check("witness_branch", "OK", f"{len(entries)} witnessed generations match the durable ledger; head {head}")
+    return Check("witness_branch", "FAIL", "unwitnessed trailing ledger entry" if code == "BUSY" else code)
+
+
+def check_witness_branch(gh, cfg, ledger_rows=None):
     """Complete ancestry from the pinned head to the pinned genesis. It does NOT assert who wrote the commits: committer
     text is unauthenticated here; writer restriction rests on the two rulesets, whose administration is the owner's."""
     if None in (cfg.witness_branch, cfg.witness_head_sha, cfg.witness_genesis_sha):
         return Check("witness_branch", "UNSET", "branch, pinned head or pinned genesis unset")
+    if ledger_rows is not None:
+        return check_witness_chain(gh, cfg, ledger_rows)
     br = gh.json(f"/repos/{config.REPO}/branches/{cfg.witness_branch}")
     if not isinstance(br, dict):
         return Check("witness_branch", "FAIL", "branch absent")
     if (br.get("commit") or {}).get("sha") != cfg.witness_head_sha:
-        return Check("witness_branch", "FAIL", "branch head differs from the pinned head")
+        return Check("witness_branch", "FAIL", "branch head differs from the pinned head; an advanced head is accepted only "
+                                               "when verified against the durable ledger, never silently re-pinned")
     chain = []
     for page in range(1, config.MAX_PAGES + 1):
         d = gh.json(f"/repos/{config.REPO}/commits?sha={cfg.witness_head_sha}&per_page={config.PAGE_SIZE}&page={page}")
@@ -148,14 +172,14 @@ def check_receipt_source(gh, cfg):
     return Check("receipt_source", "OK", f"read {len(comments)} comments completely; attested_receipts={len(ids)} rejected={len(report)}")
 
 
-def run(gh, cfg, b_install=None, c_install=None):
+def run(gh, cfg, b_install=None, c_install=None, ledger_rows=None):
     """b_install and c_install are (installation, repositories) pairs read by the operator, or None when not supplied."""
     b = b_install or (None, None)
     c = c_install or (None, None)
     checks = [check_config(cfg),
               check_installation("b_approval", *b, cfg.app_b_id, config.APP_B_PERMISSIONS),
               check_installation("c_witness", *c, cfg.app_c_id, config.APP_C_PERMISSIONS),
-              check_witness_rulesets(gh, cfg), check_witness_branch(gh, cfg), check_main_ruleset(gh),
+              check_witness_rulesets(gh, cfg), check_witness_branch(gh, cfg, ledger_rows), check_main_ruleset(gh),
               check_old_workflow(gh), check_receipt_source(gh, cfg)]
     report = {"checks": [c.__dict__ for c in checks]}
     report["shadow_ready"] = all(c.status in ("OK", "PENDING") for c in checks)

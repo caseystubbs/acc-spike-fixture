@@ -30,6 +30,7 @@ from dataclasses import dataclass
 GENESIS = "0" * 64
 KINDS = ("claim", "reservation", "attempt")
 TERMINAL = ("DONE", "AMBIGUOUS")
+DURABLE_AUTHORITY_CODES = ("REVOKED", "HALTED", "UNTRUSTED_REVOCATION_OR_HALT")
 UNPROVEN = (
     "real independent witness source (not shared failure, credentials or operator with the ledger; durable; monotonic)",
     "auditable independent bootstrap receipt source",
@@ -65,6 +66,20 @@ class Denied(Exception):
 
 class Crash(Exception):
     """Simulated process death at a named point (tests only)."""
+
+
+def read_ledger_rows(path):
+    """The durable ledger as the consistency check expects it, opened strictly READ-ONLY (never creates or changes a file)."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    try:
+        return db.execute("SELECT gen, kind, job, key, cents, prev, hash, state, session FROM entries ORDER BY gen").fetchall()
+    finally:
+        db.close()
+
+
+def check_consistency(rows, witness_entries):
+    """None if the ledger and a verified witness chain agree exactly, 'BUSY' for one trailing unwitnessed entry, else a halt code."""
+    return Coordinator._consistency(rows, witness_entries)
 
 
 def entry_hash(prev, gen, kind, job, key, cents, session):
@@ -220,12 +235,13 @@ class Coordinator:
         self.db.execute("COMMIT")
         raise Halted(code)
 
-    def _gate(self):
-        """Inside a write transaction: enforced startup, session fence, sticky halt, ledger-versus-witness check."""
+    def _gate(self, allow_halted=False):
+        """Inside a write transaction: enforced startup, session fence, sticky halt, ledger-versus-witness check.
+        `allow_halted` is only for recording a halt itself as a witnessed entry; it never lets any other work proceed."""
         if self._session is None:
             raise Halted("NOT_STARTED")
         r = self.db.execute("SELECT session FROM meta").fetchone()
-        if self._halted():
+        if self._halted() and not allow_halted:
             raise Halted(self._halted())
         if r is None or r[0] != self._session:
             self._set_halt("STALE_SESSION")
@@ -246,6 +262,8 @@ class Coordinator:
             rows = self._rows()
             code = self._check(rows)
             unresolved = [r for r in rows if r[7] not in TERMINAL]
+            if any(r[1] == "halt" for r in rows):
+                self._set_halt("DURABLE_HALT_RECORDED")            # a recorded halt survives a cleared flag; nothing resumes
             if code == "BUSY" or unresolved:
                 self._set_halt(code if code and code != "BUSY" else "UNRESOLVED_AT_RESTART")
             self.db.execute("UPDATE entries SET state='AMBIGUOUS' WHERE state NOT IN ('DONE','AMBIGUOUS')")
@@ -264,10 +282,10 @@ class Coordinator:
             raise Halted("NOT_STARTED")
         return Coordinator(self.path, self.witness, self.limits, self.crash_at, _session=self._session, authority=self.authority)
 
-    def _create(self, kind, job, key, cents):
+    def _create(self, kind, job, key, cents, allow_halted=False):
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            rows, code = self._gate()
+            rows, code = self._gate(allow_halted)
             if code == "BUSY":
                 raise Busy()
             if self.db.execute("SELECT 1 FROM entries WHERE kind=? AND key=?", (kind, key)).fetchone():
@@ -276,7 +294,7 @@ class Coordinator:
                 raise Denied("DUPLICATE_JOB_CLAIM")
             job_total = self.db.execute("SELECT COALESCE(SUM(cents),0) FROM entries WHERE job=?", (job,)).fetchone()[0]
             all_total = self.db.execute("SELECT COALESCE(SUM(cents),0) FROM entries").fetchone()[0]
-            if job_total + cents > self.limits.per_job_cents or all_total + cents > self.limits.global_cents:
+            if kind != "halt" and (job_total + cents > self.limits.per_job_cents or all_total + cents > self.limits.global_cents):
                 raise Denied("BUDGET")
             gen = len(rows) + 1
             prev = rows[-1][6] if rows else GENESIS
@@ -311,13 +329,37 @@ class Coordinator:
         if moved != 1:  # the entry was fenced or changed while the witness was being written
             raise Halted("MARK_FAILED")
 
+    def _durable_halt(self, code, job="-"):
+        """Record a halt as a WITNESSED ledger entry first (so a deleted comment, a cleared halt flag or a rebuilt ledger cannot
+        undo it), then the sticky local halt. The witness is best effort: if it is unavailable the local halt still applies.
+        There is no un-halt and no replay: start() re-derives the halt from any halt entry in the ledger."""
+        try:
+            token = self._create("halt", job, f"halt:{code}", 0, allow_halted=True)
+            self._witness_and_mark(token, "DONE", "after_halt_")
+        except (Halted, Denied, Busy, sqlite3.Error):
+            pass
+        self.db.execute("BEGIN IMMEDIATE")
+        self._set_halt(code)
+        self.db.execute("COMMIT")
+
+    def halt(self, code, job="-"):
+        """Operator or supervisor halt, durably recorded. There is deliberately no method that clears a halt."""
+        if not isinstance(code, str) or not code.isidentifier() or not isinstance(job, str) or not job or "|" in job:
+            raise Denied("BAD_ARGUMENTS")
+        self._durable_halt("OPERATOR_" + code, job)
+        raise Halted("OPERATOR_" + code)
+
     def begin(self, kind, job, key, cents=0):
         if kind not in KINDS or not (isinstance(cents, int) and not isinstance(cents, bool) and cents >= 0):
             raise Denied("BAD_ARGUMENTS")
         if not job or not key or "|" in job or "|" in key or key.startswith("start:"):
             raise Denied("BAD_ARGUMENTS")
+        if self._session is not None and self._halted():
+            raise Halted(self._halted())                       # a sticky halt wins over any authority answer
         code = self._authority_code(job)
         if code:
+            if code in DURABLE_AUTHORITY_CODES:
+                self._durable_halt("AUTHORITY_" + code, job)      # a revoke or halt seen once stays seen, even if the comment is deleted
             raise Denied("AUTHORITY_" + code)
         token = self._create(kind, job, key, cents)
         self._witness_and_mark(token, "WITNESSED", "after_")
@@ -369,8 +411,8 @@ class Coordinator:
                 raise Halted("TOKEN_OR_START_RECORD_MISMATCH")
             code = self._authority_code(token.job)         # live, immediately before the effect can start
             if code:
-                self._set_halt("AUTHORITY_" + code)
-                self.db.execute("COMMIT")
+                self.db.execute("ROLLBACK")
+                self._durable_halt("AUTHORITY_" + code, token.job)
                 raise Halted("AUTHORITY_" + code)
             moved = self.db.execute("UPDATE entries SET state='EFFECT_STARTED' WHERE gen=? AND state='WITNESSED'",
                                     (token.gen,)).rowcount
