@@ -13,15 +13,23 @@ elsewhere or inferred, to be proven by the preflight tests in section 6 before i
 1. **Approver:** a second GitHub App ("B", approval only: Checks write, read-only otherwise), whose key lives only in an isolated
    Railway workspace. Today's App A (id 6290994) keeps contents and pull-request write for the broker and **loses Checks write**.
 2. **Gate:** a small trusted service deployed from one pinned, independently reviewed commit onto Railway (cron, no inbound
-   port). It never runs candidate code. It approves only when deterministic policy checks pass **and** its own reviewer-model
-   call returns APPROVE for the exact head. It posts a new context, `acc/approval`, pinned to App B.
-3. **Migration without a gap:** add `acc/approval`@B next to `acc/gate`@A (both required), prove B's check on PR #12 while the merge
-   stays blocked, then retire the A pin in one atomic ruleset update. A required check is enforced at every instant. GitHub can do
-   this (section 4); no gap, so no stop. The interim state blocks everything, on purpose.
+   port). It never runs candidate code. **Bootstrap (PR #12 and the stack) is zero-paid:** deterministic verification only, no
+   model call, against an immutable receipt of the independently reviewed exact base, head and diff (section 3). If no auditable
+   independent source for that receipt exists, bootstrap is **BLOCKED**. Reviewer-model calls exist only for later candidates, and
+   each reserves its worst case in the global ledger first. It posts a new context, `acc/approval`, pinned to App B.
+3. **Migration without a gap (design; every GitHub step is an assumption until proven):** a non-success preflight shows whether B
+   can be pinned. Only if that is proven is `acc/approval`@B added next to `acc/gate`@A (both required), then A's pin retired in one
+   ruleset update. Until each step is proven the current ruleset is kept, unchanged and enforced (section 4).
+   **Authorization is not live-enforced by GitHub:** a success check stays satisfied until the head changes or a later run
+   replaces it, whether or not the gate or database is online, and an expiry in check output is metadata only. Per-candidate
+   automated merge and live use stay **BLOCKED** until a real revocation mechanism is proven (section 3a).
 4. **Anchor:** one standalone Railway Postgres in its own workspace, reached over private networking only. Illustrative cost
-   **$5.00 to about $6.85 a month** all in (section 7), with a hard usage limit as the ceiling. Not a guarantee.
-5. **Real blockers** (section 9): a dedicated reviewer credential for the gate, a Casey decision on a separate Railway workspace,
-   a pinned manual first deploy, and four GitHub behaviours that can only be proven live.
+   **$5.00 to about $6.85 a month** all in (section 7), an estimate from published unit prices, not a guaranteed ceiling. A hard
+   usage limit is a control to set; its exact cutoff behaviour is unverified.
+   **Live use is BLOCKED** until an independent monotonic witness of every pre-effect claim and reservation is proven (section 7).
+5. **Real blockers** (section 9): an auditable independent source for the bootstrap receipt, the pre-effect witness, a real
+   revocation mechanism, a Casey decision on a separate Railway workspace, a pinned manual first deploy, and GitHub behaviours that
+   can only be proven live. A dedicated reviewer credential is needed only after bootstrap, not for it.
 
 ## 1. What the platform allows (facts)
 
@@ -39,7 +47,8 @@ elsewhere or inferred, to be proven by the preflight tests in section 6 before i
 
 Consequence of the review-identity fact: a PR comment or review can **not** be the machine-verifiable approval. ChatGPT's and
 Claude's text arrive under the owner's account. The comment's app slug may be kept as supporting evidence only, never as the
-approval, because it is still the owner's delegated session. The gate therefore makes its own independent call (section 3).
+approval, because it is still the owner's delegated session. The gate therefore verifies deterministically against an immutable
+receipt (bootstrap) or makes its own reserved reviewer call (later candidates) (section 3).
 
 ## 2. Identities, permissions and secret boundaries
 
@@ -64,48 +73,75 @@ Railway CLI upload, recording the commit SHA and Railway deployment id in the de
 connection, no auto-deploy. A redeploy is a new reviewed commit. This is what breaks the "the gate must land before the gate can
 land" circle without any bypass: the gate's trust root is the pinned deployment, not the ruleset it is about to serve.
 
-Per pull request into `main`, at the current head, the gate:
+Per pull request into `main`, at the current head, the gate (no step in the **bootstrap** classes makes a paid or model call):
 1. Reads the PR, base, head, author, changed files and the unified diff (size-capped; over the cap means deny).
 2. Applies **deterministic policy by class** (a class is chosen by the gate from the files, never by the PR text):
-   - **RETIRE_SPIKE:** the only change is deletion of `.github/workflows/spike.yml`, base equals the current `main` head.
-   - **STACK:** only new files under `acc/**` and `tests/**` plus `.github/workflows/acc-intake.yml`; nothing under `spike/**`; no
+   - **RETIRE_SPIKE** (bootstrap, PR #12): the only change is deletion of `.github/workflows/spike.yml`, base equals the current
+     `main` head, and the base, head, diff sha256 and file list **equal an entry in the bootstrap receipt** (below).
+   - **STACK** (bootstrap, one entry per PR, in dependency order): only new files under `acc/**` and `tests/**` plus `.github/workflows/acc-intake.yml`; nothing under `spike/**`; no
      other workflow touched; the new workflow has no `secrets.`, no `environment:`, no `pull_request_target`, `workflow_run`,
      `workflow_dispatch` or `schedule`, and permissions no wider than contents read and issues write.
-   - **CANDIDATE** (after P1F is live): the P1D/P1E rules (authorization bound to the exact patch, tree and head, unexpired,
-     not cancelled, current base) read from the anchor.
+   - **CANDIDATE** (only after P1F is live and the section 7 witness is proven): the P1D/P1E rules (authorization bound to the exact
+     patch, tree and head, not cancelled, current base) read from the anchor.
    - Anything else: deny (no check posted, or a failure check).
-3. Calls its **own reviewer model** on the exact diff with the strict P1C review schema. Deterministic rules can only veto; the model
-   can only veto; both must approve. Prompt text inside a diff cannot lift a deterministic denial.
+3. **Bootstrap classes: no model call, $0.** Approval needs only the deterministic checks plus the receipt match. **CANDIDATE class:**
+   a reviewer-model call with the strict P1C schema, allowed only after the gate has **reserved the worst-case cost of that call,
+   including every retry and every poll, in the same global ledger before the call is made**. A retry or poll without a fresh
+   reservation is not made. No premium or repeated polling: one bounded, non-streaming request per reservation. Deterministic rules
+   can only veto; the model can only veto; both must approve. Prompt text inside a diff cannot lift a deterministic denial.
 4. Posts `acc/approval`, conclusion success, only for the exact head. New commits drop the check automatically.
+
+**Bootstrap receipt (zero-paid).** The receipt is an immutable allowlist of exact `{base sha, head sha, diff sha256, file list,
+class}` entries for the independently reviewed bootstrap heads only (PR #12, then each stack PR). It is a file in its **own
+separately reviewed gate commit**, which is the pinned deployment; the deployed commit sha and Railway deployment id are recorded.
+The gate recomputes base, head, diff hash and file list from the GitHub API and approves only on exact equality. A new commit, a
+changed base or any diff difference means no approval. Never accepted as a substitute: an owner or PR comment alone, a simulated
+check, a bypass, or an entry added by the PR it approves. **Open and unresolved:** reviews and comments arrive under the owner's
+account (section 1), so the receipt's independence is only as auditable as the review of the receipt's own commit. If no
+auditable, genuinely independent source for the receipt exists, **bootstrap approval is BLOCKED** and PR #12 stays unmergeable;
+that is the correct outcome, not a gap to be bridged.
+
+**3a. Current authorization and revocation (what GitHub does and does not enforce).** GitHub keeps a successful required check
+satisfied while the gate or database is offline, and the `expiry` field in check output is metadata that GitHub does not enforce.
+Nothing in this design may claim that an offline gate, an expired approval or a cancelled approval blocks a merge. The two cases:
+- **Single exact bootstrap approval:** bound to one exact head by the receipt; it needs no revocation clock because the receipt
+  cannot change and any new commit drops the check. Not the same as per-candidate approval.
+- **Per-candidate approvals:** current authorization and revocation are **not proven**. Whether a later failing or cancelled check
+  run by B for the same head supersedes an earlier success is an ASSUMPTION to test; even if true it does not help while the gate
+  is offline. Until a mechanism is proven, **automated merge and the live path stay BLOCKED**, auto-merge stays off, and any merge
+  is a separate human-controlled action outside this design's claims.
 
 **Check provenance** (what makes it candidate-bound and real): `name acc/approval`; `head_sha` = the PR head; `external_id` = the
 decision id (hash of the record below); output lists base sha, head sha, diff sha256, policy class and version, reviewer model and
-response id plus the verdict hash, the gate's commit SHA and Railway deployment id, the anchor record id and an expiry. The same
+response id plus the verdict hash, the gate's commit SHA and Railway deployment id, the anchor record id and, for candidates, an informational expiry (not enforced by GitHub). The same
 record is inserted into `decisions` first. Anyone can verify with a read-only script: `check.app.id == B`, `check.head_sha ==
 PR head`, `external_id` matches the stored record, record hash matches. A check by any other identity cannot satisfy the pinned rule.
 
-Recommended at the same ruleset edit: turn **strict (up to date) mode on**, so an approval is always bound to the current base.
+Recommended at the same ruleset edit, once proven: turn **strict (up to date) mode on**, so an approval is bound to the current base.
 
 ## 4. Migration that never drops enforcement
 
 Today enforcement is already total: `acc/gate`@A is required and no legitimate path can post it (the only poster was the spike
-workflow's simulation, now prohibited), so nothing can merge. Sequence (each step needs the previous step's independent review):
+workflow's simulation, now prohibited), so nothing can merge. **The existing rule stays enforced and unchanged until each later
+step is proven.** Steps marked ASSUMED depend on GitHub behaviour not yet observed; if any fails, stop and keep the current rule.
+Sequence (each step needs the previous step's independent review):
 
 | Step | Who | Action | Enforcement during the step | Rollback |
 |---|---|---|---|---|
 | M0 | Casey | Save the exact `GET` of the ruleset into the decision record | unchanged | none needed |
 | M1 | Casey | Create App B with exactly the section 2 permissions; install on this repo only; keep the key, paste it into the Railway variable | unchanged | delete App B |
-| M2 | Casey | Create the isolated workspace, Postgres and gate service (section 7), set the hard limit, deploy the pinned gate commit in **shadow mode** (decides and records, posts nothing) | unchanged | delete the service (no cost remains) |
-| M3 | reviewed, then run | B posts one clearly named non-required check, `acc/approval-preflight`, on a throwaway commit so B becomes selectable, then negative tests (section 6) | unchanged | delete throwaway branch |
-| M4 | Casey | Ruleset **update**: required = `acc/gate`@A **and** `acc/approval`@B, strict on | **stricter**: both needed | restore M0 snapshot |
-| M5 | gate | B posts the real `acc/approval` on PR #12's exact head; verify source, head and record; merge box must still say blocked (A missing) | strictly enforced | restore M0 snapshot |
+| M2 | Casey | Create the isolated workspace, Postgres and gate service (section 7), set the hard limit, deploy the pinned gate commit in **shadow mode** (deterministic only, decides and records, posts nothing, no model call) | unchanged | delete the service (no cost remains) |
+| M3 | reviewed, then run | **Non-success preflight:** B posts one clearly named non-required check, `acc/approval-preflight`, with a neutral or failing conclusion on a throwaway commit, then a **read-only** check of whether B is selectable and pinnable (the ruleset is read, not written), then negative tests (section 6). ASSUMED: that a non-success run makes B eligible; if not, stop | unchanged (old rule untouched) | delete throwaway branch |
+| M4 | Casey | **Only if M3 proved B's pin is accepted and the two-check state is accepted by a read-back:** ruleset **update**: required = `acc/gate`@A **and** `acc/approval`@B, strict on. ASSUMED: source permission and pin eligibility; otherwise not attempted | **stricter**: both needed | restore M0 snapshot |
+| M5 | gate | **Zero-paid:** B posts the real `acc/approval` on PR #12's exact head only if the bootstrap receipt matches (section 3); verify source, head and record; merge box must still say blocked (A missing). No model call. **BLOCKED** if no auditable independent receipt source | strictly enforced | restore M0 snapshot |
 | M6 | Casey | Ruleset **update, one atomic call**: required = `acc/approval`@B only, strict on. Then remove Checks write from App A | at no instant zero required checks | restore M0 snapshot (blocked but safe) |
 | M7 | normal | PR #12 merges as an ordinary reviewed PR by the normal merge action; the stack follows one PR at a time, class STACK, in dependency order | enforced | revert PR |
 
 Why the interim "both" state is safe and not a gap: it blocks more, never less. It is also why M5 can prove B's source and path
-before A's pin is retired. No bypass actor, simulated check, owner click as approval, or shared key is used anywhere. If the live
-API refuses to accept B's pin in M4 or M6, the update fails and the previous ruleset stays in force (fail closed). The one risk
-that would force a stop is GitHub refusing any ruleset containing App B's pin; M3 detects that before M4 is attempted.
+before A's pin is retired, and it needs no paid call. No bypass actor, simulated check, owner click as approval, or shared key is used
+anywhere. If the live API refuses to accept B's pin in M4 or M6, the update is expected to fail and leave the previous ruleset in
+force (an ASSUMPTION to confirm by read-back, not a guarantee). The M3 preflight can only show whether B appears eligible; the pin
+eligibility and source-permission behaviour are assumptions until M4 is actually accepted. The old rule stays unchanged until then.
 
 ## 5. Why not the alternatives
 
@@ -121,7 +157,9 @@ write, a PR comment and a branch push, all 403; a status with the same name from
 for head X does not apply after a new commit Y; a deleted file other than `spike.yml` under class RETIRE_SPIKE is denied; a
 diff that adds a `secrets.` reference, `environment:` or a banned trigger is denied; a prompt-injection string in a diff cannot
 turn a deterministic denial into approval; reviewer timeout or malformed JSON gives no check; the gate with the Postgres down
-posts nothing; the old `acc/gate`@A pin, once retired, cannot satisfy anything.
+posts nothing new (an earlier success on the same head is **not** removed by this, which is exactly why section 3a limits what is
+claimed); a bootstrap receipt mismatch in base, head, diff hash or file list posts nothing; an entry added by the approved PR itself is
+ignored; no model client is constructed in the bootstrap classes; the old `acc/gate`@A pin, once retired, cannot satisfy anything.
 
 Anchor (offline outline, **local adapter conformance only**): one suite, `tests/test_anchor_conformance.py`, run today against the
 existing SQLite store and later, only if separately authorized, against Postgres through a `ACC_TEST_DSN` variable that is skipped
@@ -137,10 +175,19 @@ first takes one global advisory lock, `pg_advisory_xact_lock`, giving the same s
 keep claims and attempt keys single use; the lease epoch and halt columns carry over. The trusted clock becomes the database's
 `transaction_timestamp()` (one clock for every runner) and keeps the never-backwards rule.
 
-**Rollback and tamper detection** (needed because a restored backup could silently replay claims): every commit stores a `generation`
-and a hash chained to the previous one, and the coordinator writes `generation:hash` into each final-report event on GitHub (an
-external witness). A database whose head is older than the last witnessed generation fails closed: all jobs go to NEEDS_HUMAN
-and global spend is treated as unknown until a human reconciles with the provider consoles.
+**Rollback and tamper detection** (needed because a restored backup could silently replay a paid call). Witnessing only final
+reports is **not sufficient**: a crash after a reservation or attempt but before the report would leave no witness, and a restored
+older database could then replay the paid call. Required instead: an **independently durable, monotonic witness of every pre-effect
+claim, reservation and attempt generation**, written and read back **before** the external action. Every commit stores a
+`generation` and a hash chained to the previous one. Protocol per effect: (1) commit the reservation at generation g as
+`PENDING_WITNESS`; (2) append `g:hash` to the witness and read it back; (3) only then perform the external action; (4) mark
+`WITNESSED`. On start, any of these **fails closed** (no claim, no reservation, no paid call; all jobs NEEDS_HUMAN; global spend
+unknown until a human reconciles with provider consoles): witness unreachable or missing; witness head ahead of the database
+(restored or rolled back); mismatched hash; unknown or unrecognized generation; a `PENDING_WITNESS` entry (never executed, treated
+as unwitnessed); and the case with no final report at all. The witness must not share failure, credentials or operator with the
+database. **No witness source is selected or proven here, so live use (all paid effects, per-candidate approvals) stays BLOCKED**
+until one is chosen, independently reviewed and tested for the crash points above. GitHub refs and final-report comments are not
+accepted as the witness (section 5).
 
 **Isolation.** A **separate Railway workspace** for ACC (usage limits and billing are per workspace, so a hard limit in a shared
 workspace would either take Casey's production workloads down or not protect ACC). No shared production database. Postgres has no
@@ -160,13 +207,15 @@ validated brief; the Railway coordinator picks it up with App A's token. New thi
 | Plan floor | a new workspace needs its own subscription (Hobby $5/month, which counts toward usage) | you pay the larger of $5 and the usage total |
 | **Expected total** | usage about $3.55 to $6.85 | **$5.00 to about $6.85** |
 
-(An always-on small gate instead of cron would add about $1.20/month for 0.1 GB and 0.01 vCPU; not recommended.) Model-API
-spend is separate and stays inside the existing planned cap of $4.00 with a $1.00 buffer and the stricter provider limits; the
-gate's reviewer calls draw from that same cap.
+(An always-on small gate instead of cron would add about $1.20/month for 0.1 GB and 0.01 vCPU; not recommended.) All figures are
+estimates, not guaranteed ceilings. Model-API spend is separate: bootstrap spends $0; later gate reviewer calls draw from the same
+global ledger, each reserved at worst case (retries and polls included) before the call, inside the planned $4.00 cap with a
+$1.00 buffer.
 
-**Hard limits versus estimates.** Hard: the workspace's compute **hard usage limit** (workloads go offline, which fails closed:
-no checks, no claims), set at about $10; the reviewer project's own spend cap; the P1E reservations and halts; the ruleset itself.
-Estimates: the monthly resource usage, backups and the cron duty cycle. Limit-setting is a Casey step.
+**Controls versus estimates.** Controls to configure (documented, not yet observed here): the workspace **hard usage limit**
+(about $10; workloads go offline, which stops new checks and claims but does not remove an existing success check); the
+reviewer project's own spend cap; the P1E reservations and halts; the ruleset. Estimates: monthly resource usage, backups and the
+cron duty cycle; none is a guaranteed ceiling. Limit-setting is a Casey step.
 
 **No-spend rollback.** Any time: set the hard limit to the floor, or delete the gate and coordinator services, then the database
 and volume (Casey, because deletion is irreversible and he should first export what he wants kept), then the workspace
@@ -177,18 +226,23 @@ ruleset is restored from the M0 snapshot if desired. Nothing in this design depe
 
 Proven: the ruleset contents; the pin semantics, strictness and restriction rules as documented; reviews arrive as the owner;
 Railway unit prices and per-workspace hard limits as documented; the P1D/P1E logic that the gate and runner reuse (offline).
-Assumed, each with its preflight: B's pin can be set via the API (M3/M4); a ruleset can hold both checks at once (M4);
-the atomic ruleset update (M6); private networking is free and cron bills only while running; GitHub Actions minutes cover the
+Assumed, each with its preflight (non-success or read-only first; the old rule stays unchanged until proven): B's pin eligibility and
+source permissions (M3/M4); a ruleset can hold both checks at once (M4); the atomic ruleset update (M6); that a later failing run
+supersedes an earlier success (section 3a); private networking is free and cron bills only while running; GitHub Actions minutes cover the
 secretless intake; backups pricing and availability; Railway lets a second workspace be created on Casey's plan.
+Not solved, so BLOCKED: an auditable independent bootstrap receipt source; the pre-effect witness; real per-candidate revocation.
 
 ## 9. Real blockers and user-only steps
 
 Blockers (all need Casey, none can be solved offline):
-1. A **dedicated reviewer credential and cap** for the gate. Without an independent model call there is no machine-verifiable
-   independent decision, and comments cannot stand in (section 1).
+1. An **auditable, genuinely independent source for the bootstrap receipt** (section 3). Without it PR #12 and the stack stay
+   unmergeable. A dedicated reviewer credential and cap is needed only **after** bootstrap, for per-candidate reviews, with
+   worst-case reservations; it is not a prerequisite of bootstrap and no paid call happens before old-trigger retirement.
+1a. An **independent monotonic pre-effect witness** (section 7) and a **proven revocation mechanism** (section 3a). Until both
+   exist, live paid effects, per-candidate approval and automated merge stay BLOCKED.
 2. **Separate Railway workspace** (plan floor $5) and the hard-limit setting. A shared workspace is not acceptable.
 3. A **manual pinned first deploy** of the reviewed gate commit by Casey, and independent review of that commit first.
-4. **Live proof** of the four assumed GitHub behaviours before M4 and M6.
+4. **Live proof** of the assumed GitHub behaviours before M4 and M6 (non-success or read-only preflight first).
 
 User-only steps in order: M0, create App B and install it, create the workspace, project, Postgres and services with variables
 entered directly into Railway, set hard limits, create the reviewer project key and cap, deploy the pinned commit, M4, M6, remove
