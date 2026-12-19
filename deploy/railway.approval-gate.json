@@ -1,0 +1,5 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {"builder": "DOCKERFILE", "dockerfilePath": "Dockerfile"},
+  "deploy": {"startCommand": "python -B -m deploy.entry approval-gate", "restartPolicyType": "NEVER", "numReplicas": 1}
+}
