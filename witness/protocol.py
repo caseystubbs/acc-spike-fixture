@@ -129,7 +129,11 @@ class ExecResult:
 
 
 class Coordinator:
-    def __init__(self, ledger_path, witness, limits, crash_at=None, _session=None):
+    def __init__(self, ledger_path, witness, limits, crash_at=None, _session=None, authority=None):
+        """`authority(job)` is None (mock use only; no authorization is enforced) or a callable returning None when the
+        authorization is CURRENT right now, else a code. It is called live before any reservation and again immediately
+        before the effect starts; a code (or any error) denies, and at the effect boundary it is a sticky halt."""
+        self.authority = authority
         self.path, self.witness, self.limits, self.crash_at = ledger_path, witness, limits, crash_at
         self._session = _session  # None until start() verifies; a worker() inherits its run's session
         self.db = sqlite3.connect(ledger_path, timeout=10, isolation_level=None)
@@ -143,6 +147,15 @@ class Coordinator:
             "CREATE TABLE IF NOT EXISTS meta(id INTEGER PRIMARY KEY CHECK(id=1), session TEXT NOT NULL);")
 
     # -- helpers ---------------------------------------------------------------------------------------------------
+    def _authority_code(self, job):
+        if self.authority is None:
+            return None
+        try:
+            code = self.authority(job)
+        except Exception:  # noqa: BLE001  (an unreadable or failing authority is a denial, never a pass)
+            return "UNAVAILABLE"
+        return None if code is None else (code if isinstance(code, str) and code.isidentifier() else "INVALID")
+
     def _crash(self, point):
         if self.crash_at == point:
             raise Crash(point)
@@ -244,7 +257,7 @@ class Coordinator:
         """A further connection for another worker of THIS authorized run (local mock; not a real lease)."""
         if self._session is None:
             raise Halted("NOT_STARTED")
-        return Coordinator(self.path, self.witness, self.limits, self.crash_at, _session=self._session)
+        return Coordinator(self.path, self.witness, self.limits, self.crash_at, _session=self._session, authority=self.authority)
 
     def _create(self, kind, job, key, cents):
         self.db.execute("BEGIN IMMEDIATE")
@@ -298,6 +311,9 @@ class Coordinator:
             raise Denied("BAD_ARGUMENTS")
         if not job or not key or "|" in job or "|" in key or key.startswith("start:"):
             raise Denied("BAD_ARGUMENTS")
+        code = self._authority_code(job)
+        if code:
+            raise Denied("AUTHORITY_" + code)
         token = self._create(kind, job, key, cents)
         self._witness_and_mark(token, "WITNESSED", "after_")
         self._crash("after_witnessed_before_effect_start")
@@ -346,6 +362,11 @@ class Coordinator:
                 self._set_halt("TOKEN_OR_START_RECORD_MISMATCH")
                 self.db.execute("COMMIT")
                 raise Halted("TOKEN_OR_START_RECORD_MISMATCH")
+            code = self._authority_code(token.job)         # live, immediately before the effect can start
+            if code:
+                self._set_halt("AUTHORITY_" + code)
+                self.db.execute("COMMIT")
+                raise Halted("AUTHORITY_" + code)
             moved = self.db.execute("UPDATE entries SET state='EFFECT_STARTED' WHERE gen=? AND state='WITNESSED'",
                                     (token.gen,)).rowcount
             if moved != 1:

@@ -8,8 +8,8 @@
   "witness_branch": "acc-state",
   "witness_sole_writer_ruleset_id": 30000468,
   "witness_no_bypass_ruleset_id": 30000415,
-  "witness_head_sha": null,
-  "witness_genesis_sha": null,
+  "witness_head_sha": "0c943003ed8711a9c5f53a0b1af365a21743722a",
+  "witness_genesis_sha": "0c943003ed8711a9c5f53a0b1af365a21743722a",
   "gate_commit_sha": null,
   "railway_workspace_id": null,
   "railway_deployment_id": null

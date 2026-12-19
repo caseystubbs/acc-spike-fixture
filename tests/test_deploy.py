@@ -20,8 +20,8 @@ class PinnedConfigTests(unittest.TestCase):
                          (6302518, 194973443, 6302535, 194973690))
         self.assertEqual((c.witness_branch, c.witness_sole_writer_ruleset_id, c.witness_no_bypass_ruleset_id),
                          ("acc-state", 30000468, 30000415))
-        self.assertEqual(sorted(c.unset()), sorted(["app_c_login", "witness_head_sha", "witness_genesis_sha",
-                                                    "gate_commit_sha", "railway_workspace_id", "railway_deployment_id"]))
+        self.assertEqual(sorted(c.unset()), sorted(["app_c_login", "gate_commit_sha", "railway_workspace_id", "railway_deployment_id"]))
+        self.assertEqual((c.witness_head_sha, c.witness_genesis_sha), ("0c943003ed8711a9c5f53a0b1af365a21743722a",) * 2)  # live-verified
         self.assertNotEqual(c.app_b_id, c.app_c_id)
 
     def test_targets_and_nothing_applied(self):
