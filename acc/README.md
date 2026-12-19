@@ -44,3 +44,22 @@ Runs are serialized per issue (`concurrency`); a rerun of the same comment id wr
 - The `ASSIGNED` record is an issue comment; the owner identity can edit or delete it. Anchor it somewhere the owner
   identity cannot write (git ref or database) before concurrent jobs (P2A).
 - `allowed_paths` is declared scope. Enforcement on the real diff belongs to the broker (P1D).
+
+## P1B (offline): managed-agent guidance/resume and read-only artifact transfer (`acc/agent.py`)
+
+Pure logic over an injected transport (read methods plus one guarded `send_events`); no network, keys or SDK.
+- **Read-only scope:** `build_specs` / `assert_read_only`: source is a mounted file (never a repository mount or token),
+  closed network, web tools off, the only custom tool is `request_guidance`.
+- **Guidance:** `poll` reads an idle `requires_action` stop, strictly validates the `request_guidance` call (2-4 options,
+  bounded text, max 3 rounds, no secrets). `resume_with_answer` checks the supervisor answer (an option id, paths inside the
+  job scope, no secrets) and delivers it as `user.custom_tool_result` to the same session, once. Unknown tool calls are
+  violations; the adapter only ever sends `deny` for approvals.
+- **Artifacts:** `collect_artifacts` accepts exactly `candidate.patch`, `manifest.json`, `test-result.json`, with size
+  caps from the declared size before download, a base SHA and patch hash binding, a strict diff parser (plain adds/edits in
+  allowed unprotected paths only; no renames, modes, symlinks or binary), an allowlisted test command and a secret scan.
+  The result is marked `UNTRUSTED_AGENT_CLAIM`: the coordinator must still verify the patch and tests independently.
+
+Unproven live assumptions: exact JSON of `agent.custom_tool_use` and `session.status_idle` (docs name the fields, no full
+sample), event-list order and pagination (the adapter orders by `processed_at`), that session outputs are downloadable
+through the Files API with `scope_id`, `size_bytes` and `filename` present, outputs appearing a few seconds after idle,
+the budget `amount` unit (copied from the spike), and the real HTTP transport (not written here).
