@@ -21,30 +21,28 @@ a design intention that has not been observed here and must be proven by a negat
 
 ## 2. Blockers (each needs a human decision or action; none can be done offline)
 
-**B1. The bootstrap merge has no real approval path today.** The rule requires a successful `acc/gate` from app 6290994 for
-the PR's exact head, no one can bypass, and the only mechanism on `main` that posts it is the spike workflow's t5 job, which is a
-controlled simulation and is the very workflow PR #12 deletes. A simulated check must not be used as an approval. Options for
-Casey, safest first:
-1. **One-time owner bypass:** Casey adds himself as a bypass actor for pull requests on this one ruleset, merges PR #12 after
-   reading its one-file diff and its exact head SHA, then removes the bypass. His click on that exact head is the independent
-   authorization. (Settings change: Casey only.)
-2. A human runs a gate script for that exact head with the app key. Rejected: it puts the app key in a person's shell and it is
-   a simulated gate in all but name.
+**B1. Protected bootstrap: BLOCKED.** PR #12 cannot merge. The ruleset requires a successful `acc/gate` from app 6290994 for the
+PR's exact head and has no bypass actors. The only mechanism on `main` that posts that check is the spike workflow's t5 job,
+which is a controlled simulation and is the very workflow PR #12 deletes. A simulated check is not an approval. No other route
+is acceptable: not a ruleset bypass, not an owner merge, not the owner's own click or identity, not a gate script run by a
+person with the app key, and not any same-App self-approval. PR #12 stays open and unmerged until a genuinely independent gate
+identity and path exists (see B3).
 
-**B2. The same one-time path is needed to land the reviewed P1A..P1E stack on `main`** (one reviewed squash, exact head, Casey's
-click), because the real gate workflow is part of that stack and cannot exist on `main` before it lands. After that the real
-gate runs for every later candidate.
+**B2. Landing the reviewed P1A..P1E stack on `main`: BLOCKED** for the same reason. The real gate workflow is part of that
+stack, so it cannot exist on `main` first, and no independent path to approve the stack's landing exists today. This plan does
+not offer a way around that; it needs a separately reviewed decision (B3) that is outside the current authority.
 
 **B3. The "independent" gate is not independent today.** The check is pinned to app 6290994, but that same app and key also
 mint the write token, so any code that runs with the key can post `acc/gate`. Protection comes only from workflow structure
 and the environment rule. For P1F the gate should be a **second GitHub App** (checks write and contents read only; its key
-only in a separate gate-only environment) with the ruleset pinned to its id. Creating an app, key or environment, or
-changing the ruleset, is Casey's action; none is done here.
+only in a separate gate-only environment) with the ruleset pinned to its id. This is a **decision prerequisite**: creating an
+app, key or environment, or changing a ruleset, needs Casey's separate decision and an independent review, and is outside the
+current authority. None of it is done or proposed for action here.
 
 **B4. The GitHub-ref anchor is not safe today.** See section 3.
 
-Any one of B1 to B4 unresolved means no live run. Nothing in P1F may start before all four have an owner decision and an
-independent review.
+Any one of B1 to B4 unresolved means no live run, and no owner action by itself lifts a blocker or counts as the independent
+gate. P1F cannot begin until each blocker is resolved by a separately authorized, independently reviewed change.
 
 ## 3. Durable anchor: GitHub or a database
 
@@ -68,9 +66,11 @@ state; only the coordinator identity can write; no rollback; one global spend le
 - A real transactional database is stronger than refs on atomicity and rollback protection. It also puts customer-adjacent
   infrastructure in play, so Casey's production-safety rules apply (no shared production database).
 
-**Recommendation:** decide between A (needs the second app and a new ruleset first) and B (needs a new service and a secret).
-Do not mock either as if it existed. When chosen, add one small adapter implementing the port below, with conformance tests
-(create-only claim, compare-and-set loser fails closed, rollback is detected, unknown outcome never retried).
+**Next safe action: a decision memo only, outside the current authority.** Choosing A needs separately reviewed branch protection
+for the state ref and independent coordinator and gate identities (B3). Choosing B needs Casey's approval of a new, isolated
+service, its secret and its cost. Neither is created, mocked or tested here. After a decision and its own review, one small
+adapter implementing the port below could be added with conformance tests (create-only claim, compare-and-set loser fails
+closed, rollback is detected, unknown outcome never retried).
 
 Port the runner would need (nothing implemented here): `claim_once(job_id, idem_key)`, `load()`, `commit(expected_version,
 records)` returning success or conflict, and a monotonic `version`. The runner keeps SQLite as its per-process working copy and
@@ -79,12 +79,14 @@ an unknown commit result stops the job for a human; it never retries the action.
 
 ## 4. Real, scoped, independent approval path
 
-1. **Bootstrap (B1, B2):** Casey's one-time bypass, on named exact heads, then removed.
+1. **Bootstrap and stack landing (B1, B2): BLOCKED.** No approval path exists until a genuinely independent gate identity and
+   path exists (B3). No bypass, simulation or owner identity may stand in for it.
 2. **Every later candidate:** the trusted runner runs only from protected `main`. The broker opens the PR from a fixed template.
    A separate gate workflow, holding only the gate app's key (B3), re-verifies the exact head, tree, PR, base, cancellation and
    expiry (P1D/P1E logic) and posts `acc/gate` for that exact head. The ruleset's pinned id is that app's id.
 3. **No simulation:** a mocked approval is never posted as a check. The first live check is the real one, after review.
-4. **Merging stays with the owner.** Nothing in this plan merges. Auto-merge is currently off for the repository (VERIFIED), so Casey merges.
+4. **Nothing here merges.** Auto-merge is currently off for the repository (VERIFIED). A merge is a separate human action and is
+   never treated as the independent gate.
 
 ## 5. Trusted execution, and what is not trusted
 
@@ -112,13 +114,14 @@ Combined overnight planned cap **$4.00 with a $1.00 buffer**, read as: reservati
 never above the stricter existing provider limits, and a job budget of at most $1.50. The issue #6 estimate for P1F is
 $0.10 to $0.75. An unknown cost is counted as fully spent and stops the job. No budget increase is requested.
 
-## 8. Activation sequence (each step needs independent review of the exact head first)
+## 8. Activation sequence (not started; every step needs its own authorization and independent review of the exact head)
 
-1. Casey decides B1 to B4; PR #12 lands by the one-time bypass; the bypass is removed.
-2. The reviewed stack lands the same way; the real gate workflow exists on `main`; old triggers are gone (verified by test comment).
-3. Anchor adapter and its conformance tests (offline, mock host first), reviewed.
-4. Live preflight with no paid call: identities, environment rule, ruleset, anchor negative tests, provider caps. No model call.
-5. One P1F job end to end, with the budget above, then stop and report.
+0. **BLOCKED:** B1 to B4 unresolved. PR #12 and the stack stay unmerged. Next safe action: a decision memo for Casey on B3 and B4.
+1. After a separately authorized and reviewed independent gate identity and path exist, land PR #12 and then the reviewed stack
+   through that real gate only; the real gate workflow then exists on `main` and the old triggers are gone (verified by a test comment).
+2. Anchor adapter and its conformance tests (offline, mock host first), reviewed.
+3. Live preflight with no paid call: identities, environment rule, ruleset, anchor negative tests, provider caps. No model call.
+4. One P1F job end to end, with the budget above, then stop and report.
 
 ## 9. Not done, on purpose
 No merge, no workflow run, no check posted, no settings, ruleset, environment, app, key or secret change, no service created, no
