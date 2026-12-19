@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from gate import verifier as gv
 
 from . import config
-from .receipt import read_receipts
+from .receipt import read_all_comments, read_receipts
 
 
 class GateTransport:
@@ -36,14 +36,16 @@ class GateTransport:
 
     def get_files(self, repo, number, head):
         out = []
-        for page in (1, 2):
+        for page in range(1, 4):
             d = self.gh.json(f"/repos/{repo}/pulls/{number}/files?per_page=100&page={page}")
             if not isinstance(d, list):
                 return None
             out += [{"filename": f.get("filename"), "status": f.get("status")} for f in d if isinstance(f, dict)]
             if len(d) < 100:
-                break
-        return out
+                return out
+            if page >= 2:
+                return None  # more than 200 files, or not provably exhausted: fail closed (the gate cap is 100 anyway)
+        return None
 
 
 @dataclass(frozen=True)
@@ -56,17 +58,9 @@ class ShadowResult:
 
 def shadow_decide(gh, number, receipt_issue=None):
     issue = receipt_issue or config.DEFAULT.receipt_issue
-    comments = []
-    for page in range(1, 6):
-        d = gh.json(f"/repos/{config.REPO}/issues/{issue}/comments?per_page=100&page={page}")
-        if not isinstance(d, list):
-            comments = None
-            break
-        comments += d
-        if len(d) < 100:
-            break
+    comments = read_all_comments(gh, issue)
     if comments is None:
-        return ShadowResult(gv.Decision(False, "RECEIPT_SOURCE_UNREADABLE"), None, ())
+        return ShadowResult(gv.Decision(False, "RECEIPT_SOURCE_UNREADABLE_OR_INCOMPLETE"), None, ())
     receipts, ids, report = read_receipts(comments)
     decision = gv.verify_bootstrap(GateTransport(gh), receipts, number)
     return ShadowResult(decision, ids.get(number), tuple(map(str, report)))

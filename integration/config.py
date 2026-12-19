@@ -12,11 +12,26 @@ CONNECTOR_APP_SLUG = "chatgpt-codex-connector"
 WORKER_APP_ID = 1236702             # Claude worker app: explicitly NOT accepted as a receipt source
 PROTECTED_MAIN_RULESET_ID = 29944219
 MAIN_RULESET_PINNED = {             # exactly what was read back; the old rule stays unchanged until separately proven
-    "types": ["deletion", "non_fast_forward", "pull_request", "required_status_checks"],
-    "required_checks": [["acc/gate", 6290994]],
-    "strict": False,
+    "target": "branch",
+    "enforcement": "active",
+    "include": ["~DEFAULT_BRANCH"],
+    "exclude": [],
+    "default_branch": "main",       # `~DEFAULT_BRANCH` is only the main ref while the repo default branch is main
     "bypass": [],
+    "rules": [
+        ["deletion", None],
+        ["non_fast_forward", None],
+        ["pull_request", {"allowed_merge_methods": ["merge", "rebase", "squash"], "dismiss_stale_reviews_on_push": False,
+                          "require_code_owner_review": False, "require_extra_approval_for_unattributed_changes": True,
+                          "require_last_push_approval": False, "required_approving_review_count": 0,
+                          "required_review_thread_resolution": False, "required_reviewers": []}],
+        ["required_status_checks", {"do_not_enforce_on_create": False,
+                                    "required_status_checks": [{"context": "acc/gate", "integration_id": 6290994}],
+                                    "strict_required_status_checks_policy": False}],
+    ],
 }
+PAGE_SIZE = 100
+MAX_PAGES = 10                      # a source that is not exhausted within this many pages fails closed
 APP_B_PERMISSIONS = {"checks": "write", "metadata": "read", "pull_requests": "read", "contents": "read"}
 APP_C_PERMISSIONS = {"contents": "write", "metadata": "read"}
 SPIKE_WORKFLOW = ".github/workflows/spike.yml"
@@ -33,6 +48,8 @@ class Config:
     witness_branch: object = None           # a named protected branch, never an arbitrary ref
     witness_sole_writer_ruleset_id: object = None
     witness_no_bypass_ruleset_id: object = None
+    witness_head_sha: object = None         # pinned tip of the witness branch
+    witness_genesis_sha: object = None      # pinned first commit of the witness branch
     gate_commit_sha: object = None          # the pinned, independently reviewed gate commit
     railway_workspace_id: object = None     # the isolated workspace, once Casey creates it
     railway_deployment_id: object = None

@@ -3,12 +3,11 @@ with a separately authenticated read-only credential. Unset or unreadable means 
 enables the live path."""
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 
 from . import config
 from .live import live_status
-from .receipt import read_receipts
+from .receipt import read_all_comments, read_receipts
 
 
 @dataclass(frozen=True)
@@ -75,34 +74,64 @@ def check_witness_rulesets(gh, cfg):
 
 
 def check_witness_branch(gh, cfg):
-    if cfg.witness_branch is None or cfg.app_c_login is None:
-        return Check("witness_branch", "UNSET", "branch or writer login unset")
+    """Complete ancestry from the pinned head to the pinned genesis. It does NOT assert who wrote the commits: committer
+    text is unauthenticated here; writer restriction rests on the two rulesets, whose administration is the owner's."""
+    if None in (cfg.witness_branch, cfg.witness_head_sha, cfg.witness_genesis_sha):
+        return Check("witness_branch", "UNSET", "branch, pinned head or pinned genesis unset")
     br = gh.json(f"/repos/{config.REPO}/branches/{cfg.witness_branch}")
     if not isinstance(br, dict):
         return Check("witness_branch", "FAIL", "branch absent")
-    commits = gh.json(f"/repos/{config.REPO}/commits?sha={cfg.witness_branch}&per_page=100")
-    if not isinstance(commits, list) or not commits:
-        return Check("witness_branch", "FAIL", "history unreadable")
-    bad = [c.get("sha", "")[:8] for c in commits
-           if (c.get("committer") or {}).get("login") != cfg.app_c_login or len(c.get("parents", [])) > 1]
-    root_ok = len(commits[-1].get("parents", [])) <= 1
-    return Check("witness_branch", "FAIL" if bad or not root_ok else "OK", ",".join(bad))
+    if (br.get("commit") or {}).get("sha") != cfg.witness_head_sha:
+        return Check("witness_branch", "FAIL", "branch head differs from the pinned head")
+    chain = []
+    for page in range(1, config.MAX_PAGES + 1):
+        d = gh.json(f"/repos/{config.REPO}/commits?sha={cfg.witness_head_sha}&per_page={config.PAGE_SIZE}&page={page}")
+        if not isinstance(d, list):
+            return Check("witness_branch", "FAIL", "history unreadable")
+        chain += d
+        if len(d) < config.PAGE_SIZE:
+            break
+    else:
+        return Check("witness_branch", "FAIL", "history not exhausted within the page bound")
+    if not chain or any(not isinstance(c, dict) for c in chain):
+        return Check("witness_branch", "FAIL", "empty or malformed history")
+    shas = [c.get("sha") for c in chain]
+    if len(set(shas)) != len(shas) or shas[0] != cfg.witness_head_sha:
+        return Check("witness_branch", "FAIL", "duplicate commits or wrong head")
+    for i, c in enumerate(chain):
+        parents = [p.get("sha") for p in c.get("parents", []) if isinstance(p, dict)]
+        last = i == len(chain) - 1
+        if last:
+            if parents or c.get("sha") != cfg.witness_genesis_sha:
+                return Check("witness_branch", "FAIL", "history does not end at the pinned genesis")
+        elif parents != [chain[i + 1].get("sha")]:
+            return Check("witness_branch", "FAIL", "broken or merged ancestry")
+    return Check("witness_branch", "OK", f"linear chain of {len(chain)} commits from pinned head to pinned genesis")
+
+
+def _norm_rules(rs):
+    out = []
+    for r in rs.get("rules", []):
+        p = r.get("parameters")
+        if isinstance(p, dict) and "allowed_merge_methods" in p:
+            p = dict(p, allowed_merge_methods=sorted(p["allowed_merge_methods"]))
+        out.append([r.get("type"), p])
+    return sorted(out, key=lambda x: x[0] or "")
 
 
 def check_main_ruleset(gh):
+    pin = config.MAIN_RULESET_PINNED
     rs = gh.json(f"/repos/{config.REPO}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}")
-    if not isinstance(rs, dict):
+    repo = gh.json(f"/repos/{config.REPO}")
+    if not isinstance(rs, dict) or not isinstance(repo, dict):
         return Check("main_ruleset_unchanged", "FAIL", "unreadable")
-    checks = []
-    strict = False
-    for r in rs.get("rules", []):
-        if r.get("type") == "required_status_checks":
-            p = r.get("parameters") or {}
-            checks = [[c.get("context"), c.get("integration_id")] for c in p.get("required_status_checks", [])]
-            strict = p.get("strict_required_status_checks_policy")
-    now = {"types": _ruleset_rules(rs), "required_checks": checks, "strict": strict, "bypass": rs.get("bypass_actors") or []}
-    same = now == config.MAIN_RULESET_PINNED and rs.get("enforcement") == "active"
-    return Check("main_ruleset_unchanged", "OK" if same else "FAIL", "" if same else json.dumps(now, sort_keys=True))
+    ref = (rs.get("conditions") or {}).get("ref_name") or {}
+    now = {"target": rs.get("target"), "enforcement": rs.get("enforcement"), "include": ref.get("include"),
+           "exclude": ref.get("exclude"), "default_branch": repo.get("default_branch"),
+           "bypass": rs.get("bypass_actors") or [], "rules": _norm_rules(rs)}
+    want = dict(pin, rules=sorted(map(list, pin["rules"]), key=lambda x: x[0]))
+    diff = sorted(k for k in want if now.get(k) != want[k])
+    return Check("main_ruleset_unchanged", "FAIL" if diff else "OK", ",".join(diff))
 
 
 def check_old_workflow(gh):
@@ -112,11 +141,11 @@ def check_old_workflow(gh):
 
 
 def check_receipt_source(gh, cfg):
-    d = gh.json(f"/repos/{config.REPO}/issues/{cfg.receipt_issue}/comments?per_page=100&page=1")
-    if not isinstance(d, list):
-        return Check("receipt_source", "FAIL", "unreadable")
-    _r, ids, report = read_receipts(d)
-    return Check("receipt_source", "OK", f"attested_receipts={len(ids)} rejected={len(report)}")
+    comments = read_all_comments(gh, cfg.receipt_issue)
+    if comments is None:
+        return Check("receipt_source", "FAIL", "unreadable or not exhausted within the page bound")
+    _r, ids, report = read_receipts(comments)
+    return Check("receipt_source", "OK", f"read {len(comments)} comments completely; attested_receipts={len(ids)} rejected={len(report)}")
 
 
 def run(gh, cfg, b_install=None, c_install=None):

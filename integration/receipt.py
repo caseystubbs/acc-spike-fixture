@@ -17,6 +17,19 @@ KEYS = {"pr", "base_sha", "head_sha", "diff_sha256", "cls", "files"}
 MAX_BODY = 4000
 
 
+def read_all_comments(gh, issue):
+    """Every comment of the receipt issue, or None if unreadable or not exhausted within the page bound (fail closed)."""
+    out = []
+    for page in range(1, config.MAX_PAGES + 1):
+        d = gh.json(f"/repos/{config.REPO}/issues/{issue}/comments?per_page={config.PAGE_SIZE}&page={page}")
+        if not isinstance(d, list):
+            return None
+        out += d
+        if len(d) < config.PAGE_SIZE:
+            return out
+    return None
+
+
 def _reject(report, comment, why):
     report.append({"comment": comment.get("id") if isinstance(comment, dict) else None, "rejected": why})
 

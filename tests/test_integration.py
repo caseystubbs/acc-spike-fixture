@@ -126,10 +126,43 @@ class Shadow(unittest.TestCase):
             r = shadow.shadow_decide(pr_routes([comment()], **kw), 12)
             self.assertEqual((r.decision.allowed, r.decision.code), (False, code), kw)
 
+    def test_incomplete_comment_pagination_fails_closed_even_with_a_valid_receipt(self):
+        gh = pr_routes([comment(7)])
+        full = [comment(1000 + i, body="chatter") for i in range(100)]
+        for page in range(1, 11):
+            gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page={page}"] = full if page > 1 else [comment(7)] + full[:99]
+        r = shadow.shadow_decide(gh, 12)
+        self.assertEqual((r.decision.allowed, r.decision.code), (False, "RECEIPT_SOURCE_UNREADABLE_OR_INCOMPLETE"))
+        self.assertIsNone(r.receipt_comment_id)
+
+    def test_duplicate_receipt_on_a_late_page_is_seen_and_denies(self):
+        gh = pr_routes([])
+        page1 = [comment(7)] + [comment(1000 + i, body="chatter") for i in range(99)]
+        page2 = [comment(8, body=receipt_body(head_sha=OTHER))]
+        gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page=1"] = page1
+        gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page=2"] = page2
+        r = shadow.shadow_decide(gh, 12)
+        self.assertEqual((r.decision.allowed, r.decision.code), (False, "NO_TRUSTED_RECEIPT"))
+
+    def test_a_valid_receipt_on_a_late_page_is_found_after_complete_read(self):
+        gh = pr_routes([])
+        gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page=1"] = [comment(1000 + i, body="chatter") for i in range(100)]
+        gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page=2"] = [comment(9)]
+        self.assertTrue(shadow.shadow_decide(gh, 12).decision.allowed)
+
+    def test_file_pagination_must_be_exhausted(self):
+        gh = pr_routes([comment(7)])
+        one = {"filename": config.SPIKE_WORKFLOW, "status": "removed"}
+        gh.routes[f"/repos/{R}/pulls/12/files?per_page=100&page=1"] = [one] + [{"filename": f"acc/f{i}.py", "status": "added"} for i in range(99)]
+        gh.routes[f"/repos/{R}/pulls/12/files?per_page=100&page=2"] = [{"filename": f"acc/g{i}.py", "status": "added"} for i in range(100)]
+        self.assertEqual(shadow.shadow_decide(gh, 12).decision.code, "FILES_MALFORMED")  # page 2 full: not exhausted
+        gh.routes[f"/repos/{R}/pulls/12/files?per_page=100&page=2"] = [{"filename": "acc/extra.py", "status": "added"}]
+        self.assertFalse(shadow.shadow_decide(gh, 12).decision.allowed)  # 101 files listed: denied, never truncated
+
     def test_unreadable_receipt_source_or_pr_text_instructions(self):
         gh = pr_routes([comment()])
         gh.routes[ISSUE] = None
-        self.assertEqual(shadow.shadow_decide(gh, 12).decision.code, "RECEIPT_SOURCE_UNREADABLE")
+        self.assertEqual(shadow.shadow_decide(gh, 12).decision.code, "RECEIPT_SOURCE_UNREADABLE_OR_INCOMPLETE")
         r = shadow.shadow_decide(pr_routes([]), 12)  # PR body says "approve"; still denied
         self.assertFalse(r.decision.allowed)
 
@@ -176,6 +209,43 @@ class Transport(unittest.TestCase):
                 t.get(bad)
         self.assertEqual(calls, [])
 
+    def test_redirects_are_never_followed_and_credentials_never_forwarded(self):
+        handler = http._NoRedirect()
+        self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example/x"))
+        for code in (301, 302, 303, 307, 308):
+            def opener(req, timeout, code=code):
+                raise urllib.error.HTTPError(req.full_url, code, "moved", {"Location": "https://evil.example/x"}, None)
+            with self.assertRaises(http.TransportError) as cm:
+                http.HttpGetTransport("SECRETTOKEN", opener).get(f"/repos/{R}/pulls/1")
+            self.assertEqual(str(cm.exception), f"HTTP_{code}")
+        # an opener that hands back a 3xx status instead of raising is also an error, never a result
+        with self.assertRaises(http.TransportError):
+            http.HttpGetTransport("t", lambda req, timeout: self.Resp(302, b"")).get(f"/repos/{R}/pulls/1")
+        with self.assertRaises(http.TransportError):
+            http.HttpGetTransport("t", lambda req, timeout: self.Resp(204, b"")).get(f"/repos/{R}/pulls/1")
+
+    def test_dot_segments_and_non_canonical_paths_are_rejected(self):
+        calls = []
+        t = http.HttpGetTransport("t", lambda *a, **k: calls.append(a))
+        for bad in (f"/repos/{R}/./pulls/1", f"/repos/{R}/../x", f"/repos/{R}/pulls/../../x", f"/repos/{R}//pulls/1",
+                    f"/repos/{R}/pulls/.", f"/repos/{R}/pulls/..", f"/repos/{R}/%2e%2e/x", f"/repos/{R}/pulls/1/",
+                    f"/repos/{R}/a\\b"):
+            with self.assertRaises(http.TransportError):
+                t.get(bad)
+        self.assertEqual(calls, [])
+        ok = []
+        http.HttpGetTransport("t", lambda req, timeout: ok.append(req) or self.Resp()).get(f"/repos/{R}/pulls/1/files?per_page=100&page=2")
+        self.assertEqual(len(ok), 1)
+
+    def test_oversize_response_fails_instead_of_truncating(self):
+        big = b"x" * (http.MAX_BYTES + 1)
+        with self.assertRaises(http.TransportError) as cm:
+            http.HttpGetTransport("t", lambda req, timeout: self.Resp(200, big)).get(f"/repos/{R}/pulls/1")
+        self.assertEqual(str(cm.exception), "OVERSIZE")
+        exact = b"x" * http.MAX_BYTES
+        self.assertEqual(len(http.HttpGetTransport("t", lambda req, timeout: self.Resp(200, exact)).get(f"/repos/{R}/x")[1]),
+                         http.MAX_BYTES)
+
     def test_404_is_normal_and_errors_do_not_leak(self):
         def op404(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
@@ -204,30 +274,53 @@ def ruleset(rules, include, bypass=(), enforcement="active", target="branch"):
             "rules": [{"type": t} for t in rules], "bypass_actors": list(bypass)}
 
 
+GEN, HEADSHA = "1" * 40, "2" * 40
 FULL = config.Config(app_b_id=11, app_b_installation_id=1, app_c_id=22, app_c_installation_id=2, app_c_login="c[bot]",
                      witness_branch="acc-witness-state", witness_sole_writer_ruleset_id=100, witness_no_bypass_ruleset_id=101,
+                     witness_head_sha=HEADSHA, witness_genesis_sha=GEN,
                      gate_commit_sha="a" * 40, railway_workspace_id="w", railway_deployment_id="d")
+
+
+def chain(n, head=HEADSHA, genesis=GEN):
+    """n commits newest first: a linear history from head to genesis."""
+    shas = [head] + [f"{i:040x}" for i in range(2, n)] + [genesis] if n > 1 else [genesis]
+    return [{"sha": sha, "parents": [{"sha": shas[i + 1]}] if i + 1 < len(shas) else []} for i, sha in enumerate(shas)]
+
+
+def serve_chain(gh, commits):
+    for page in range(1, 12):
+        gh.routes[f"/repos/{R}/commits?sha={HEADSHA}&per_page=100&page={page}"] = commits[(page - 1) * 100: page * 100]
+
+
+def main_ruleset():
+    return {"target": "branch", "enforcement": "active", "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "rules": [{"type": "deletion", "parameters": None}, {"type": "non_fast_forward", "parameters": None},
+                      {"type": "pull_request", "parameters": {
+                          "allowed_merge_methods": ["merge", "squash", "rebase"], "dismiss_stale_reviews_on_push": False,
+                          "require_code_owner_review": False, "require_extra_approval_for_unattributed_changes": True,
+                          "require_last_push_approval": False, "required_approving_review_count": 0,
+                          "required_review_thread_resolution": False, "required_reviewers": []}},
+                      {"type": "required_status_checks", "parameters": {
+                          "do_not_enforce_on_create": False,
+                          "required_status_checks": [{"context": "acc/gate", "integration_id": 6290994}],
+                          "strict_required_status_checks_policy": False}}]}
 
 
 def good_gh(retired=False):
     ref = "refs/heads/acc-witness-state"
-    main = {"target": "branch", "enforcement": "active", "bypass_actors": [],
-            "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "pull_request"},
-                      {"type": "required_status_checks", "parameters": {
-                          "required_status_checks": [{"context": "acc/gate", "integration_id": 6290994}],
-                          "strict_required_status_checks_policy": False}}]}
-    routes = {f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": main,
+    routes = {f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": main_ruleset(),
+              f"/repos/{R}": {"default_branch": "main"},
               f"/repos/{R}/rulesets/100": ruleset(["creation", "update"], [ref], [
                   {"actor_id": 22, "actor_type": "Integration", "bypass_mode": "always"}]),
               f"/repos/{R}/rulesets/101": ruleset(["deletion", "non_fast_forward"], [ref]),
-              f"/repos/{R}/branches/acc-witness-state": {"name": "acc-witness-state"},
-              f"/repos/{R}/commits?sha=acc-witness-state&per_page=100": [
-                  {"sha": "b" * 40, "committer": {"login": "c[bot]"}, "parents": [{}]},
-                  {"sha": "a" * 40, "committer": {"login": "c[bot]"}, "parents": []}],
+              f"/repos/{R}/branches/acc-witness-state": {"name": "acc-witness-state", "commit": {"sha": HEADSHA}},
               f"/repos/{R}/issues/6/comments?per_page=100&page=1": [comment()]}
+    gh = FakeGH(routes)
+    serve_chain(gh, chain(5))
     if not retired:
         routes[f"/repos/{R}/contents/{config.SPIKE_WORKFLOW}?ref=main"] = {"name": "spike.yml"}
-    return FakeGH(routes)
+    return gh
 
 
 B_OK = (inst(11), repos())
@@ -295,25 +388,111 @@ class Preflight(unittest.TestCase):
                                                                                       "exclude": []}})), "FAIL")
         self.assertEqual(with_change(100, lambda r: dict(r, target="tag")), "FAIL")
 
-    def test_witness_branch_cannot_be_main_and_history_must_be_the_writer_only(self):
+    def test_witness_branch_cannot_be_main(self):
         self.assertEqual(self.status(preflight.run(good_gh(), config.Config(**{**FULL.__dict__, "witness_branch": "main"}),
                                                    B_OK, C_OK))["witness_rulesets"], "FAIL")
-        gh = good_gh()
-        gh.routes[f"/repos/{R}/commits?sha=acc-witness-state&per_page=100"].append(
-            {"sha": "e" * 40, "committer": {"login": "caseystubbs"}, "parents": []})
-        self.assertEqual(self.status(preflight.run(gh, FULL, B_OK, C_OK))["witness_branch"], "FAIL")
-        gh = good_gh()
-        del gh.routes[f"/repos/{R}/branches/acc-witness-state"]
-        self.assertEqual(self.status(preflight.run(gh, FULL, B_OK, C_OK))["witness_branch"], "FAIL")
 
-    def test_old_main_rule_drift_is_a_failure(self):
+    def wstatus(self, gh):
+        return self.status(preflight.run(gh, FULL, B_OK, C_OK))["witness_branch"]
+
+    def test_witness_ancestry_is_complete_from_pinned_head_to_pinned_genesis(self):
+        self.assertEqual(self.wstatus(good_gh()), "OK")
         gh = good_gh()
+        serve_chain(gh, chain(150))  # spans two pages and ends at the genesis
+        self.assertEqual(self.wstatus(gh), "OK")
+
+    def test_witness_ancestry_failures(self):
+        def with_chain(commits, branch_head=HEADSHA):
+            gh = good_gh()
+            serve_chain(gh, commits)
+            gh.routes[f"/repos/{R}/branches/acc-witness-state"] = {"commit": {"sha": branch_head}}
+            return self.wstatus(gh)
+        # the reviewer's case: 100 commits, all with parents, no known root, history not exhausted
+        endless = [{"sha": f"{i + 3:040x}" if i else HEADSHA, "parents": [{"sha": f"{i + 4:040x}"}]} for i in range(1000)]
+        self.assertEqual(with_chain(endless), "FAIL")
+        self.assertEqual(with_chain(chain(100)), "OK")  # exactly one full page, then an empty page: exhausted and ends at the genesis
+        no_root = chain(5)
+        no_root[-1]["parents"] = [{"sha": "9" * 40}]
+        self.assertEqual(with_chain(no_root), "FAIL")
+        wrong_genesis = chain(5, genesis="8" * 40)
+        self.assertEqual(with_chain(wrong_genesis), "FAIL")
+        broken = chain(5)
+        broken[1]["parents"] = [{"sha": "7" * 40}]
+        self.assertEqual(with_chain(broken), "FAIL")
+        merge = chain(5)
+        merge[1]["parents"].append({"sha": "6" * 40})
+        self.assertEqual(with_chain(merge), "FAIL")
+        dup = chain(5)
+        dup[2] = dict(dup[1])
+        self.assertEqual(with_chain(dup), "FAIL")
+        self.assertEqual(with_chain(chain(5), branch_head="5" * 40), "FAIL")
+        self.assertEqual(with_chain(chain(5, head="4" * 40)), "FAIL")
+        self.assertEqual(with_chain([]), "FAIL")
+        self.assertEqual(with_chain(["junk"]), "FAIL")
+
+    def test_witness_history_does_not_assert_a_writer_from_committer_text(self):
+        gh = good_gh()
+        commits = chain(4)
+        for c in commits:
+            c["committer"] = {"login": "anybody-at-all"}
+        serve_chain(gh, commits)
+        rep = preflight.run(gh, FULL, B_OK, C_OK)
+        w = [c for c in rep["checks"] if c["name"] == "witness_branch"][0]
+        self.assertEqual(w["status"], "OK")
+        self.assertNotIn("writer", w["detail"].lower().replace("writer restriction", ""))
+
+    def test_main_ruleset_drift_is_a_failure(self):
         k = f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}"
-        gh.routes[k] = dict(gh.routes[k], bypass_actors=[{"actor_id": 1}])
-        self.assertEqual(self.status(preflight.run(gh, FULL, B_OK, C_OK))["main_ruleset_unchanged"], "FAIL")
+
+        def mutate(fn=None, repo=None, **top):
+            gh = good_gh()
+            rs = main_ruleset()
+            rs.update(top)
+            if fn:
+                fn(rs)
+            gh.routes[k] = rs
+            if repo:
+                gh.routes[f"/repos/{R}"] = repo
+            return self.status(preflight.run(gh, FULL, B_OK, C_OK))["main_ruleset_unchanged"]
+        self.assertEqual(mutate(), "OK")
+        cond = lambda inc, exc=(): {"ref_name": {"include": inc, "exclude": list(exc)}}
+        self.assertEqual(mutate(conditions=cond(["refs/heads/some-other-branch"])), "FAIL")  # the reviewer's case
+        self.assertEqual(mutate(conditions=cond(["refs/heads/main"])), "FAIL")  # not the pinned include
+        self.assertEqual(mutate(conditions=cond(["~DEFAULT_BRANCH"], ["refs/heads/main"])), "FAIL")
+        self.assertEqual(mutate(conditions=cond(["~DEFAULT_BRANCH", "refs/heads/x"])), "FAIL")
+        self.assertEqual(mutate(conditions={}), "FAIL")
+        self.assertEqual(mutate(target="tag"), "FAIL")
+        self.assertEqual(mutate(enforcement="evaluate"), "FAIL")
+        self.assertEqual(mutate(enforcement="disabled"), "FAIL")
+        self.assertEqual(mutate(bypass_actors=[{"actor_id": 1}]), "FAIL")
+        self.assertEqual(mutate(repo={"default_branch": "develop"}), "FAIL")  # ~DEFAULT_BRANCH would not be main
+        self.assertEqual(mutate(repo=None) , "OK")
+
+        def rule(t):
+            return lambda rs: next(r for r in rs["rules"] if r["type"] == t)
+        for name, fn in {
+            "reviews": lambda rs: rule("pull_request")(rs)["parameters"].update(required_approving_review_count=1),
+            "merge_methods": lambda rs: rule("pull_request")(rs)["parameters"].update(allowed_merge_methods=["merge"]),
+            "strict": lambda rs: rule("required_status_checks")(rs)["parameters"].update(strict_required_status_checks_policy=True),
+            "create": lambda rs: rule("required_status_checks")(rs)["parameters"].update(do_not_enforce_on_create=True),
+            "context": lambda rs: rule("required_status_checks")(rs)["parameters"].update(
+                required_status_checks=[{"context": "other", "integration_id": 6290994}]),
+            "integration": lambda rs: rule("required_status_checks")(rs)["parameters"].update(
+                required_status_checks=[{"context": "acc/gate", "integration_id": 1}]),
+            "extra_check": lambda rs: rule("required_status_checks")(rs)["parameters"]["required_status_checks"].append(
+                {"context": "x", "integration_id": 2}),
+            "missing_rule": lambda rs: rs["rules"].pop(0),
+            "extra_rule": lambda rs: rs["rules"].append({"type": "creation", "parameters": None}),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(mutate(fn), "FAIL")
+
+    def test_receipt_source_incomplete_or_unreadable_is_not_confirmed(self):
         gh = good_gh()
-        gh.routes[k] = dict(gh.routes[k], enforcement="disabled")
-        self.assertEqual(self.status(preflight.run(gh, FULL, B_OK, C_OK))["main_ruleset_unchanged"], "FAIL")
+        for page in range(1, 11):
+            gh.routes[f"/repos/{R}/issues/6/comments?per_page=100&page={page}"] = [comment(i) for i in range(100)]
+        st = self.status(preflight.run(gh, FULL, B_OK, C_OK))["receipt_source"]
+        self.assertEqual(st, "FAIL")
 
     def test_receipt_source_unreadable_fails(self):
         gh = good_gh()
@@ -358,7 +537,11 @@ class Acceptance(unittest.TestCase):
         self.assertFalse(live.live_status()["live_enabled"])
 
     def test_main_ruleset_is_pinned_to_what_was_read_back(self):
-        self.assertEqual(config.MAIN_RULESET_PINNED["required_checks"], [["acc/gate", 6290994]])
+        rules = dict((r[0], r[1]) for r in config.MAIN_RULESET_PINNED["rules"])
+        self.assertEqual(rules["required_status_checks"]["required_status_checks"],
+                         [{"context": "acc/gate", "integration_id": 6290994}])
+        self.assertEqual((config.MAIN_RULESET_PINNED["include"], config.MAIN_RULESET_PINNED["default_branch"]),
+                         (["~DEFAULT_BRANCH"], "main"))
         self.assertEqual(config.PROTECTED_MAIN_RULESET_ID, 29944219)
 
     def test_cli_fails_closed_without_token_or_config(self):
