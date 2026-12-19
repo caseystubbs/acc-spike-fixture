@@ -1,0 +1,330 @@
+"""Offline tests for the one-shot witness genesis operation. Mocked HTTP only: no network, no real key, no GitHub write."""
+import hashlib
+import io
+import json
+import time
+import unittest
+import urllib.error
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from tests import test_integration as ti
+from tests import test_signing as ts
+from deploy import entry, genesis, genesis_cli
+from integration import config
+
+ROOT = Path(__file__).resolve().parent.parent
+R = config.REPO
+CFG = config.Config.from_json((ROOT / "deploy/config.json").read_text())
+REF = "refs/heads/acc-state"
+REPO_ID = 1502138610
+EID = 9001
+GIT = f"/repos/{R}/git"
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def evidence_comment(age=60, observed_gap=30, body=None, app=ti.CONNECTOR, user="caseystubbs", edited=False, issue=6, **over):
+    d = {"app_id": CFG.app_c_id, "installation_id": CFG.app_c_installation_id, "repository_id": REPO_ID,
+         "repositories": [R], "observed_at": iso(ts.NOW - age - observed_gap)}
+    d.update(over)
+    created = iso(ts.NOW - age)
+    return {"id": EID, "issue_url": f"https://api.github.com/repos/{R}/issues/{issue}", "performed_via_github_app": app,
+            "user": {"login": user}, "created_at": created, "updated_at": iso(ts.NOW - age + 5) if edited else created,
+            "body": body if body is not None else "MEMBERSHIP-V1 " + json.dumps(d)}
+
+
+def ref_rule(rules, bypass=()):
+    return ti.ruleset(rules, [REF], list(bypass))
+
+
+def routes():
+    return {f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": ti.main_ruleset(),
+            f"/repos/{R}": {"default_branch": "main", "full_name": R, "id": REPO_ID},
+            f"/repos/{R}/rulesets/30000468": ref_rule(["creation", "update"], [
+                {"actor_id": CFG.app_c_id, "actor_type": "Integration", "bypass_mode": "always"}]),
+            f"/repos/{R}/rulesets/30000415": ref_rule(["deletion", "non_fast_forward"]),
+            f"/repos/{R}/issues/comments/{EID}": evidence_comment()}
+
+
+def indep_commit_sha(b):
+    """Independent git commit hash of a submitted API body (written separately from the module under test)."""
+    ts_ = int(time.mktime(time.strptime(b["author"]["date"], "%Y-%m-%dT%H:%M:%SZ"))) - time.timezone
+    who = f"{b['author']['name']} <{b['author']['email']}> {ts_} +0000"
+    raw = f"tree {b['tree']}\nauthor {who}\ncommitter {who}\n\n{b['message']}".encode()
+    return hashlib.sha1(b"commit %d\0" % len(raw) + raw).hexdigest()
+
+
+class Resp:
+    def __init__(self, status, data):
+        self.status, self._d = status, json.dumps(data).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        return self._d
+
+
+class World:
+    """GitHub stand-in: read routes for the read-only credential, scripted POST handlers for App C's write transport."""
+
+    def __init__(self, route_over=None, tree_sha=None, commit_sha=None, fail=None, readback=None, signing=None):
+        self.routes = routes()
+        self.routes.update(route_over or {})
+        self.gh = ti.FakeGH(self.routes)
+        self.posts, self.tree_sha, self.commit_sha, self.fail, self.readback = [], tree_sha, commit_sha, fail or {}, readback or {}
+        self.refs = set()
+        self.signing = signing or ts.Fake(CFG.app_c_id, ts.KEY_C, CFG.app_c_installation_id, ts.PERM_C)
+        self.write = genesis.GenesisTransport(self.opener)
+
+    def opener(self, req, timeout):
+        body = json.loads(req.data)
+        step = req.full_url.rsplit("/", 1)[-1]
+        self.posts.append((req.get_method(), step, body))
+        if step in self.fail:
+            kind = self.fail[step]
+            if kind == "network":
+                raise urllib.error.URLError("Bearer SECRETVALUE")
+            raise urllib.error.HTTPError(req.full_url, kind, "x", {}, None)
+        if step == "trees":
+            return Resp(201, {"sha": self.tree_sha or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"})
+        if step == "commits":
+            return Resp(201, {"sha": self.commit_sha or indep_commit_sha(body)})
+        if body["ref"] in self.refs:
+            raise urllib.error.HTTPError(req.full_url, 422, "exists", {}, None)
+        self.refs.add(body["ref"])
+        sha = body["sha"]
+        self.routes[f"/repos/{R}/branches/acc-state"] = {"name": "acc-state", "commit": {"sha": self.readback.get("head", sha)}}
+        who = {"name": genesis.AUTHOR["name"], "email": genesis.AUTHOR["email"], "date": genesis.AUTHOR["date"]}
+        self.routes[f"/repos/{R}/git/commits/{sha}"] = dict({"sha": sha, "parents": [], "tree": {"sha": genesis.EMPTY_TREE},
+                                                              "message": genesis.MESSAGE, "author": who, "committer": who},
+                                                             **self.readback.get("commit", {}))
+        self.routes[f"/repos/{R}/commits?sha={sha}&per_page=100&page=1"] = [{"sha": sha, "parents": []}]
+        return Resp(201, {"ref": body["ref"], "object": {"sha": sha}})
+
+    def run(self, cfg=CFG, key=None, evidence=EID, expected=None):
+        return genesis.run(cfg, key or ts.PC, self.gh, self.signing, self.write, lambda: ts.NOW, evidence,
+                           expected or genesis.EXPECTED_COMMIT)
+
+
+class Canonical(unittest.TestCase):
+    def test_canonical_commit_is_deterministic_parentless_empty_tree_and_matches_independent_hash(self):
+        self.assertEqual(genesis.EMPTY_TREE, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+        self.assertEqual(genesis.EXPECTED_COMMIT, "fb0c4360fb33fd73f14ce1b2b1c469ae1a3ce0ea")   # also what real git computes
+        body = {"message": genesis.MESSAGE, "tree": genesis.EMPTY_TREE, "parents": [], "author": genesis.AUTHOR,
+                "committer": genesis.AUTHOR}
+        self.assertEqual(indep_commit_sha(body), genesis.EXPECTED_COMMIT)
+
+
+class HappyPath(unittest.TestCase):
+    def test_exactly_three_create_only_writes_then_independent_readback_and_pin(self):
+        w = World()
+        r = w.run()
+        self.assertEqual((r["status"], r["step"], r["live_enabled"]), ("OK", "readback", False), r)
+        self.assertEqual(r["writes_sent"], ["tree", "commit", "ref"])
+        self.assertEqual([(m, s) for m, s, _ in w.posts], [("POST", "trees"), ("POST", "commits"), ("POST", "refs")])
+        self.assertEqual(w.posts[2][2], {"ref": REF, "sha": genesis.EXPECTED_COMMIT})
+        self.assertEqual(r["pin"], {"witness_head_sha": genesis.EXPECTED_COMMIT, "witness_genesis_sha": genesis.EXPECTED_COMMIT})
+        self.assertNotIn("SECRET", json.dumps(r))
+        self.assertNotIn("ghs_FAKE_TEST_TOKEN_VALUE", json.dumps(r))
+
+
+class PrerequisitesFailClosedWithoutAnyTokenOrWrite(unittest.TestCase):
+    def blocked(self, code, w=None, **kw):
+        w = w or World()
+        r = w.run(**kw)
+        self.assertEqual((r["status"], r["code"]), ("FAIL", code), r)
+        self.assertEqual((w.posts, w.signing.calls, r["writes_sent"], r["pin"]), ([], [], [], None))
+
+    def test_wrong_expected_commit_config_and_pins(self):
+        self.blocked("COMMIT_NOT_THE_REVIEWED_CANONICAL", expected="a" * 40)
+        self.blocked("CONFIG_NOT_READY", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, witness_branch="other"))))
+        self.blocked("CONFIG_NOT_READY", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, app_c_id=None))))
+        self.blocked("ALREADY_PINNED", cfg=config.Config.from_json(json.dumps(dict(CFG.__dict__, witness_head_sha="1" * 40))))
+
+    def test_rulesets_must_be_freshly_exact(self):
+        bad = ref_rule(["creation", "update"], [{"actor_id": 1, "actor_type": "Integration", "bypass_mode": "always"}])
+        self.blocked("WITNESS_RULESETS_NOT_VERIFIED", World({f"/repos/{R}/rulesets/30000468": bad}))
+        self.blocked("WITNESS_RULESETS_NOT_VERIFIED", World({f"/repos/{R}/rulesets/30000415": ref_rule(
+            ["deletion", "non_fast_forward"], [{"actor_id": 1, "actor_type": "User", "bypass_mode": "always"}])}))
+        self.blocked("WITNESS_RULESETS_NOT_VERIFIED", World({f"/repos/{R}/rulesets/30000415": None}))
+        self.blocked("WITNESS_RULESETS_NOT_VERIFIED", World({f"/repos/{R}/rulesets/30000468": ti.ruleset(
+            ["creation", "update"], ["refs/heads/main"], [{"actor_id": CFG.app_c_id, "actor_type": "Integration", "bypass_mode": "always"}])}))
+        weak = ti.main_ruleset()
+        weak["rules"] = weak["rules"][:2]
+        self.blocked("MAIN_RULESET_CHANGED", World({f"/repos/{R}/rulesets/{config.PROTECTED_MAIN_RULESET_ID}": weak}))
+
+    def test_branch_must_be_absent(self):
+        self.blocked("BRANCH_ALREADY_EXISTS", World({f"/repos/{R}/branches/acc-state": {"name": "acc-state", "commit": {"sha": "1" * 40}}}))
+        self.blocked("BRANCH_ALREADY_EXISTS", World({f"/repos/{R}/git/ref/heads/acc-state": {"ref": REF}}))
+
+    def test_owner_side_membership_evidence_is_mandatory_fresh_attributed_and_exact(self):
+        c = evidence_comment
+        self.blocked("EVIDENCE_MISSING", evidence=None)
+        self.blocked("EVIDENCE_MISSING", evidence=True)
+        self.blocked("EVIDENCE_NOT_ATTRIBUTED", World({f"/repos/{R}/issues/comments/{EID}": None}))
+        for bad, code in ((c(app=None), "EVIDENCE_NOT_ATTRIBUTED"), (c(app=ti.WORKER), "EVIDENCE_NOT_ATTRIBUTED"),
+                          (c(app={"id": 5, "slug": "other"}), "EVIDENCE_NOT_ATTRIBUTED"), (c(user="someone"), "EVIDENCE_NOT_ATTRIBUTED"),
+                          (c(edited=True), "EVIDENCE_NOT_ATTRIBUTED"), (c(issue=7), "EVIDENCE_WRONG_ISSUE"),
+                          (c(body="installation looks fine"), "EVIDENCE_MALFORMED"),
+                          (c(body="MEMBERSHIP-V1 {not json}"), "EVIDENCE_MALFORMED"),
+                          (c(body="MEMBERSHIP-V1 {}"), "EVIDENCE_MALFORMED"),
+                          (c(body="MEMBERSHIP-V1 " + json.dumps({"app_id": 1})), "EVIDENCE_MALFORMED"),
+                          (c(body="two\nlines"), "EVIDENCE_MALFORMED"),
+                          (c(app_id=CFG.app_b_id), "EVIDENCE_MISMATCH"), (c(installation_id=CFG.app_b_installation_id), "EVIDENCE_MISMATCH"),
+                          (c(repository_id=5), "EVIDENCE_MISMATCH"), (c(repository_id=True), "EVIDENCE_MISMATCH"),
+                          (c(repositories=[R, "caseystubbs/other"]), "EVIDENCE_MISMATCH"), (c(repositories=[]), "EVIDENCE_MISMATCH"),
+                          (c(age=genesis.MAX_EVIDENCE_AGE + 1), "EVIDENCE_STALE"), (c(age=-10), "EVIDENCE_STALE"),
+                          (c(observed_gap=genesis.MAX_EVIDENCE_AGE + 1), "EVIDENCE_STALE"), (c(observed_gap=-5), "EVIDENCE_STALE"),
+                          (c(observed_at="yesterday"), "EVIDENCE_MALFORMED")):
+            with self.subTest(code=code, comment=bad["body"][:60]):
+                self.blocked(code, World({f"/repos/{R}/issues/comments/{EID}": bad}))
+        self.blocked("EVIDENCE_MISMATCH", World({f"/repos/{R}": {"default_branch": "main", "full_name": R, "id": 77}}))
+
+
+class IdentityAndWrites(unittest.TestCase):
+    def test_wrong_installation_or_key_stops_before_any_write(self):
+        for kw in ({"inst": {"permissions": dict(ts.PERM_C, administration="write")}}, {"inst": {"repository_selection": "all"}},
+                   {"inst": {"app_id": 1}}, {"tok": {"repositories": [{"full_name": R}, {"full_name": "caseystubbs/other"}]}}):
+            w = World(signing=ts.Fake(CFG.app_c_id, ts.KEY_C, CFG.app_c_installation_id, ts.PERM_C, **kw))
+            r = w.run()
+            self.assertEqual((r["status"], r["step"], w.posts, r["pin"]), ("FAIL", "identity", [], None), kw)
+        w = World()
+        r = w.run(key=ts.PB)                             # App B's key can never sign as App C
+        self.assertEqual((r["status"], w.posts, r["pin"]), ("FAIL", [], None))
+
+    def test_unexpected_write_response_stops_the_sequence_and_is_never_retried(self):
+        for kw, sent in (({"tree_sha": "1" * 40}, ["tree"]), ({"commit_sha": "2" * 40}, ["tree", "commit"])):
+            w = World(**kw)
+            r = w.run()
+            self.assertEqual((r["status"], r["writes_sent"], r["pin"]), ("FAIL", sent, None), kw)
+            self.assertEqual(len(w.posts), len(sent))
+            self.assertIn("DO_NOT_RETRY", r["outcome"])
+            self.assertNotIn("refs", [s for _, s, _ in w.posts])
+
+    def test_http_and_network_errors_are_unknown_outcomes_with_no_retry_and_no_leak(self):
+        for step, kind in (("trees", 500), ("commits", "network"), ("commits", 422), ("refs", 422), ("refs", "network"), ("refs", 403)):
+            w = World(fail={step: kind})
+            r = w.run()
+            self.assertEqual(r["status"], "FAIL", (step, kind))
+            self.assertIsNone(r["pin"])
+            self.assertEqual([s for _, s, _ in w.posts].count(step), 1)       # exactly one attempt
+            self.assertIn("DO_NOT_RETRY", r["outcome"])
+            self.assertNotIn("SECRETVALUE", json.dumps(r))
+
+    def test_existing_ref_at_write_time_is_refused_by_create_only_semantics(self):
+        w = World()
+        w.refs.add(REF)
+        r = w.run()
+        self.assertEqual((r["status"], r["writes_sent"]), ("FAIL", ["tree", "commit", "ref"]))
+        self.assertEqual([m for m, *_ in w.posts], ["POST"] * 3)
+
+    def test_readback_mismatches_never_yield_a_pin(self):
+        good = {"sha": genesis.EXPECTED_COMMIT}
+        for rb in ({"head": "9" * 40}, {"commit": {"parents": [{"sha": "1" * 40}]}}, {"commit": {"tree": {"sha": "3" * 40}}},
+                   {"commit": {"message": "other"}}, {"commit": {"author": {"name": "x", "email": "y", "date": "z"}}},
+                   {"commit": {"sha": "4" * 40}}):
+            r = World(readback=rb).run()
+            self.assertEqual((r["status"], r["pin"]), ("FAIL", None), rb)
+            self.assertTrue(r["code"].startswith("READBACK_"), rb)
+
+
+class WriteTransportScope(unittest.TestCase):
+    def test_only_the_three_exact_posts_can_ever_be_sent(self):
+        sent = []
+        t = genesis.GenesisTransport(lambda req, timeout: sent.append(req) or Resp(201, {}))
+        cm = genesis.AUTHOR
+        good = {"message": genesis.MESSAGE, "tree": genesis.EMPTY_TREE, "parents": [], "author": cm, "committer": cm}
+        for method, path, body in (
+                ("POST", f"{GIT}/refs", {"ref": "refs/heads/main", "sha": genesis.EXPECTED_COMMIT}),
+                ("POST", f"{GIT}/refs", {"ref": REF, "sha": "1" * 40}), ("POST", f"{GIT}/refs", {"ref": REF + "x", "sha": genesis.EXPECTED_COMMIT}),
+                ("POST", f"{GIT}/refs", {"ref": REF, "sha": genesis.EXPECTED_COMMIT, "force": True}),
+                ("PATCH", f"{GIT}/refs/heads/acc-state", {"sha": genesis.EXPECTED_COMMIT, "force": True}),
+                ("DELETE", f"{GIT}/refs/heads/acc-state", None), ("PUT", f"{GIT}/refs", {"ref": REF}),
+                ("GET", f"{GIT}/refs", None), ("POST", f"{GIT}/blobs", {"content": "x"}),
+                ("POST", f"{GIT}/trees", {"tree": [{"path": "a", "mode": "100644", "type": "blob", "content": "x"}]}),
+                ("POST", f"{GIT}/trees", {"tree": [], "base_tree": "1" * 40}),
+                ("POST", f"{GIT}/commits", dict(good, parents=["1" * 40])), ("POST", f"{GIT}/commits", dict(good, tree="1" * 40)),
+                ("POST", f"{GIT}/commits", dict(good, message="x")), ("POST", f"{GIT}/commits", dict(good, signature="x")),
+                ("POST", f"/repos/caseystubbs/other/git/refs", {"ref": REF, "sha": genesis.EXPECTED_COMMIT}),
+                ("POST", f"{GIT}/refs\n", {"ref": REF, "sha": genesis.EXPECTED_COMMIT}),
+                ("POST", f"/repos/{R}/issues/6/comments", {"body": "x"}), ("POST", f"/repos/{R}/check-runs", {"name": "acc/gate"}),
+                ("POST", f"/repos/{R}/merges", {"base": "main"}), ("POST", f"{GIT}/refs", None), ("POST", f"{GIT}/refs", [])):
+            with self.assertRaises(ts.st.sjwt.SigningError) as cm_:
+                t.request(method, path, "tok", body)
+            self.assertEqual(cm_.exception.code, "REQUEST_NOT_ALLOWED", (method, path, body))
+        self.assertEqual(sent, [])
+        t.request("POST", f"{GIT}/refs", "tok", {"ref": REF, "sha": genesis.EXPECTED_COMMIT})
+        t.request("POST", f"{GIT}/trees", "tok", {"tree": []})
+        t.request("POST", f"{GIT}/commits", "tok", good)
+        self.assertEqual([r.get_method() for r in sent], ["POST"] * 3)
+
+    def test_default_signing_transport_unchanged(self):
+        t = ts.st.BoundedTransport(lambda *a, **k: self.fail("must not be sent"))
+        with self.assertRaises(ts.st.sjwt.SigningError):
+            t.request("POST", f"{GIT}/refs", "tok", {"ref": REF, "sha": genesis.EXPECTED_COMMIT})
+
+
+class Invocation(unittest.TestCase):
+    def call(self, argv, env, **kw):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = genesis_cli.main(argv, env, **kw)
+        return rc, out.getvalue()
+
+    def test_refusals(self):
+        ok = ["x", genesis_cli.CONFIRM, genesis.EXPECTED_COMMIT, str(EID)]
+        env = {"ACC_APP_C_PRIVATE_KEY": ts.PC.decode(), "ACC_READONLY_TOKEN": "t"}
+        for argv, e, code in ((ok[:1], env, "USAGE"), (ok[:3], env, "USAGE"), (["x", "--go"] + ok[2:], env, "USAGE"),
+                              (ok[:2] + ["short", str(EID)], env, "USAGE"), (ok[:3] + ["12x"], env, "USAGE"),
+                              (ok[:3] + ["-1"], env, "USAGE"), (ok, {"ACC_READONLY_TOKEN": "t"}, "MISSING_CREDENTIAL"),
+                              (ok, {"ACC_APP_C_PRIVATE_KEY": ts.PC.decode()}, "MISSING_CREDENTIAL"),
+                              (ok, dict(env, ACC_APP_B_PRIVATE_KEY=ts.PB.decode()), "OTHER_ROLE_KEY_PRESENT")):
+            rc, out = self.call(argv, e)
+            self.assertEqual((rc, json.loads(out)), (2, {"error": code, "live_enabled": False}))
+            self.assertNotIn("PRIVATE", out)
+
+    def test_valid_invocation_runs_the_operation_and_prints_no_secret(self):
+        w = World()
+        env = {"ACC_APP_C_PRIVATE_KEY": ts.PC.decode(), "ACC_READONLY_TOKEN": "t"}
+        rc, out = self.call(["x", genesis_cli.CONFIRM, genesis.EXPECTED_COMMIT, str(EID)], env, signing_transport=w.signing,
+                            write_transport=w.write, read_transport=_Reader(w.gh), clock=lambda: ts.NOW)
+        d = json.loads(out)
+        self.assertEqual((rc, d["status"], d["live_enabled"]), (0, "OK", False))
+        for secret in ("PRIVATE", ts.PC.decode()[40:80], "ghs_FAKE"):
+            self.assertNotIn(secret, out)
+
+    def test_default_start_is_unchanged_and_never_reaches_genesis(self):
+        self.assertEqual(entry.refusal("witness", {"ACC_READONLY_TOKEN": "t", "ACC_APP_C_PRIVATE_KEY": "x"}), "SIGNING_MATERIAL_PRESENT")
+        for role in ("approval-gate", "witness"):
+            cfgtext = (ROOT / f"deploy/railway.{role}.json").read_text()
+            self.assertNotIn("genesis", cfgtext)
+            self.assertEqual(json.loads(cfgtext)["deploy"]["startCommand"], f"python -B -m deploy.entry {role}")
+        self.assertNotIn("genesis", (ROOT / "Dockerfile").read_text())
+        self.assertNotIn("genesis", (ROOT / "deploy/entry.py").read_text())
+
+    def test_source_has_only_post_create_semantics(self):
+        text = (ROOT / "deploy/genesis.py").read_text()
+        for lit in ('"PATCH"', '"DELETE"', '"PUT"', '"GET"', "force"):
+            self.assertNotIn(lit, text, lit)
+        self.assertEqual(text.count('"POST"'), 2)   # one allow rule, one call site
+
+
+class _Reader:
+    """Adapts the route fake to the GitHubRead shape used by genesis_cli (it wraps a transport)."""
+    def __init__(self, gh):
+        self.gh = gh
+
+    def get(self, path, accept="application/vnd.github+json"):
+        d = self.gh.json(path)
+        return (404, b"") if d is None else (200, json.dumps(d).encode())
+
+
+if __name__ == "__main__":
+    unittest.main()
