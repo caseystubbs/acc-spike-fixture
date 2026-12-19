@@ -45,6 +45,15 @@ REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": so
     "rationale": {"type": "string", "maxLength": 600}}}
 
 
+def _no_dupes(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")  # ambiguous JSON: which value did the reviewer mean?
+        d[k] = v
+    return d
+
+
 def _canon(o) -> str:
     return json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -102,18 +111,19 @@ def parse_review(text, candidate: dict, evidence: dict) -> dict:
     """Strictly parse the reviewer's JSON and bind it to this exact candidate and evidence."""
     _need(type(text) is str and len(text) <= 20_000, "MALFORMED_REVIEW")
     try:
-        r = json.loads(text, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        r = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
     except ValueError:
         raise AdapterDenied("MALFORMED_REVIEW") from None
-    _need(type(r) is dict and set(r) == _REVIEW_KEYS and r["decision"] in DECISIONS, "MALFORMED_REVIEW")
+    _need(type(r) is dict and set(r) == _REVIEW_KEYS and type(r["decision"]) is str
+          and r["decision"] in DECISIONS, "MALFORMED_REVIEW")
     _need(r["candidate_sha256"] == candidate["patch_sha256"] and r["base_sha"] == candidate["base_sha"]
           and r["evidence_sha256"] == evidence["evidence_sha256"], "REVIEW_BINDING_MISMATCH")
     bf, nb = r["blocking_findings"], r["non_blocking_findings"]
     _need(type(bf) is list and len(bf) <= MAX_BLOCKING and type(nb) is list and len(nb) <= MAX_NONBLOCKING,
           "MALFORMED_REVIEW")
     for f in bf:
-        _need(type(f) is dict and set(f) == {"file", "line", "category", "issue"} and f["category"] in CATEGORIES
-              and f["file"] in candidate["files"]  # a blocker can only point inside the candidate's own scope
+        _need(type(f) is dict and set(f) == {"file", "line", "category", "issue"} and type(f["category"]) is str
+              and f["category"] in CATEGORIES and type(f["file"]) is str and f["file"] in candidate["files"]  # a blocker can only point inside the candidate's own scope
               and type(f["line"]) is int and 1 <= f["line"] <= 1_000_000 and _clean(f["issue"], 300, multiline=False),
               "MALFORMED_REVIEW")
     _need(all(_clean(x, 200, multiline=False) for x in nb) and _clean(r["rationale"], 600, lo=0), "MALFORMED_REVIEW")
@@ -152,6 +162,7 @@ def _valid_candidate(job, pol, c) -> None:
     keys = {"session_id", "base_sha", "patch_sha256", "patch", "files", "additions", "deletions", "evidence", "claimed_test"}
     _need(type(c) is dict and set(c) == keys and type(c["patch"]) is bytes, "CANDIDATE_INVALID")
     _need(c["patch_sha256"] == hashlib.sha256(c["patch"]).hexdigest() and c["base_sha"] == job.base_sha, "CANDIDATE_INVALID")
+    _need(type(c["claimed_test"]) is dict and type(c["claimed_test"].get("command")) is str, "CANDIDATE_INVALID")
     try:
         files = agent.parse_patch(c["patch"].decode("utf-8"), job.allowed_paths, pol)["files"]
     except UnicodeDecodeError:
@@ -174,23 +185,37 @@ def review_candidate(state: ReviewState, job, pol: Policy, candidate: dict, sand
     if state.spent_cents + reserve_cents > state.review_budget_cents:  # worst case must fit before anything is spent
         return _done(replace(state, status="PAUSED"), "PAUSED", "BUDGET_EXHAUSTED")
     try:
+        _need(type(request_id) is str and _REQ.fullmatch(request_id), "BAD_REQUEST_ID")  # type before set membership
         _need(request_id not in state.requests, "STALE_EVIDENCE")  # a request id can never be reused
         state = replace(state, requests=state.requests | {request_id})
         _valid_candidate(job, pol, candidate)
-        ev = gather_evidence(sandbox, job, pol, candidate, request_id)
+        try:
+            ev = gather_evidence(sandbox, job, pol, candidate, request_id)
+        except AdapterDenied:
+            raise
+        except Exception:  # noqa: BLE001  the evidence service failed in an unknown way: nothing was spent, nothing is trusted
+            raise AdapterDenied("EVIDENCE_UNAVAILABLE") from None
         key = (candidate["patch_sha256"], ev["evidence_sha256"])
         _need(key not in state.seen, "REPEAT_REVIEW")  # same candidate and same evidence: no new review, no spend
         req = build_review_request(job, candidate, ev)
     except AdapterDenied as d:
         return _blocked(state, d.code)
-    got = reviewer(req)
-    cost = got.get("cost_cents") if type(got) is dict else None
-    cost = cost if type(cost) is int and 0 <= cost <= reserve_cents else reserve_cents  # an odd cost is charged in full
-    state = replace(state, spent_cents=state.spent_cents + cost)
     try:
-        review = parse_review(got.get("text") if type(got) is dict else None, candidate, ev)
+        got = reviewer(req)
+    except Exception:  # noqa: BLE001  ambiguous (timeout, crash): the call may have been billed, so charge the reserve and stop
+        return _done(replace(state, spent_cents=state.spent_cents + reserve_cents, status="PAUSED"), "PAUSED", "REVIEWER_FAILED")
+    cost = got.get("cost_cents") if type(got) is dict else None
+    if type(cost) is not int or cost < 0:  # unreported or invalid cost: assume the whole reserve was spent, and stop
+        return _done(replace(state, spent_cents=state.spent_cents + reserve_cents, status="PAUSED"), "PAUSED", "COST_UNREPORTED")
+    state = replace(state, spent_cents=state.spent_cents + cost)  # the actual cost, never clamped
+    if cost > reserve_cents:  # the reserve was a promise; breaking it ends the job without any approval
+        return _done(replace(state, status="PAUSED"), "PAUSED", "COST_OVER_RESERVE")
+    try:
+        review = parse_review(got.get("text"), candidate, ev)
     except AdapterDenied as d:
         return _blocked(state, d.code)
+    except Exception:  # noqa: BLE001  anything unforeseen in reviewer data is a malformed review, still accounted
+        return _blocked(state, "MALFORMED_REVIEW")
     state = replace(state, reviews=state.reviews + 1, seen=state.seen | {key})
     return _decide(state, candidate, ev, review)
 
@@ -226,10 +251,27 @@ def _decide(state, candidate, ev, review):
                  revisions_used=state.revisions_used + 1, **base)
 
 
-def approval_matches(approval, candidate: dict) -> bool:
-    """True only for the exact candidate (patch hash and base) the approval was issued for."""
-    return (type(approval) is dict and approval.get("patch_sha256") == candidate.get("patch_sha256")
-            and approval.get("base_sha") == candidate.get("base_sha") and approval.get("files") == candidate.get("files"))
+_APPROVAL_KEYS = {"job_id", "patch_sha256", "base_sha", "evidence_sha256", "review_sha256", "files"}
+
+
+def approval_matches(approval, candidate: dict, *, job_id: str, evidence_sha256: str, review_sha256: str) -> bool:
+    """True only for a structurally complete approval that names exactly this job, the hash of this candidate's ACTUAL
+    patch bytes (recomputed here), its base and files, and the expected evidence and review hashes. Offline helper only:
+    the broker (P1D) must still revalidate the real applied tree and the authorization."""
+    if type(approval) is not dict or set(approval) != _APPROVAL_KEYS or type(candidate) is not dict:
+        return False
+    patch = candidate.get("patch")
+    if type(patch) is not bytes:
+        return False
+    actual = hashlib.sha256(patch).hexdigest()
+    return (approval["job_id"] == job_id and type(job_id) is str and _JOB.fullmatch(job_id) is not None
+            and approval["patch_sha256"] == actual and candidate.get("patch_sha256") == actual
+            and type(approval["base_sha"]) is str and approval["base_sha"] == candidate.get("base_sha")
+            and type(approval["files"]) is list and approval["files"] == candidate.get("files")
+            and type(evidence_sha256) is str and _HEX64.fullmatch(evidence_sha256) is not None
+            and approval["evidence_sha256"] == evidence_sha256
+            and type(review_sha256) is str and _HEX64.fullmatch(review_sha256) is not None
+            and approval["review_sha256"] == review_sha256)
 
 
 def review_event_data(outcome: dict, state: ReviewState, candidate: dict, evidence_sha256: str | None = None) -> dict:
