@@ -80,3 +80,32 @@ Pure logic over two injected transports (`sandbox.evaluate(request)` and `review
 
 Unproven live assumptions: the real sandbox transport and its evidence fields, the real reviewer API call and its cost
 reporting, and durable storage of `ReviewState` (P1E). Not in this package: the broker, the gate, any push or merge (P1D).
+
+## P1D (offline): candidate-bound authorization, broker and gate logic (`acc/broker.py`)
+
+All over strictly mocked transports; nothing is written, checked or merged for real.
+- **Authorization:** `authorize` issues one single-use, time-limited record bound to the repo, base, patch hash (recomputed
+  from the actual bytes), expected tree, evidence, review, contract and policy. It recomputes the evidence digest and pass
+  result from the full evidence and compares everything with the review state's own read-only receipt of what was approved
+  (never with caller-supplied matching values). The trusted `Ledger` is the only source of valid authorizations, so a
+  worker-invented one is refused. Cancel stops any unused authorization.
+- **Broker (writer credentials only):** re-checks everything immediately before writing, including current base head, an
+  absent branch and a read-only dry run of the prepared tree (a known mismatch fails before any mutation), consumes the
+  authorization, writes once (create-only, expected base and tree), then reads the branch back and requires the exact head,
+  parent, tree and files before opening one PR from a fixed template (no agent text). Each mutation attempt is recorded
+  before it is made. An unclear outcome is AMBIGUOUS: no retry; `reconcile` only reads, and opens the PR only if no PR
+  request was ever made and cancellation, expiry and base are still fine; otherwise it stops for a human.
+- **Gate (separate reader and check credentials):** publishes the `acc/gate` check only for the exact proven head, once per
+  authorization (the attempt is recorded first), and only if the current base, exact PR, job and expiry are still as approved.
+  An unclear publish is resolved by reading only (`reconcile_gate`), never by publishing again, and success needs a read-back. `required_check_satisfied` accepts only the pinned app, name and head.
+- **No merge, no force, no other operation:** each role's transport is restricted to a fixed operation list.
+
+Unproven live assumptions and prerequisites: the real writer, reader and check transports and their error shapes; atomic
+create-only ref creation on the host; the ledger is in memory (durability and orchestration are P1E); the old `spike.yml`
+triggers, the durable claim anchor and the real protected bootstrap gate are still required before any live execution.
+
+### P1D second revision
+- The PR is opened only after the exact branch is read again immediately before the write, and the write carries an
+  expected head and base that the transport must enforce (real transport semantics remain a prerequisite).
+- `reconcile_gate(proof, now)` and the final readback of `publish` re-run the full current context (trusted clock inside
+  the authorization window, pinned identity, current base, exact branch, exact open PR) before reporting success. Never publishes.
