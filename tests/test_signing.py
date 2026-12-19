@@ -6,6 +6,7 @@ import json
 import os
 import pickle
 import re
+import traceback
 import unittest
 import urllib.error
 from pathlib import Path
@@ -64,10 +65,11 @@ class Fake:
         return self.over.get("tok_status", 201), d
 
 
-def client(role="B", **over):
+def client(role="B", clk=None, **over):
     app, key, inst, perms, kp = (B_ID, KEY_B, B_INST, PERM_B, PB) if role == "B" else (C_ID, KEY_C, C_INST, PERM_C, PC)
     t = Fake(app, key, inst, perms, **over)
-    return st.InstallationClient(role, app, inst, kp, t, lambda: NOW), t
+    clk = clk if clk is not None else [NOW]
+    return st.InstallationClient(role, app, inst, kp, t, lambda: clk[0]), t
 
 
 class Jwt(unittest.TestCase):
@@ -145,11 +147,11 @@ class Tokens(unittest.TestCase):
         for role, perms in (("B", PERM_B), ("C", PERM_C)):
             c, t = client(role)
             tok = c.mint_token()
-            self.assertEqual((tok.role, tok.permissions, tok.expires_at), (role, perms, 1800003540))
+            self.assertEqual((tok.role, dict(tok.permissions), tok.expires_at), (role, perms, 1800003540))
             self.assertEqual([m for m, _, _ in t.calls], ["GET", "POST"])  # installation verified before any token is requested
             self.assertEqual(t.calls[1][1], f"/app/installations/{c.installation_id}/access_tokens")
             self.assertEqual(t.calls[1][2], {"repositories": [config.REPO.split("/")[1]], "permissions": perms})
-            self.assertEqual(tok.authorization_header(NOW), {"Authorization": "Bearer ghs_FAKE_TEST_TOKEN_VALUE"})
+            self.assertEqual(tok.authorization_header(), {"Authorization": "Bearer ghs_FAKE_TEST_TOKEN_VALUE"})
 
     def test_role_permissions_are_exactly_as_designed(self):
         self.assertEqual(PERM_B, {"checks": "write", "metadata": "read", "pull_requests": "read", "contents": "read"})
@@ -206,12 +208,77 @@ class Tokens(unittest.TestCase):
                 fn(tok)
         with self.assertRaises(AttributeError):
             tok.expires_at = 0
+
+    def test_expiry_is_bound_to_the_trusted_clock_not_a_caller_value(self):
+        clk = [NOW]
+        tok = client("B", clk)[0].mint_token()
+        self.assertTrue(tok.authorization_header())
+        with self.assertRaises(TypeError):
+            tok.authorization_header(NOW)  # no caller-supplied time is accepted
+        clk[0] = tok.expires_at - 61
+        self.assertTrue(tok.authorization_header())
+        clk[0] = tok.expires_at - 60
+        with self.assertRaises(sj.SigningError) as cm:
+            tok.authorization_header()
+        self.assertEqual(cm.exception.code, "TOKEN_EXPIRED")
+        clk[0] = tok.expires_at + 10
         with self.assertRaises(sj.SigningError):
-            tok.authorization_header(tok.expires_at - 30)
+            tok.authorization_header()
+        clk[0] = NOW  # time going backwards is refused even though the token would now look valid
+        with self.assertRaises(sj.SigningError) as cm:
+            tok.authorization_header()
+        self.assertEqual(cm.exception.code, "CLOCK_BACKWARD")
+
+    def test_trusted_clock_rejects_invalid_and_backward_readings(self):
+        for bad in (True, False, 0, -5, 1.5, None, "1800000000", [1]):
+            with self.assertRaises(sj.SigningError) as cm:
+                st.TrustedClock(lambda bad=bad: bad)()
+            self.assertEqual(cm.exception.code, "CLOCK_INVALID", bad)
+        def boom():
+            raise RuntimeError("SECRETCLOCK")
+        with self.assertRaises(sj.SigningError) as cm:
+            st.TrustedClock(boom)()
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertNotIn("SECRETCLOCK", "".join(traceback.format_exception(cm.exception)))
         with self.assertRaises(sj.SigningError):
-            tok.authorization_header(tok.expires_at + 1)
+            st.TrustedClock("not callable")
+        clk = [NOW]
+        tc = st.TrustedClock(lambda: clk[0])
+        tc()
+        clk[0] = NOW - 1
+        with self.assertRaises(sj.SigningError) as cm:
+            tc()
+        self.assertEqual(cm.exception.code, "CLOCK_BACKWARD")
+        for bad_clock in (lambda: True, lambda: 0, lambda: -1):
+            c, _ = client("B")
+            c._clock = st.TrustedClock(bad_clock)
+            with self.assertRaises(sj.SigningError):
+                c.mint_token()
         with self.assertRaises(sj.SigningError):
-            tok.authorization_header("now")
+            st.ScopedToken("t", "B", NOW + 3000, PERM_B, lambda: NOW)  # a raw callable is not a trusted clock
+
+    def test_permission_metadata_is_immutable(self):
+        tok = client("B")[0].mint_token()
+        for mutate in (lambda: tok.permissions.__setitem__("contents", "write"), lambda: tok.permissions.pop("checks"),
+                       lambda: tok.permissions.update(issues="write"), lambda: tok.permissions.clear()):
+            with self.assertRaises((TypeError, AttributeError)):
+                mutate()
+        with self.assertRaises(AttributeError):
+            tok.permissions = {}
+        with self.assertRaises(AttributeError):
+            del tok.permissions
+        with self.assertRaises(AttributeError):
+            del tok.expires_at
+        for role in ("B", "C"):
+            with self.assertRaises(TypeError):
+                st.PERMS[role]["contents"] = "write"
+        before = dict(st.PERMS["B"])
+        config.APP_B_PERMISSIONS["contents"] = "write"  # a later change to the source dict cannot widen the pinned role
+        try:
+            self.assertEqual(dict(st.PERMS["B"]), before)
+        finally:
+            config.APP_B_PERMISSIONS["contents"] = "read"
+        self.assertEqual(dict(tok.permissions), PERM_B)
 
     def test_identities_must_be_separate(self):
         b, _ = client("B")
@@ -267,6 +334,55 @@ class Transport(unittest.TestCase):
         with self.assertRaises(sj.SigningError):
             t.request("GET", "/app/installations/1", "")
         self.assertEqual(calls, [])
+
+    def test_trailing_newline_controls_and_non_strings_never_reach_the_opener(self):
+        calls = []
+        t = st.BoundedTransport(lambda req, timeout: calls.append(req) or Resp())
+        get, post = "/app/installations/7", "/app/installations/7/access_tokens"
+        for suffix in ("\n", "\r", "\r\n", "\t", " ", "\x00", "\x7f", "\x0b", "\u2028", "\u0660"):
+            with self.assertRaises(sj.SigningError) as cm:
+                t.request("GET", get + suffix, "jwt")
+            self.assertEqual(cm.exception.code, "REQUEST_NOT_ALLOWED", repr(suffix))
+            with self.assertRaises(sj.SigningError):
+                t.request("POST", post + suffix, "jwt", {"a": 1})
+        for bad in (b"/app/installations/7", 7, None, ["/app/installations/7"], "\n/app/installations/7", "/app/installations/\n7"):
+            with self.assertRaises(sj.SigningError):
+                t.request("GET", bad, "jwt")
+        for bearer in ("jwt\n", "j\x00wt", "j\r\nX: y", "jw\u2028t", b"jwt", None, ""):
+            with self.assertRaises(sj.SigningError):
+                t.request("GET", get, bearer)
+        self.assertEqual(calls, [])
+        t.request("GET", get, "jwt")
+        self.assertEqual(len(calls), 1)
+
+    def test_errors_never_chain_or_print_credential_bearing_causes(self):
+        marker = "SECRETJWT"
+
+        def http_err(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 401, f"Bearer {marker}", {"Authorization": f"Bearer {marker}"}, None)
+
+        def url_err(req, timeout):
+            raise urllib.error.URLError(f"Bearer {marker}")
+
+        def os_err(req, timeout):
+            raise OSError(f"Bearer {marker}")
+        triggers = [lambda: st.BoundedTransport(http_err).request("GET", "/app/installations/7", marker),
+                    lambda: st.BoundedTransport(url_err).request("GET", "/app/installations/7", marker),
+                    lambda: st.BoundedTransport(os_err).request("GET", "/app/installations/7", marker),
+                    lambda: st.BoundedTransport(lambda r, timeout: Resp(200, ("{" + marker).encode())).request(
+                        "GET", "/app/installations/7", marker),
+                    lambda: sj.load_private_key(b"-----BEGIN PRIV" + b"ATE KEY-----\n" + marker.encode() + b"\n"),
+                    lambda: sj.verify_app_jwt(marker + "." + marker + "." + marker, pub(KEY_B), B_ID, NOW),
+                    lambda: sj.verify_app_jwt("a.b.c", pub(KEY_B), B_ID, NOW),
+                    lambda: sj.mint_app_jwt(marker.encode(), B_ID, NOW),
+                    lambda: st._epoch("2027-13-45T99:00:00Z")]
+        for i, trig in enumerate(triggers):
+            with self.assertRaises(sj.SigningError) as cm:
+                trig()
+            e = cm.exception
+            self.assertIsNone(e.__cause__, i)
+            self.assertTrue(e.__suppress_context__, i)
+            self.assertNotIn(marker, "".join(traceback.format_exception(e)), i)
 
     def test_real_request_shape_and_bounds(self):
         seen = []

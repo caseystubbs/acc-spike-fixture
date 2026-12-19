@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from calendar import timegm
 from time import strptime
+from types import MappingProxyType
 
 from integration import config
 
@@ -23,7 +24,7 @@ TIMEOUT = 20
 MAX_TOKEN_LIFETIME = 3600 + 60      # GitHub installation tokens last an hour; anything longer is refused
 MIN_REMAINING = 60                  # a token with less than this left is refused for use
 REPO_NAME = config.REPO.split("/")[1]
-PERMS = {"B": dict(config.APP_B_PERMISSIONS), "C": dict(config.APP_C_PERMISSIONS)}
+PERMS = {"B": MappingProxyType(dict(config.APP_B_PERMISSIONS)), "C": MappingProxyType(dict(config.APP_C_PERMISSIONS))}
 PATHS = (re.compile(r"^/app/installations/[1-9][0-9]{0,15}$"), re.compile(r"^/app/installations/[1-9][0-9]{0,15}/access_tokens$"))
 
 
@@ -39,10 +40,11 @@ class BoundedTransport:
         self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
 
     def request(self, method, path, bearer, body=None):
-        ok = (method == "GET" and body is None and PATHS[0].match(path or "")) or (
-            method == "POST" and isinstance(body, dict) and PATHS[1].match(path or ""))
-        if not ok or not isinstance(bearer, str) or not bearer:
-            raise sjwt.SigningError("REQUEST_NOT_ALLOWED")
+        clean = isinstance(path, str) and path.isascii() and path.isprintable()  # no control characters, no newline
+        ok = clean and ((method == "GET" and body is None and PATHS[0].fullmatch(path)) or (
+            method == "POST" and isinstance(body, dict) and PATHS[1].fullmatch(path)))
+        if not ok or not isinstance(bearer, str) or not bearer or not bearer.isascii() or not bearer.isprintable():
+            raise sjwt.SigningError("REQUEST_NOT_ALLOWED") from None
         data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
         req = urllib.request.Request(HOST + path, data=data, method=method, headers={
             "Authorization": "Bearer " + bearer, "Accept": "application/vnd.github+json", "User-Agent": "acc-signing",
@@ -51,28 +53,55 @@ class BoundedTransport:
             with self._opener(req, timeout=TIMEOUT) as r:
                 status, raw = r.status, r.read(MAX_RESPONSE + 1)
         except urllib.error.HTTPError as e:
-            raise sjwt.SigningError(f"HTTP_{e.code}")
+            code = e.code if isinstance(e.code, int) else 0
+            raise sjwt.SigningError(f"HTTP_{code}") from None   # the cause carries URL and header text: never chain it
         except (urllib.error.URLError, OSError):
-            raise sjwt.SigningError("NETWORK")
+            raise sjwt.SigningError("NETWORK") from None
         if len(raw) > MAX_RESPONSE:
             raise sjwt.SigningError("RESPONSE_OVERSIZE")
         try:
             return status, json.loads(raw)
         except ValueError:
-            raise sjwt.SigningError("RESPONSE_MALFORMED")
+            raise sjwt.SigningError("RESPONSE_MALFORMED") from None
+
+
+class TrustedClock:
+    """Wraps the injected clock: every reading must be a positive int (not bool) and never earlier than a previous one."""
+
+    def __init__(self, fn):
+        if not callable(fn):
+            raise sjwt.SigningError("CLOCK_INVALID")
+        self._fn, self._last = fn, 0
+
+    def __call__(self):
+        try:
+            t = self._fn()
+        except Exception:  # noqa: BLE001
+            raise sjwt.SigningError("CLOCK_INVALID") from None
+        if not (isinstance(t, int) and not isinstance(t, bool) and t > 0):
+            raise sjwt.SigningError("CLOCK_INVALID")
+        if t < self._last:
+            raise sjwt.SigningError("CLOCK_BACKWARD")
+        self._last = t
+        return t
 
 
 class ScopedToken:
-    """Holds an installation token in memory only. No repr, str, pickle or copy exposes it."""
-    __slots__ = ("_v", "role", "expires_at", "permissions")
+    """Holds an installation token in memory only. No repr, str, pickle or copy exposes it; expiry is checked against the
+    trusted clock that was bound at minting, never against a caller-supplied time; permission metadata is read-only."""
+    __slots__ = ("_v", "_clock", "role", "expires_at", "permissions")
 
-    def __init__(self, value, role, expires_at, permissions):
-        object.__setattr__(self, "_v", value)
-        object.__setattr__(self, "role", role)
-        object.__setattr__(self, "expires_at", expires_at)
-        object.__setattr__(self, "permissions", dict(permissions))
+    def __init__(self, value, role, expires_at, permissions, clock):
+        if not isinstance(clock, TrustedClock):
+            raise sjwt.SigningError("CLOCK_INVALID")
+        for k, v in (("_v", value), ("_clock", clock), ("role", role), ("expires_at", expires_at),
+                     ("permissions", MappingProxyType(dict(permissions)))):
+            object.__setattr__(self, k, v)
 
     def __setattr__(self, *a):
+        raise AttributeError("immutable")
+
+    def __delattr__(self, *a):
         raise AttributeError("immutable")
 
     def __repr__(self):
@@ -86,10 +115,12 @@ class ScopedToken:
     def __copy__(self):
         raise TypeError("tokens are never copied")
 
-    __deepcopy__ = lambda self, memo: (_ for _ in ()).throw(TypeError("tokens are never copied"))
+    def __deepcopy__(self, memo):
+        raise TypeError("tokens are never copied")
 
-    def authorization_header(self, now):
-        if not (isinstance(now, int) and now + MIN_REMAINING < self.expires_at):
+    def authorization_header(self):
+        now = self._clock()
+        if not now + MIN_REMAINING < self.expires_at:
             raise sjwt.SigningError("TOKEN_EXPIRED")
         return {"Authorization": "Bearer " + self._v}
 
@@ -100,7 +131,7 @@ def _epoch(s):
     try:
         return timegm(strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
     except ValueError:
-        raise sjwt.SigningError("EXPIRY_MALFORMED")
+        raise sjwt.SigningError("EXPIRY_MALFORMED") from None
 
 
 class InstallationClient:
@@ -111,7 +142,8 @@ class InstallationClient:
             raise sjwt.SigningError("INSTALLATION_INVALID")
         sjwt.load_private_key(key_pem)                      # fail early on a malformed, encrypted, non-RSA or short key
         self.role, self.app_id, self.installation_id = role, app_id, installation_id
-        self._key, self._t, self._clock = bytes(key_pem), transport, clock
+        self._key, self._t = bytes(key_pem), transport
+        self._clock = clock if isinstance(clock, TrustedClock) else TrustedClock(clock)
         self.fingerprint = sjwt.public_fingerprint(key_pem)
 
     def __repr__(self):
@@ -126,7 +158,7 @@ class InstallationClient:
             raise sjwt.SigningError("INSTALLATION_UNREADABLE")
         if d.get("app_id") != self.app_id or d.get("id") != self.installation_id:
             raise sjwt.SigningError("INSTALLATION_WRONG_IDENTITY")
-        if d.get("permissions") != PERMS[self.role]:
+        if d.get("permissions") != dict(PERMS[self.role]):
             raise sjwt.SigningError("INSTALLATION_PERMISSIONS")
         if d.get("repository_selection") != "selected" or d.get("suspended_at") is not None:
             raise sjwt.SigningError("INSTALLATION_SCOPE")
@@ -135,14 +167,14 @@ class InstallationClient:
     def mint_token(self):
         self.verify_installation()
         status, d = self._t.request("POST", f"/app/installations/{self.installation_id}/access_tokens", self._jwt(),
-                                    {"repositories": [REPO_NAME], "permissions": PERMS[self.role]})
+                                    {"repositories": [REPO_NAME], "permissions": dict(PERMS[self.role])})
         now = self._clock()
         if status != 201 or not isinstance(d, dict):
             raise sjwt.SigningError("TOKEN_REQUEST_FAILED")
         tok = d.get("token")
         if not isinstance(tok, str) or not tok or len(tok) > 1000:
             raise sjwt.SigningError("TOKEN_MALFORMED")
-        if d.get("permissions") != PERMS[self.role]:
+        if d.get("permissions") != dict(PERMS[self.role]):
             raise sjwt.SigningError("TOKEN_PERMISSIONS")
         repos = d.get("repositories")
         if d.get("repository_selection") != "selected" or not isinstance(repos, list) or [
@@ -151,7 +183,7 @@ class InstallationClient:
         exp = _epoch(d.get("expires_at"))
         if exp <= now + MIN_REMAINING or exp > now + MAX_TOKEN_LIFETIME:
             raise sjwt.SigningError("TOKEN_EXPIRY")
-        return ScopedToken(tok, self.role, exp, PERMS[self.role])
+        return ScopedToken(tok, self.role, exp, PERMS[self.role], self._clock)
 
 
 def ensure_separate(b, c):
