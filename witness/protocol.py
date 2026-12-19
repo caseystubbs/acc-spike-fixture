@@ -283,8 +283,15 @@ class Coordinator:
             self._halt_now("WITNESS_READBACK_MISMATCH")
         self._crash(crash_prefix + "readback_before_mark")
         self.db.execute("BEGIN IMMEDIATE")
-        self.db.execute("UPDATE entries SET state=? WHERE gen=? AND state='PENDING_WITNESS'", (final_state, token.gen))
-        self.db.execute("COMMIT")
+        try:
+            moved = self.db.execute("UPDATE entries SET state=? WHERE gen=? AND state='PENDING_WITNESS'",
+                                    (final_state, token.gen)).rowcount
+            self.db.execute("COMMIT")
+        except BaseException:
+            self._abort()
+            raise
+        if moved != 1:  # the entry was fenced or changed while the witness was being written
+            raise Halted("MARK_FAILED")
 
     def begin(self, kind, job, key, cents=0):
         if kind not in KINDS or not (isinstance(cents, int) and not isinstance(cents, bool) and cents >= 0):
@@ -323,16 +330,32 @@ class Coordinator:
         # The effect start is itself a witnessed generation, written and read back BEFORE the effect.
         start = self._create("start", token.job, f"start:{token.gen}", 0)
         self._witness_and_mark(start, "DONE", "after_start_")
+        self._crash("after_start_marked_before_transition")
+        # Final transition: revalidate everything again inside one write transaction, after the witness append and readback.
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            rows, _ = self._gate()  # enforced startup, current session, sticky halt, ledger-versus-witness consistency
+            trow = next((r for r in rows if r[0] == token.gen), None)
+            srow = next((r for r in rows if r[0] == start.gen), None)
+            if (trow is None or srow is None
+                    or (trow[0], trow[1], trow[2], trow[3], trow[4], trow[6], trow[8])
+                    != (token.gen, token.kind, token.job, token.key, token.cents, token.digest, token.session)
+                    or trow[7] != "WITNESSED" or token.session != self._session
+                    or (srow[1], srow[3], srow[6], srow[7], srow[8])
+                    != ("start", f"start:{token.gen}", start.digest, "DONE", self._session)):
+                self._set_halt("TOKEN_OR_START_RECORD_MISMATCH")
+                self.db.execute("COMMIT")
+                raise Halted("TOKEN_OR_START_RECORD_MISMATCH")
             moved = self.db.execute("UPDATE entries SET state='EFFECT_STARTED' WHERE gen=? AND state='WITNESSED'",
                                     (token.gen,)).rowcount
+            if moved != 1:
+                self._set_halt("TOKEN_OR_START_RECORD_MISMATCH")
+                self.db.execute("COMMIT")
+                raise Halted("TOKEN_OR_START_RECORD_MISMATCH")
             self.db.execute("COMMIT")
         except BaseException:
             self._abort()
             raise
-        if moved != 1:
-            raise Halted("TOKEN_MISMATCH")
         self._crash("after_effect_start_before_effect")
         try:
             value = effect()

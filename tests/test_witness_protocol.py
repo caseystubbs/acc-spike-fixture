@@ -413,6 +413,85 @@ class Crashes(unittest.TestCase):
                 with self.assertRaises(p.Halted):
                     c.execute(good, e.effect("paid"))  # sticky: even the real token is refused after the halt
 
+    def _inject(self, mutate, expect_effects=0):
+        e = Env(self)
+        c = e.coord()
+        token = c.begin("reservation", "j", "r", 100)
+
+        def hook(point, orig=c._crash):
+            if point == "after_start_marked_before_transition":
+                mutate(e, c)
+            orig(point)
+        c._crash = hook
+        with self.assertRaises(p.Halted):
+            c.execute(token, e.effect("paid"))
+        self.assertEqual(len(e.effects), expect_effects)
+        with self.assertRaises(p.Halted):  # and the real token is refused afterwards
+            c.execute(token, e.effect("paid"))
+        self.assertEqual(len(e.effects), expect_effects)
+
+    @staticmethod
+    def _sql(e, stmt):
+        import sqlite3
+        db = sqlite3.connect(e.ledger, isolation_level=None)
+        db.execute(stmt)
+        db.close()
+
+    def test_halt_injected_after_start_witness_before_transition_blocks_the_effect(self):
+        self._inject(lambda e, c: self._sql(e, "INSERT INTO halt(id, code) VALUES (1, 'INJECTED')"))
+
+    def test_halt_injected_during_start_witness_append_blocks_the_effect(self):
+        e = Env(self)
+        sql = self._sql
+
+        class W(FaultyWitness):
+            def append(self, gen, digest):
+                super().append(gen, digest)
+                if gen == 2:  # the start generation
+                    sql(e, "INSERT INTO halt(id, code) VALUES (1, 'INJECTED')")
+        c = p.Coordinator(e.ledger, W(e.wpath), LIM)
+        self.addCleanup(c.close)
+        c.start()
+        t = c.begin("reservation", "j", "r", 100)
+        with self.assertRaises(p.Halted):
+            c.execute(t, e.effect("paid"))
+        self.assertEqual(e.effects, [])
+
+    def test_stale_session_injected_before_transition_blocks_the_effect(self):
+        self._inject(lambda e, c: self._sql(e, "UPDATE meta SET session='someone-else'"))
+
+    def test_second_start_by_another_process_during_the_interval_blocks_the_effect(self):
+        def mutate(e, c):
+            other = p.Coordinator(e.ledger, e.witness(), LIM)
+            other.start()
+            other.close()
+        self._inject(mutate)
+
+    def test_changed_token_or_start_record_state_blocks_the_effect(self):
+        self._inject(lambda e, c: self._sql(e, "UPDATE entries SET state='AMBIGUOUS' WHERE gen=1"))
+        self._inject(lambda e, c: self._sql(e, "UPDATE entries SET state='PENDING_WITNESS' WHERE gen=2"))
+        self._inject(lambda e, c: self._sql(e, "UPDATE entries SET state='EFFECT_STARTED' WHERE gen=1"))
+
+    def test_witness_inconsistency_injected_before_transition_blocks_the_effect(self):
+        self._inject(lambda e, c: wr(e.wpath, rd(e.wpath).splitlines(True)[0]))
+
+    def test_start_entry_fenced_while_witness_is_written_fails_the_mark(self):
+        e = Env(self)
+        sql = self._sql
+
+        class W(FaultyWitness):
+            def append(self, gen, digest):
+                super().append(gen, digest)
+                if gen == 2:
+                    sql(e, "UPDATE entries SET state='AMBIGUOUS' WHERE gen=2")  # mark's rowcount will be 0
+        c = p.Coordinator(e.ledger, W(e.wpath), LIM)
+        self.addCleanup(c.close)
+        c.start()
+        t = c.begin("reservation", "j", "r", 100)
+        with self.assertRaises(p.Halted):
+            c.execute(t, e.effect("paid"))
+        self.assertEqual(e.effects, [])
+
     def test_non_token_is_denied(self):
         e = Env(self)
         c = e.coord()
