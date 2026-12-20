@@ -182,10 +182,10 @@ def check_outbound(e) -> None:
 class GuardedTransport:
     """Wraps a transport; exposes read methods and a send that can only carry exactly-shaped, secret-free events."""
 
-    def __init__(self, inner, effects=None):
-        from integration.activation import EffectGate
+    def __init__(self, inner):
+        from integration import activation
         self._i = inner
-        self._fx = effects or EffectGate()      # default: sending is denied (LIVE_DISABLED)
+        self._fx = activation.new_gate()        # production: sending is denied
 
     def get_session(self, sid):
         return self._i.get_session(sid)

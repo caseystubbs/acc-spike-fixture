@@ -10,8 +10,9 @@ from unittest import mock
 
 from tests import test_broker as tb
 from tests import test_integration as ti
+from tests import effect_harness as eh
 from tests import test_runner as tr
-from acc import agent, broker
+from acc import agent, broker, runner
 from integration import activation as act
 from integration import config, live
 from witness import protocol as p
@@ -58,7 +59,7 @@ class Prerequisites(unittest.TestCase):
     def test_today_nothing_is_ready_and_each_blocker_has_its_own_code(self):
         rep = act.evaluate(SHIPPED, report(old_workflow_retired="PENDING"), None)
         s = self.status(rep)
-        self.assertFalse(rep["ready"])
+        self.assertFalse(rep["advisory_complete"])
         self.assertEqual(s["storage_provenance_lease"][1], "STORAGE_EVIDENCE_MISSING")
         self.assertEqual(s["gate_identity"][1], "GATE_IDENTITY_UNSET")
         self.assertEqual(s["legacy_retired"][1], "LEGACY_WORKFLOW_NOT_RETIRED")
@@ -69,12 +70,14 @@ class Prerequisites(unittest.TestCase):
         s = self.status(act.evaluate(full_cfg(), report(), EVID))
         self.assertEqual(s["gate_identity"], ("BLOCKED", "REQUIRED_CHECK_NOT_PINNED_TO_GATE_APP"))
 
-    def test_all_satisfied_is_ready_but_storage_ceilings_and_isolation_are_only_attested(self):
+    def test_a_complete_input_is_only_advisory_never_live_ready_and_nothing_is_called_verified(self):
         rep = self.good()
-        self.assertTrue(rep["ready"], rep)
-        self.assertEqual(rep["attested_only"], ["storage_provenance_lease", "config_cost_ceilings", "isolation"])
-        self.assertEqual(self.status(rep)["gate_identity"][0], "VERIFIED")
-        self.assertEqual(self.status(rep)["legacy_retired"][0], "VERIFIED")
+        self.assertTrue(rep["advisory_complete"], rep)
+        self.assertIs(rep["live_ready"], False)
+        self.assertEqual({i["status"] for i in rep["items"]}, {"ADVISORY"})
+        self.assertNotIn("VERIFIED", json.dumps(rep))
+        forged = act.evaluate(full_cfg(), {"checks": [{"name": n, "status": "OK"} for n in ("b_approval", "main_ruleset", "old_workflow_retired")]}, EVID)
+        self.assertIs(forged["live_ready"], False)                         # a forged report cannot make anything live-ready
 
     def test_each_single_missing_or_wrong_prerequisite_blocks(self):
         cases = [
@@ -99,45 +102,60 @@ class Prerequisites(unittest.TestCase):
             ("config_cost_ceilings", dict(evidence=ev(ceilings=dict(EVID["ceilings"], global_cents=5000)))),     # above the all-in ceiling
             ("config_cost_ceilings", dict(evidence=ev(ceilings=dict(EVID["ceilings"], per_job_cents=999)))),
             ("config_cost_ceilings", dict(evidence=ev(ceilings=dict(EVID["ceilings"], source="memo")))),
+            ("config_cost_ceilings", dict(evidence=ev(ceilings=dict(EVID["ceilings"], global_cents=401)))),     # above the $4.00 plan cap
             ("isolation", dict(evidence=ev(isolation=None))),
             ("isolation", dict(evidence=ev(isolation=dict(EVID["isolation"], no_other_projects=False)))),
             ("isolation", dict(evidence=ev(isolation=dict(EVID["isolation"], no_other_projects=1)))),
         ]
         for name, kw in cases:
             rep = self.good(**kw)
-            self.assertFalse(rep["ready"], (name, kw))
+            self.assertFalse(rep["advisory_complete"], (name, kw))
             self.assertEqual(self.status(rep)[name][0], "BLOCKED", (name, kw))
 
     def test_garbage_input_blocks_everything(self):
         rep = act.evaluate(full_cfg(), report(), "not a dict")
-        self.assertFalse(rep["ready"])
+        self.assertFalse(rep["advisory_complete"])
 
 
-class Permit(unittest.TestCase):
-    def test_live_disabled_denies_even_when_every_prerequisite_is_satisfied(self):
-        self.assertIs(live.LIVE_ENABLED, False)
-        with mock.patch.dict(config.MAIN_RULESET_PINNED, {"rules": PINNED_TO_GATE}):
-            permit = act.make_permit(full_cfg(), report, lambda: EVID)
-            self.assertEqual(permit("check_publish"), "LIVE_DISABLED")
-            with mock.patch.object(live, "LIVE_ENABLED", True):                 # only to exercise the guard's own logic
-                self.assertIsNone(permit("check_publish"))
-                bad = act.make_permit(full_cfg(), lambda: report(old_workflow_retired="PENDING"), lambda: EVID)
-                self.assertEqual(bad("check_publish"), "PREREQUISITE_LEGACY_RETIRED")
-                self.assertEqual(act.make_permit(full_cfg(), lambda: 1 / 0, lambda: EVID)("x"), "PERMIT_ERROR")
+class ProductionGateIsUnconditional(unittest.TestCase):
+    def test_the_reported_counterexamples_no_longer_run_an_effect(self):
+        hits = []
+        for ctor in (lambda: act.EffectGate(lambda _: None), lambda: act.EffectGate.for_tests(), lambda: act.EffectGate(permit=lambda k: None),
+                     lambda: act.EffectGate(None, None, False)):
+            with self.assertRaises((TypeError, AttributeError)):
+                ctor().call("provider", lambda: hits.append("CALLED"))
+        self.assertEqual(hits, [])
+        with self.assertRaises(act.EffectDenied) as cm:
+            act.EffectGate().call("provider", lambda: hits.append("CALLED"))
+        self.assertEqual((cm.exception.code, hits), ("LIVE_DISABLED", []))
+        for name in ("make_permit", "denied_permit"):
+            self.assertFalse(hasattr(act, name), name)
 
-    def test_a_permit_that_errors_or_returns_junk_denies(self):
-        for permit in (lambda k: 1 / 0, lambda k: "bad code!", lambda k: 5, lambda k: ""):
-            fx, hits = act.EffectGate(permit), []
+    def test_production_classes_accept_no_gate_permit_or_effects_argument(self):
+        import inspect
+        for fn in (broker.Broker.__init__, broker.Gate.__init__, agent.GuardedTransport.__init__, runner.Runner.__init__):
+            self.assertFalse({"effects", "permit", "gate", "fx"} & set(inspect.signature(fn).parameters), fn)
+        with self.assertRaises(TypeError):
+            broker.Broker(broker.Ledger(), tb.FakeRemote(), lambda k: None)
+        with self.assertRaises(TypeError):
+            agent.GuardedTransport(tr.FakeAgents(), effects=lambda k: None)
+
+    def test_a_forged_live_flag_or_evidence_cannot_change_a_production_gate(self):
+        from integration import live
+        with mock.patch.object(live, "LIVE_ENABLED", True):
             with self.assertRaises(act.EffectDenied):
-                fx.call("x", lambda: hits.append(1))
-            self.assertEqual(hits, [])
-        self.assertIsNone(act.EffectGate(lambda k: None).latched)
+                act.new_gate().call("x", lambda: 1)
+            remote = tb.FakeRemote()
+            b = broker.Broker(broker.Ledger(), remote)
+            with self.assertRaises(act.EffectDenied):
+                b._w.open_pr("r", "h", "b", "t", "x", "0" * 40, "0" * 40)
+            self.assertEqual(remote.count("open_pr"), 0)
 
 
 class RuntimePathsAreDenied(unittest.TestCase):
     def test_default_runner_issues_no_provider_write_check_or_comment(self):
         for _ in range(1):
-            r = tr.rig(self, effects=act.EffectGate())
+            r = tr.rig(self, gate=act.EffectGate())
             r.start()
             self.assertEqual(r.calls(), {"dev": 0, "revise": 0, "review": 0, "branch": 0, "pr": 0, "publish": 0, "posts": 0})
 
@@ -158,12 +176,13 @@ class RuntimePathsAreDenied(unittest.TestCase):
                                                                          "result": "deny"}])
         self.assertEqual(api.sent if hasattr(api, "sent") else [], [])
 
-    def test_the_test_only_gate_exists_nowhere_in_runtime_code(self):
+    def test_the_test_harness_is_referenced_only_by_tests(self):
         for path in ROOT.rglob("*.py"):
-            rel = path.relative_to(ROOT).parts
-            if rel[0] in ("tests", "spike") or path.name == "activation.py":
+            if path.relative_to(ROOT).parts[0] == "tests":
                 continue
-            self.assertNotIn("for_tests", path.read_text(encoding="utf-8"), str(path))
+            text = path.read_text(encoding="utf-8")
+            for word in ("effect_harness", "TestEffectGate", "permitting", "for_tests"):
+                self.assertNotIn(word, text, f"{path} {word}")
 
     def test_the_deployed_runtime_imports_no_effect_capable_package(self):
         for d in ("integration", "deploy", "witness", "signing", "gate"):
@@ -176,7 +195,7 @@ class RuntimePathsAreDenied(unittest.TestCase):
 class UnknownOutcomeLatch(unittest.TestCase):
     def test_an_exception_after_the_effect_started_latches_permanently_and_never_retries(self):
         hooked, calls = [], []
-        fx = act.EffectGate(lambda k: None, on_latch=hooked.append)
+        fx = eh.TestEffectGate(on_latch=hooked.append)
 
         def boom():
             calls.append(1)
@@ -189,27 +208,24 @@ class UnknownOutcomeLatch(unittest.TestCase):
                 fx.call(kind, lambda: calls.append(2))
         self.assertEqual(calls, [1])
         self.assertEqual([n for n in dir(fx) if re.search("reset|clear|unlatch|recover|resume", n, re.I)], [])
-        with self.assertRaises(act.EffectLatched):                     # even a permit that now says yes cannot recover it
-            fx._permit = lambda k: None
-            fx.call("x", lambda: None)
 
     def test_a_base_exception_and_a_failing_hook_still_latch(self):
-        fx = act.EffectGate(lambda k: None, on_latch=lambda c: 1 / 0)
+        fx = eh.TestEffectGate(on_latch=lambda c: 1 / 0)
         with self.assertRaises(KeyboardInterrupt):
             fx.call("x", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
         self.assertEqual(fx.latched, "EFFECT_OUTCOME_UNKNOWN")
 
     def test_a_denial_is_not_a_latch_and_issues_nothing(self):
-        fx = act.EffectGate(lambda k: "NOPE")
+        fx = eh.TestEffectGate(lambda k: "NOPE")
         with self.assertRaises(act.EffectDenied):
             fx.call("x", lambda: 1)
         self.assertIsNone(fx.latched)
 
-    def test_the_latch_is_recorded_as_a_durable_halt_in_the_ledger(self):
+    def test_the_test_latch_is_local_and_a_halt_row_is_what_survives_a_restart(self):
         tmp = tempfile.mkdtemp()
         c = p.Coordinator(os.path.join(tmp, "l.db"), p.LocalWitness(os.path.join(tmp, "w")), p.Limits(500, 1000), authority=lambda job: None)
         c.start()
-        fx = act.EffectGate(lambda k: None, on_latch=lambda code: c.halt(code))
+        fx = eh.TestEffectGate(on_latch=lambda code: c.halt(code))
         with self.assertRaises(RuntimeError):
             fx.call("provider_send", lambda: (_ for _ in ()).throw(RuntimeError("x")))
         rows = p.read_ledger_rows(os.path.join(tmp, "l.db"))
@@ -219,8 +235,8 @@ class UnknownOutcomeLatch(unittest.TestCase):
         c.close()
 
     def test_the_runner_stops_after_an_unknown_provider_outcome_and_no_other_effect_follows(self):
-        fx = act.EffectGate(lambda k: None)
-        r = tr.rig(self, effects=fx)
+        fx = eh.TestEffectGate()
+        r = tr.rig(self, gate=fx)
         r.dev.start = lambda job_id, job: (_ for _ in ()).throw(TimeoutError("x"))
         r.start()
         self.assertEqual(fx.latched, "EFFECT_OUTCOME_UNKNOWN")

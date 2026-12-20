@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from acc import broker, runner, store
-from integration.activation import EffectGate
+from tests import effect_harness as eh
 from acc.agent import AdapterDenied
 from tests.helpers import POL
 from tests.test_agent_adapter import JC, SID, FakeAgents, artifacts, denied, patch_text
@@ -101,9 +101,12 @@ class Rig:
     def boot(self, owner):
         self.store = store.Store(self.path, self.limits)
         self.ledger = store.DurableLedger(self.store)
-        self.runner = runner.Runner(self.store, self.ledger, self.clock, POL, owner=owner, dev=self.dev, api=self.api,
-                                    sandbox=self.sandbox, reviewer=self.reviewer, remote=self.remote, checks=self.checks,
-                                    gate_app=APP, poster=self.poster, **{"effects": EffectGate.for_tests(), **self.kw})
+        kw = dict(self.kw)
+        gate = kw.pop("gate", None)
+        with eh.permitting(gate):
+            self.runner = runner.Runner(self.store, self.ledger, self.clock, POL, owner=owner, dev=self.dev, api=self.api,
+                                        sandbox=self.sandbox, reviewer=self.reviewer, remote=self.remote, checks=self.checks,
+                                        gate_app=APP, poster=self.poster, **kw)
 
     def start(self, job_id=JOB, key="issue-6-brief-1"):
         return self.runner.start(JC, job_id, key)

@@ -14,7 +14,7 @@ import re
 
 from . import agent, review
 from .agent import AdapterDenied, _need, _path_ok
-from integration.activation import EffectGate
+from integration import activation
 from .policy import Policy
 
 MAX_TTL_SECONDS = 900
@@ -171,9 +171,9 @@ def _pr_body(a: dict) -> str:  # fixed template from trusted fields only: no age
 # --- broker (writer credentials only) -----------------------------------------------------------------------------
 
 class Broker:
-    def __init__(self, ledger: Ledger, writer, effects: EffectGate | None = None):
+    def __init__(self, ledger: Ledger, writer):
         self._ledger = ledger
-        fx = effects or EffectGate()                 # default: every effect denied (LIVE_DISABLED)
+        fx = activation.new_gate()                   # production: every effect is denied
         # no check publishing, no merge, no ref deletion; the two writes also pass the activation gate (reads do not)
         self._w = fx.wrap(_Restricted(writer, WRITER_OPS), EFFECT_WRITER_OPS, "branch_or_pr_write")
 
@@ -318,10 +318,10 @@ def _pr_ok(pr, a, head_sha) -> bool:
 # --- gate (independent reader and check credentials only) ----------------------------------------------------------
 
 class Gate:
-    def __init__(self, ledger: Ledger, reader, checks, pinned_app_id: int, effects: EffectGate | None = None):
+    def __init__(self, ledger: Ledger, reader, checks, pinned_app_id: int):
         self._ledger = ledger
         self._r = _Restricted(reader, READER_OPS)  # cannot write
-        fx = effects or EffectGate()
+        fx = activation.new_gate()
         self._c = fx.wrap(_Restricted(checks, CHECK_OPS), EFFECT_CHECK_OPS, "check_publish")   # cannot write branches or merge
         self._app = pinned_app_id
 

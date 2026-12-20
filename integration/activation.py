@@ -1,17 +1,20 @@
-"""Activation guard. Every effect-capable runtime path (branch write, PR open, check publish, developer/reviewer/sandbox provider
-calls, comment post) goes through an EffectGate whose permit denies unless live is enabled AND every prerequisite below is
-verified. LIVE_ENABLED is a constant in integration.live that only a separate reviewed change can alter, so today the permit
-always denies. The guard fails closed on any error. Nothing here writes, spends or approves anything.
+"""Activation boundary. Every effect-capable production path (branch write, PR open, check publish, developer/reviewer/sandbox
+provider calls, comment post) goes through an EffectGate that UNCONDITIONALLY DENIES: it takes no permit, callback or flag and never
+invokes the effect. There is no live mode here; real activation needs separately reviewed wiring that does not exist yet. Test
+doubles that execute fake effects live only under tests/.
 
-Statuses: VERIFIED = a machine check of pinned config or a read-only preflight result. ATTESTED = owner/hosting evidence that code
-can only check for shape, never prove (storage provenance and lease, cost ceilings, isolation); it is reported as such and never
-called verified. BLOCKED = missing, malformed or contradicted."""
+`evaluate` is ADVISORY only. Its inputs (config, a preflight report dict, evidence dicts) are caller-supplied and unauthenticated,
+so nothing it reports is an authenticated verification and `live_ready` is always False. ADVISORY = the supplied data has the right
+shape; BLOCKED = missing, malformed or contradicted. Scope limit: this is an in-process boundary. It does not defend against code
+that already runs in the process and rebinds names, and it makes no claim about proxies or other passthrough paths. A latch kept in
+memory is local only: durable atomic lease, reservation and halt are an outstanding real-runtime prerequisite."""
 import re
 
-from . import config, live
+from . import config
 
 SHA40 = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+PLAN_GLOBAL_CENTS = 400
 OLD_SPIKE_APP_ID = 6290994           # the integration id the main ruleset's required check is pinned to today
 
 ORDER = ("storage_provenance_lease", "gate_identity", "legacy_retired", "config_cost_ceilings", "isolation")
@@ -52,7 +55,7 @@ def _storage(cfg, ev):
         return "BLOCKED", "STORAGE_EVIDENCE_INVALID"
     if cfg.railway_workspace_id is None or cfg.railway_deployment_id is None:
         return "BLOCKED", "STORAGE_HOST_UNSET"
-    return "ATTESTED", "storage provenance and lease are owner/hosting evidence, not proven by code"
+    return "ADVISORY", "storage evidence has the right shape; provenance and lease are not proven by code"
 
 
 def _gate(cfg, report):
@@ -67,7 +70,7 @@ def _gate(cfg, report):
         return "BLOCKED", "REQUIRED_CHECK_NOT_PINNED_TO_GATE_APP"        # changing the ruleset is an owner decision
     if _check(report, "b_approval") != "OK" or _check(report, "main_ruleset") != "OK":
         return "BLOCKED", "GATE_PREFLIGHT_NOT_OK"
-    return "VERIFIED", "gate app pinned in config, ruleset and a read-only preflight"
+    return "ADVISORY", "gate pins match in the supplied config and report; the report is unauthenticated"
 
 
 def _ceilings(cfg, ev):
@@ -79,7 +82,9 @@ def _ceilings(cfg, ev):
     if not all(_posint(c[k]) for k in ("all_in_cents", "global_cents", "per_job_cents")) or c["source"] not in ("console", "invoice") \
             or not (c["per_job_cents"] <= c["global_cents"] <= c["all_in_cents"]):
         return "BLOCKED", "CEILING_EVIDENCE_INVALID"
-    return "ATTESTED", "ceilings are owner evidence from a console or invoice, not proven by code"
+    if c["global_cents"] > PLAN_GLOBAL_CENTS:
+        return "BLOCKED", "CEILING_ABOVE_APPROVED_PLAN"          # the plan's incremental reservation cap is $4.00 including buffer
+    return "ADVISORY", "ceilings have the right shape; the source is not proven by code"
 
 
 def _isolation(cfg, ev):
@@ -89,80 +94,34 @@ def _isolation(cfg, ev):
         return "BLOCKED", "ISOLATION_EVIDENCE_MISSING"
     if any(i[k] is not True for k in keys):
         return "BLOCKED", "ISOLATION_EVIDENCE_INVALID"
-    return "ATTESTED", "isolation is owner/hosting evidence, not proven by code"
+    return "ADVISORY", "isolation evidence has the right shape; not proven by code"
 
 
 def evaluate(cfg, preflight_report=None, evidence=None):
-    """Ordered prerequisite report. `ready` needs no BLOCKED; `attested_only` lists what code could not prove."""
+    """Ordered ADVISORY report over caller-supplied data. It never says live-ready and nothing may gate an effect on it."""
     try:
-        legacy = ("VERIFIED", "spike workflow absent on main") if _check(preflight_report, "old_workflow_retired") == "OK" \
+        legacy = ("ADVISORY", "the supplied report says the spike workflow is absent") if _check(preflight_report, "old_workflow_retired") == "OK" \
             else ("BLOCKED", "LEGACY_WORKFLOW_NOT_RETIRED")
         rows = {"storage_provenance_lease": _storage(cfg, evidence), "gate_identity": _gate(cfg, preflight_report),
                 "legacy_retired": legacy, "config_cost_ceilings": _ceilings(cfg, evidence), "isolation": _isolation(cfg, evidence)}
     except Exception:  # noqa: BLE001  (any malformed input is a block, never a pass)
         rows = {n: ("BLOCKED", "EVALUATION_ERROR") for n in ORDER}
     items = [{"name": n, "status": rows[n][0], "detail": rows[n][1]} for n in ORDER]
-    return {"items": items, "ready": all(i["status"] != "BLOCKED" for i in items),
-            "attested_only": [i["name"] for i in items if i["status"] == "ATTESTED"]}
-
-
-def make_permit(cfg, report_fn, evidence_fn):
-    """A permit(kind) -> None | code. Denies while live is disabled, else on the first blocked prerequisite; any error denies."""
-    def permit(kind):
-        try:
-            if live.LIVE_ENABLED is not True:
-                return "LIVE_DISABLED"
-            rep = evaluate(cfg, report_fn(), evidence_fn())
-            bad = next((i for i in rep["items"] if i["status"] == "BLOCKED"), None)
-            return None if bad is None else "PREREQUISITE_" + bad["name"].upper()
-        except Exception:  # noqa: BLE001
-            return "PERMIT_ERROR"
-    return permit
-
-
-def denied_permit(kind):
-    return "LIVE_DISABLED"
+    return {"items": items, "advisory_complete": all(i["status"] != "BLOCKED" for i in items), "live_ready": False,
+            "note": "advisory only: inputs are unauthenticated and no activation wiring exists"}
 
 
 class EffectGate:
-    """The single choke point for effects. `call` checks the latch, then the permit, then issues the effect once. Any exception from
-    an issued effect is an unknown outcome: the gate latches permanently (and calls `on_latch` once, best effort, never a retry)
-    and the original exception propagates. There is no reset."""
+    """Production gate: no constructor arguments, no permit, no callback, no latch. `call` never invokes the effect."""
 
-    def __init__(self, permit=denied_permit, on_latch=None, _latching=True):
-        self._permit, self._on_latch, self._latching = permit, on_latch, _latching
-        self._latched = None
-
-    @classmethod
-    def for_tests(cls):
-        """Tests only (a static test forbids any use outside tests/): permits everything and never latches."""
-        return cls(lambda kind: None, None, False)
+    __slots__ = ()
 
     @property
     def latched(self):
-        return self._latched
+        return None
 
     def call(self, kind, fn, *args, **kwargs):
-        if self._latched:
-            raise EffectLatched(self._latched)
-        try:
-            code = self._permit(kind)
-        except Exception:  # noqa: BLE001
-            code = "PERMIT_ERROR"
-        if code is not None:
-            raise EffectDenied(code if isinstance(code, str) and code.isidentifier() else "PERMIT_INVALID")
-        try:
-            return fn(*args, **kwargs)
-        except BaseException:
-            if self._latching:
-                self._latched = "EFFECT_OUTCOME_UNKNOWN"
-                hook, self._on_latch = self._on_latch, None
-                if hook is not None:
-                    try:
-                        hook(self._latched)
-                    except Exception:  # noqa: BLE001  (the latch holds even if recording it fails; no retry)
-                        pass
-            raise
+        raise EffectDenied("LIVE_DISABLED")
 
     def wrap(self, inner, ops, kind):
         """A proxy whose listed operations go through `call`; every other attribute passes through unchanged."""
@@ -170,6 +129,11 @@ class EffectGate:
 
     def wrap_callable(self, fn, kind):
         return lambda *a, **k: self.call(kind, fn, *a, **k)
+
+
+def new_gate():
+    """What the production classes call to get their gate. Always the denying gate."""
+    return EffectGate()
 
 
 class _Proxy:

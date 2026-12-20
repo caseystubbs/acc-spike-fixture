@@ -11,9 +11,12 @@ import unittest
 
 from acc import agent, contract, events
 from acc.agent import AdapterDenied, GuardedTransport
-from integration.activation import EffectGate
+from tests import effect_harness as eh
 
-FX = EffectGate.for_tests()
+
+def GT(api):
+    with eh.permitting():
+        return GuardedTransport(api)
 from tests.helpers import NOW, POL, brief
 
 JOB, SID = "job-7", "sesn_test1"
@@ -117,7 +120,7 @@ class GuidanceTests(unittest.TestCase):
         self.assertEqual(st["state"], "GUIDANCE")
         req = st["request"]
         self.assertEqual((req["session_id"], req["tool_use_id"]), (SID, "toolu_q1"))
-        out = agent.resume_with_answer(GuardedTransport(api, FX), JC, POL, req, {"job_id": JOB, "tool_use_id": "toolu_q1", "choice": "reject",
+        out = agent.resume_with_answer(GT(api), JC, POL, req, {"job_id": JOB, "tool_use_id": "toolu_q1", "choice": "reject",
                                                            "note": "Use fixture/helper.py only."})
         self.assertEqual(out, {"status": "RESUMED", "session_id": SID})
         self.assertEqual(len(api.sent), 1)
@@ -133,9 +136,9 @@ class GuidanceTests(unittest.TestCase):
         api.ask()
         req = agent.poll(api, JOB, SID)["request"]
         ans = {"job_id": JOB, "tool_use_id": "toolu_q1", "choice": "zero"}
-        self.assertEqual(agent.resume_with_answer(GuardedTransport(api, FX), JC, POL, req, ans)["status"], "RESUMED")
+        self.assertEqual(agent.resume_with_answer(GT(api), JC, POL, req, ans)["status"], "RESUMED")
         api.status = "idle"
-        self.assertEqual(agent.resume_with_answer(GuardedTransport(api, FX), JC, POL, req, ans)["status"], "ALREADY_ANSWERED")
+        self.assertEqual(agent.resume_with_answer(GT(api), JC, POL, req, ans)["status"], "ALREADY_ANSWERED")
         self.assertEqual(len(api.sent), 1)
 
     def test_answer_must_match_scope_and_request(self):
@@ -188,9 +191,9 @@ class GuidanceTests(unittest.TestCase):
         api2.ask()
         api2.events[0]["evaluated_permission"] = "ask"
         self.assertEqual(agent.poll(api2, JOB, SID)["code"], "PERMISSION_NOT_ALLOWED")
-        agent.deny_unexpected_call(GuardedTransport(api, FX), SID, "toolu_b")
+        agent.deny_unexpected_call(GT(api), SID, "toolu_b")
         self.assertEqual(api.sent[0]["result"], "deny")
-        g = GuardedTransport(api, FX)
+        g = GT(api)
         denied("APPROVAL_DENIED", g.send_events, SID, [{"type": "user.tool_confirmation", "tool_use_id": "toolu_b", "result": "allow"}])
 
     def test_round_limit(self):
@@ -427,7 +430,7 @@ class OutboundSecretAndShapeTests(unittest.TestCase):
 
     def test_unknown_fields_and_wrong_types_are_refused_for_every_event_type(self):
         api = FakeAgents()
-        g = GuardedTransport(api, FX)
+        g = GT(api)
         txt = [{"type": "text", "text": "hello"}]
         cases = [
             ("SEND_FIELDS", {"type": "user.interrupt", "note": "x"}),
@@ -460,7 +463,7 @@ class OutboundSecretAndShapeTests(unittest.TestCase):
 
     def test_exact_shapes_still_pass(self):
         api = FakeAgents()
-        g = GuardedTransport(api, FX)
+        g = GT(api)
         txt = [{"type": "text", "text": "hello"}]
         g.send_events(SID, [{"type": "user.interrupt"}])
         g.send_events(SID, [{"type": "user.message", "content": txt}])
@@ -499,7 +502,7 @@ class ReadOnlyScopeTests(unittest.TestCase):
 
     def test_transport_guard_allows_only_the_few_send_types_and_hides_write_methods(self):
         api = FakeAgents()
-        g = GuardedTransport(api, FX)
+        g = GT(api)
         for bad in ({"type": "user.define_outcome"}, {"type": "session.delete"}, {"type": "agent.custom_tool_use"}, {}):
             denied("SEND_TYPE_DENIED", g.send_events, SID, [bad])
         denied("SECRET_IN_OUTBOUND", g.send_events, SID, [{"type": "user.message", "content": [{"type": "text", "text": SECRET}]}])
