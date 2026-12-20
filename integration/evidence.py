@@ -2,12 +2,14 @@
 
 `collect` performs GET-only reads through the existing read-only interface (integration/http.py) and runs the existing verifiers
 (preflight.check_installation, receipt.read_receipts, authority.evaluate) over what was read. It returns an `Evidence` sealed with a
-process-private key, so a caller-supplied boolean, dict or hand-built object is never evidence. `verify` binds it to the expected
-repository, App/installation, head, artifact, check, receipt and authority, enforces freshness, and refuses any evidence that did not
-come from the real transport (an injected opener is a test double: source MOCK).
+process-private key, so a caller-supplied boolean, dict or hand-built object is never evidence. `check` binds it to the expected
+repository, App/installation, PR, base, head, artifact, receipt and check, and enforces freshness and the authority's own expiry. The PR, base and
+raw diff digest come from the existing gate verifier (`shadow.shadow_decide`), never from a caller or a stored receipt alone.
+No marker on a reader or transport can prove the source was real, so real verification is explicitly denied until an external
+trusted assembly exists: `verify` always returns a denial.
 
 Not provided, and not simulated: nothing readable from GitHub says whether a database was restored from a backup, so
-`recovery_decision` can never allow a real recovery. Evidence from the real transport reaches RECOVERY_AUTHORITY_UNAVAILABLE.
+`recovery_decision` can never allow a real recovery. Even a fully bound, fresh `check` reaches RECOVERY_AUTHORITY_UNAVAILABLE.
 This module issues no write and never touches the effect gate; production EffectGate still denies unconditionally."""
 from __future__ import annotations
 
@@ -18,15 +20,18 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import authority, config, http, preflight, receipt
+from gate import verifier as gv
 
-MAX_AGE = 120                       # seconds a collected observation stays usable
+from . import authority, config, http, preflight, receipt, shadow
+
+MAX_AGE = 120                       # the cap in seconds; a caller may only tighten it
 CHECK_NAME = "acc/gate"
 _KEY = os.urandom(32)               # never stored, never logged; evidence from another process cannot verify
 _SHA40 = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_FIELDS = ("repo", "app_id", "installation_id", "head_sha", "artifact_sha256", "check_run_id", "receipt_comment_id", "pr", "job",
-           "observed_at", "source")
+_FIELDS = ("repo", "app_id", "installation_id", "pr", "base_sha", "head_sha", "artifact_sha256", "receipt_id", "receipt_comment_id",
+           "check_run_id", "job", "authority_expires_at", "observed_at")
+_BOUND = tuple(k for k in _FIELDS if k not in ("repo", "authority_expires_at", "observed_at"))
 
 
 class EvidenceDenied(Exception):
@@ -44,22 +49,20 @@ class Evidence:
     repo: str
     app_id: int
     installation_id: int
+    pr: int
+    base_sha: str
     head_sha: str
     artifact_sha256: str
-    check_run_id: int
+    receipt_id: str
     receipt_comment_id: int
-    pr: int
+    check_run_id: int
     job: str
+    authority_expires_at: int
     observed_at: int
-    source: str                     # "REAL" only when every reader used the built-in transport; otherwise "MOCK"
     seal: str
 
     def _vals(self):
         return {k: getattr(self, k) for k in _FIELDS}
-
-
-def _authentic(*readers):
-    return all(type(r) is http.GitHubRead and type(r.t) is http.HttpGetTransport and r.t.real is True for r in readers)
 
 
 def _int(v):
@@ -90,7 +93,15 @@ def collect(gh_app, gh_inst, cfg, *, job, pr, head_sha, artifact_sha256, now):
         row = trusted.by_pr.get((config.REPO, pr))
         if row is None or row["head_sha"] != head_sha or row["diff_sha256"] != artifact_sha256:
             raise EvidenceDenied("RECEIPT_MISMATCH")
-        if authority.evaluate(comments, job, head_sha, now) is not None:
+        # the CURRENT open PR, the current base and the actual raw diff, by the existing gate verifier (twice-read, receipt-compared)
+        res = shadow.shadow_decide(gh_inst, pr, cfg.receipt_issue)
+        if not res.decision.allowed or res.decision.receipt_id != row["id"] or res.receipt_comment_id != ids[pr]:
+            raise EvidenceDenied("PR_OR_DIFF_MISMATCH")
+        cur = shadow.GateTransport(gh_inst).get_pr(config.REPO, pr)
+        if not isinstance(cur, dict) or cur.get("head_sha") != head_sha or not isinstance(cur.get("base_sha"), str):
+            raise EvidenceDenied("PR_OR_DIFF_MISMATCH")
+        code, expires = authority.evaluate_ex(comments, job, head_sha, now)
+        if code is not None or not _int(expires):
             raise EvidenceDenied("AUTHORITY_DENIED")
         runs = gh_inst.json(f"/repos/{config.REPO}/commits/{head_sha}/check-runs?per_page={config.PAGE_SIZE}")
         got = runs.get("check_runs") if isinstance(runs, dict) else None
@@ -103,43 +114,42 @@ def collect(gh_app, gh_inst, cfg, *, job, pr, head_sha, artifact_sha256, now):
             raise EvidenceDenied("CHECK_MISMATCH")
     except http.TransportError:
         raise EvidenceDenied("SOURCE_UNAVAILABLE") from None
-    vals = {"repo": config.REPO, "app_id": cfg.app_b_id, "installation_id": cfg.app_b_installation_id, "head_sha": head_sha,
-            "artifact_sha256": artifact_sha256, "check_run_id": r["id"], "receipt_comment_id": ids[pr], "pr": pr, "job": job,
-            "observed_at": now, "source": "REAL" if _authentic(gh_app, gh_inst) else "MOCK"}
+    vals = {"repo": config.REPO, "app_id": cfg.app_b_id, "installation_id": cfg.app_b_installation_id, "pr": pr,
+            "base_sha": cur["base_sha"], "head_sha": head_sha, "artifact_sha256": artifact_sha256, "receipt_id": row["id"],
+            "receipt_comment_id": ids[pr], "check_run_id": r["id"], "job": job, "authority_expires_at": expires, "observed_at": now}
     return Evidence(**vals, seal=_seal(vals))
 
 
 def check(ev, expected, now, max_age=MAX_AGE):
-    """Genuineness, exact binding and freshness only; no statement about the source. Returns a denial code or None."""
+    """Genuineness (sealed by this process), exact binding of every named field, freshness (the cap can only be tightened) and
+    the authority's own expiry. A statement about shape and consistency only, NOT about where the data came from."""
     try:
         genuine = type(ev) is Evidence and hmac.compare_digest(ev.seal, _seal(ev._vals()))
     except (AttributeError, TypeError):
         genuine = False
     if not genuine:
         return "NOT_EVIDENCE"                                           # a boolean, a dict or a forged object
-    if not isinstance(expected, dict) or set(expected) - set(_FIELDS) or not expected.get("repo") == config.REPO:
-        return "BAD_EXPECTATION"
-    for k in ("app_id", "installation_id", "head_sha", "artifact_sha256", "pr", "job"):
-        if k not in expected:
-            return "BAD_EXPECTATION"                                    # every binding must be named by the caller
+    if not isinstance(expected, dict) or set(expected) - set(_FIELDS) or expected.get("repo") != config.REPO \
+            or any(k not in expected for k in _BOUND):
+        return "BAD_EXPECTATION"                                        # every binding must be named by the caller
     for k, v in expected.items():
         if getattr(ev, k) != v:
             return f"BINDING_MISMATCH:{k}"
-    if type(now) is not int or type(max_age) is not int or now < ev.observed_at:
+    if type(now) is not int or type(max_age) is not int or max_age < 0 or now < ev.observed_at:
         return "STALE_OR_FUTURE"
-    return None if now - ev.observed_at <= max_age else "STALE_OR_FUTURE"
+    if now - ev.observed_at > min(max_age, MAX_AGE):
+        return "STALE_OR_FUTURE"
+    return None if now < ev.authority_expires_at else "AUTHORITY_EXPIRED"
 
 
 def verify(ev, expected, now, max_age=MAX_AGE):
-    """The evidence a real decision may rely on: `check` plus an authentic source. Mock evidence never passes."""
-    code = check(ev, expected, now, max_age)
-    if code:
-        return code
-    return None if ev.source == "REAL" else "MOCK_EVIDENCE"
+    """Real verification is explicitly unavailable: nothing here can prove the reads came from the real network (any marker on a
+    reader is caller-controlled), and the trusted assembly of readers and credentials needs external prerequisites that do not exist
+    yet. Always a denial; `check` is the only (non-authoritative) answer."""
+    return check(ev, expected, now, max_age) or "REAL_VERIFICATION_UNAVAILABLE"
 
 
 def recovery_decision(ev, expected, now):
-    """May a restored or uncertain-provenance database resume? Never, here. Real GitHub evidence binds the repository, App, head,
-    artifact, check, receipt and authority, but says nothing about whether the coordinator database was restored, so no external
-    authority exists to attest recovery. Returns a denial code always."""
-    return verify(ev, expected, now) or "RECOVERY_AUTHORITY_UNAVAILABLE"
+    """May a restored or uncertain-provenance database resume? Never, here. Evidence about GitHub says nothing about whether the
+    coordinator database was restored, so no external authority exists to attest recovery. Always a denial code."""
+    return check(ev, expected, now) or "RECOVERY_AUTHORITY_UNAVAILABLE"

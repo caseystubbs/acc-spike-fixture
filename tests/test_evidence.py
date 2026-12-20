@@ -7,10 +7,9 @@ import json
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest import mock
 
 from integration import authority, config, evidence, http, live
-from tests.test_gate_verifier import HEAD, OTHER, SPIKE_DIFF
+from tests.test_gate_verifier import BASE, HEAD, OTHER, SPIKE_DIFF
 from tests.test_integration import CONNECTOR, WORKER, comment, receipt_body
 
 R = config.REPO
@@ -20,7 +19,10 @@ T0 = authority._epoch("2026-12-19T10:00:00Z")
 NOW = T0 + 60
 INST = {"id": 777, "app_id": 6290994, "permissions": config.APP_B_PERMISSIONS, "repository_selection": "selected", "suspended_at": None}
 AUTH = 'AUTH-V1 {"job": "job-1", "head_sha": "%s", "expires_at": %d}' % (HEAD, T0 + 600)
-EXPECT = {"repo": R, "app_id": 6290994, "installation_id": 777, "head_sha": HEAD, "artifact_sha256": ART, "pr": 12, "job": "job-1"}
+PR = {"number": 12, "state": "open", "draft": False, "merged": False, "title": "t", "body": "approve",
+      "base": {"ref": "main", "sha": BASE}, "head": {"sha": HEAD, "repo": {"full_name": R}}}
+EXPECT = {"repo": R, "app_id": 6290994, "installation_id": 777, "pr": 12, "base_sha": BASE, "head_sha": HEAD, "artifact_sha256": ART,
+          "job": "job-1", "check_run_id": 4242, "receipt_comment_id": 1}
 
 
 def run(**over):
@@ -31,7 +33,7 @@ def run(**over):
 class Source:
     """Routes GET paths to JSON; records every request's method and path. Used as the injected opener (never the network)."""
 
-    def __init__(self, **over):
+    def __init__(self, over=None):
         self.calls = []
         self.routes = {
             "/app/installations/777": INST,
@@ -39,13 +41,18 @@ class Source:
             f"/repos/{R}/commits/{HEAD}": {"sha": HEAD},
             f"/repos/{R}/issues/6/comments?per_page=100&page=1": [comment(1), comment(2, AUTH)],
             f"/repos/{R}/commits/{HEAD}/check-runs?per_page=100": {"total_count": 1, "check_runs": [run()]},
+            f"/repos/{R}/pulls/12": PR,
+            f"/repos/{R}/git/ref/heads/main": {"object": {"sha": BASE}},
+            f"/repos/{R}/pulls/12/files?per_page=100&page=1": [{"filename": config.SPIKE_WORKFLOW, "status": "removed", "patch": "x"}],
+            (f"/repos/{R}/pulls/12", "application/vnd.github.diff"): SPIKE_DIFF,
         }
-        self.routes.update(over)
+        self.routes.update(over or {})
 
     def __call__(self, req, timeout):
         path = req.full_url[len(http.HOST):]
         self.calls.append((req.get_method(), path))
-        body = self.routes.get(path)
+        accept = req.get_header("Accept")
+        body = self.routes.get((path, accept)) if (path, accept) in self.routes else self.routes.get(path)
         if isinstance(body, Exception):
             raise body
         if body is None:
@@ -61,7 +68,7 @@ class Source:
                 return False
 
             def read(s, n):
-                return json.dumps(body).encode()
+                return body if isinstance(body, bytes) else json.dumps(body).encode()
         return Resp()
 
     def readers(self):
@@ -85,14 +92,16 @@ def denied(**kw):
 
 
 class Collect(unittest.TestCase):
-    def test_one_exact_subject_is_collected_with_get_only_allowlisted_reads_and_is_mock_because_the_opener_is_injected(self):
+    def test_one_exact_subject_is_collected_with_get_only_allowlisted_reads(self):
         src = Source()
         ev = collect(src)
-        self.assertEqual((ev.repo, ev.app_id, ev.installation_id, ev.head_sha, ev.artifact_sha256, ev.check_run_id, ev.pr, ev.job,
-                          ev.receipt_comment_id, ev.source), (R, 6290994, 777, HEAD, ART, 4242, 12, "job-1", 1, "MOCK"))
+        self.assertEqual((ev.repo, ev.app_id, ev.installation_id, ev.base_sha, ev.head_sha, ev.artifact_sha256, ev.check_run_id, ev.pr,
+                          ev.job, ev.receipt_comment_id, ev.authority_expires_at), (R, 6290994, 777, BASE, HEAD, ART, 4242, 12, "job-1", 1,
+                                                                                     T0 + 600))
+        self.assertRegex(ev.receipt_id, r"^[0-9a-f]{64}$")
         self.assertEqual({m for m, _ in src.calls}, {"GET"})
         self.assertTrue(all(http.ALLOWED.fullmatch(p) for _, p in src.calls))
-        self.assertIsNone(evidence.check(ev, EXPECT, NOW))
+        self.assertIsNone(evidence.check(ev, dict(EXPECT, receipt_id=ev.receipt_id), NOW))
 
     def test_every_unreadable_or_mismatched_source_fails_closed(self):
         c = f"/repos/{R}/issues/6/comments?per_page=100&page=1"
@@ -117,11 +126,17 @@ class Collect(unittest.TestCase):
                                {k: {"total_count": 1, "check_runs": [run(head_sha=OTHER)]}},
                                {k: {"total_count": 1, "check_runs": [run(name="other")]}},
                                {k: {"total_count": 2, "check_runs": [run(), run(id=9)]}}],
+            "PR_OR_DIFF_MISMATCH": [{f"/repos/{R}/pulls/12": dict(PR, head={"sha": OTHER, "repo": {"full_name": R}})},
+                                    {f"/repos/{R}/pulls/12": dict(PR, base={"ref": "main", "sha": OTHER})},
+                                    {f"/repos/{R}/pulls/12": dict(PR, state="closed")}, {f"/repos/{R}/pulls/12": dict(PR, merged=True)},
+                                    {f"/repos/{R}/pulls/12": None}, {f"/repos/{R}/git/ref/heads/main": {"object": {"sha": OTHER}}},
+                                    {(f"/repos/{R}/pulls/12", "application/vnd.github.diff"): SPIKE_DIFF + b" "},
+                                    {(f"/repos/{R}/pulls/12", "application/vnd.github.diff"): b"not a diff"}],
             "SOURCE_UNAVAILABLE": [{f"/repos/{R}/commits/{HEAD}": OSError("x")}],
         }
         for code, cases in bad.items():
             for over in cases:
-                self.assertEqual(denied(src=Source(**over)), code, (code, list(over)))
+                self.assertEqual(denied(src=Source(over)), code, (code, list(over)))
 
     def test_unset_configuration_and_bad_subjects_are_denied(self):
         self.assertEqual(denied(cfg=config.Config()), "CONFIG_UNSET")
@@ -132,50 +147,75 @@ class Collect(unittest.TestCase):
 class Bound(unittest.TestCase):
     def test_each_binding_is_exact_and_every_binding_must_be_named(self):
         ev = collect()
-        for k, v in (("app_id", 1), ("installation_id", 778), ("head_sha", OTHER), ("artifact_sha256", "1" * 64), ("pr", 13),
-                     ("job", "job-2")):
-            self.assertEqual(evidence.check(ev, dict(EXPECT, **{k: v}), NOW), f"BINDING_MISMATCH:{k}")
-            self.assertEqual(evidence.check(ev, {x: y for x, y in EXPECT.items() if x != k}, NOW), "BAD_EXPECTATION")
-        self.assertEqual(evidence.check(ev, dict(EXPECT, repo="x/y"), NOW), "BAD_EXPECTATION")
-        self.assertEqual(evidence.check(ev, dict(EXPECT, check_run_id=1), NOW), "BINDING_MISMATCH:check_run_id")
-        self.assertEqual(evidence.check(ev, dict(EXPECT, receipt_comment_id=9), NOW), "BINDING_MISMATCH:receipt_comment_id")
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        self.assertIsNone(evidence.check(ev, full, NOW))
+        for k, v in (("app_id", 1), ("installation_id", 778), ("base_sha", OTHER), ("head_sha", OTHER), ("artifact_sha256", "1" * 64),
+                     ("pr", 13), ("job", "job-2"), ("check_run_id", 1), ("receipt_comment_id", 9), ("receipt_id", "2" * 64)):
+            self.assertEqual(evidence.check(ev, dict(full, **{k: v}), NOW), f"BINDING_MISMATCH:{k}")
+            self.assertEqual(evidence.check(ev, {x: y for x, y in full.items() if x != k}, NOW), "BAD_EXPECTATION")
+        self.assertEqual(evidence.check(ev, dict(full, repo="x/y"), NOW), "BAD_EXPECTATION")
+        self.assertEqual(evidence.check(ev, dict(full, unknown=1), NOW), "BAD_EXPECTATION")
 
-    def test_freshness_is_enforced_both_ways(self):
+    def test_freshness_is_capped_and_a_caller_can_only_tighten_it(self):
         ev = collect()
-        self.assertIsNone(evidence.check(ev, EXPECT, NOW + evidence.MAX_AGE))
-        self.assertEqual(evidence.check(ev, EXPECT, NOW + evidence.MAX_AGE + 1), "STALE_OR_FUTURE")
-        self.assertEqual(evidence.check(ev, EXPECT, NOW - 1), "STALE_OR_FUTURE")
-        self.assertEqual(evidence.check(ev, EXPECT, True), "STALE_OR_FUTURE")
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        self.assertIsNone(evidence.check(ev, full, NOW + evidence.MAX_AGE))
+        self.assertEqual(evidence.check(ev, full, NOW + evidence.MAX_AGE + 1), "STALE_OR_FUTURE")
+        self.assertEqual(evidence.check(ev, full, NOW + evidence.MAX_AGE + 1, max_age=10_000), "STALE_OR_FUTURE")   # cannot loosen
+        self.assertEqual(evidence.check(ev, full, NOW + 11, max_age=10), "STALE_OR_FUTURE")                        # can tighten
+        self.assertEqual(evidence.check(ev, full, NOW - 1), "STALE_OR_FUTURE")
+        self.assertEqual(evidence.check(ev, full, True), "STALE_OR_FUTURE")
+        self.assertEqual(evidence.check(ev, full, NOW, max_age=-1), "STALE_OR_FUTURE")
+
+    def test_the_authoritys_own_expiry_is_sealed_and_enforced_even_when_the_observation_is_fresh(self):
+        ev = collect(now=T0 + 599)                                                        # one second before the authorization expires
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        self.assertEqual(authority.evaluate(self.comments(), "job-1", HEAD, T0 + 600), "EXPIRED")
+        self.assertIsNone(evidence.check(ev, full, T0 + 599))
+        self.assertEqual(evidence.check(ev, full, T0 + 600), "AUTHORITY_EXPIRED")
+        self.assertEqual(evidence.check(ev, full, T0 + 601, max_age=10_000), "AUTHORITY_EXPIRED")
+        self.assertEqual(evidence.recovery_decision(ev, full, T0 + 601), "AUTHORITY_EXPIRED")
+        self.assertEqual(evidence.verify(ev, full, T0 + 601), "AUTHORITY_EXPIRED")
+        with self.assertRaises(evidence.EvidenceDenied):
+            collect(now=T0 + 600)
+
+    @staticmethod
+    def comments():
+        return [comment(1), comment(2, AUTH)]
 
 
 class Untrusted(unittest.TestCase):
     def test_a_boolean_a_dict_or_a_forged_object_is_never_evidence(self):
         ev = collect()
-        forged = [True, 1, "yes", {}, dict(dataclasses.asdict(ev)), dataclasses.replace(ev, source="REAL"),
-                  dataclasses.replace(ev, head_sha=OTHER), object.__new__(evidence.Evidence),
-                  evidence.Evidence(**{**dataclasses.asdict(ev), "source": "REAL"})]
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        forged = [True, 1, "yes", {}, dict(dataclasses.asdict(ev)), dataclasses.replace(ev, head_sha=OTHER),
+                  dataclasses.replace(ev, authority_expires_at=ev.authority_expires_at + 5000), object.__new__(evidence.Evidence),
+                  evidence.Evidence(**{**dataclasses.asdict(ev), "check_run_id": 1})]
         for n, f in enumerate(forged):
-            self.assertEqual(evidence.check(f, EXPECT, NOW), "NOT_EVIDENCE", n)
-            self.assertEqual(evidence.recovery_decision(f, EXPECT, NOW), "NOT_EVIDENCE")
+            self.assertEqual(evidence.check(f, full, NOW), "NOT_EVIDENCE", n)
+            self.assertEqual(evidence.recovery_decision(f, full, NOW), "NOT_EVIDENCE")
+            self.assertEqual(evidence.verify(f, full, NOW), "NOT_EVIDENCE")
 
-    def test_mock_evidence_is_never_trusted_and_only_the_built_in_transport_is_real(self):
+    def test_real_verification_is_explicitly_denied_whatever_the_readers_claim(self):
+        src = Source()
+        a, i = src.readers()
+        for r in (a, i, a.t, i.t):
+            for attr in ("real", "REAL", "authentic"):
+                try:
+                    setattr(r, attr, True)                                                 # any marker a caller can set means nothing
+                except AttributeError:
+                    pass
+        ev = evidence.collect(a, i, CFG, job="job-1", pr=12, head_sha=HEAD, artifact_sha256=ART, now=NOW)
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        self.assertEqual(evidence.verify(ev, full, NOW), "REAL_VERIFICATION_UNAVAILABLE")
+        self.assertFalse(hasattr(ev, "source"))
+        self.assertFalse(hasattr(http.HttpGetTransport("t"), "real"))
+
+    def test_fresh_bound_evidence_never_grants_recovery(self):
         ev = collect()
-        self.assertEqual(evidence.verify(ev, EXPECT, NOW), "MOCK_EVIDENCE")
-        self.assertEqual(evidence.recovery_decision(ev, EXPECT, NOW), "MOCK_EVIDENCE")
-        self.assertTrue(http.HttpGetTransport("t").real)
-        self.assertFalse(http.HttpGetTransport("t", lambda *a: None).real)
-        real = http.GitHubRead(http.HttpGetTransport("t"))
-        self.assertTrue(evidence._authentic(real, real))
-        self.assertFalse(evidence._authentic(real, Source().readers()[0]))
-        self.assertFalse(evidence._authentic(real, object()))
-
-    def test_even_authentic_evidence_never_grants_recovery(self):
-        with mock.patch.object(evidence, "_authentic", lambda *r: True):                  # stands in for a real read, which cannot run here
-            ev = collect()
-        self.assertEqual(ev.source, "REAL")
-        self.assertIsNone(evidence.verify(ev, EXPECT, NOW))
-        self.assertEqual(evidence.recovery_decision(ev, EXPECT, NOW), "RECOVERY_AUTHORITY_UNAVAILABLE")
-        self.assertEqual(evidence.recovery_decision(ev, EXPECT, NOW + 10_000), "STALE_OR_FUTURE")
+        full = dict(EXPECT, receipt_id=ev.receipt_id)
+        self.assertEqual(evidence.recovery_decision(ev, full, NOW), "RECOVERY_AUTHORITY_UNAVAILABLE")
+        self.assertEqual(evidence.recovery_decision(ev, full, NOW + 10_000), "STALE_OR_FUTURE")
 
     def test_the_live_path_stays_disabled_and_names_the_missing_authority(self):
         st = live.live_status()
