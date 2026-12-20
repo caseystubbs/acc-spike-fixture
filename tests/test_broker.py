@@ -7,6 +7,7 @@ import pathlib
 import unittest
 
 from acc import agent, broker, events, review
+from integration.activation import EffectGate
 from acc.agent import AdapterDenied
 from tests.helpers import NOW, POL
 from tests.test_agent_adapter import JC, JOB, denied, patch_text, sha
@@ -167,8 +168,8 @@ class World:
         self.rh = expected(self.cand, self.sb)[1]
         self.ledger, self.remote, self.checks = broker.Ledger(), FakeRemote(), FakeChecks(app)
         self.remote.faults.update(faults or {})
-        self.broker = broker.Broker(self.ledger, self.remote)
-        self.gate = broker.Gate(self.ledger, self.remote, self.checks, APP)
+        self.broker = broker.Broker(self.ledger, self.remote, EffectGate.for_tests())
+        self.gate = broker.Gate(self.ledger, self.remote, self.checks, APP, EffectGate.for_tests())
         self.auth = self.authorize() if authorize else None
 
     def authorize(self, **over):
