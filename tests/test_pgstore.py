@@ -197,6 +197,139 @@ class Static(unittest.TestCase):
                 self.assertNotIn("pg_local", path.read_text(encoding="utf-8"), str(path))
 
 
+class DriverShapedAndHostile(PgCase):
+    def driver_store(self, convert=None, limits=LIM):
+        s = pgstore.PgStore(lambda: pl.DriverShaped(self.connect(), convert), limits)
+        self.addCleanup(s.close)
+        return s
+
+    def test_decimal_sums_become_exact_integers_and_the_spend_and_report_serialize(self):
+        s = self.driver_store()
+        lease = self.claim(s)
+        s.attempt(lease, 1001, "develop", "1", provider="anthropic", cents=42)
+        out = s.spend()
+        self.assertEqual(out, {"total_cents": 42, "by_provider": {"anthropic": 42}})
+        self.assertTrue(all(type(v) is int for v in (out["total_cents"], *out["by_provider"].values())))
+        json.dumps(out)                                                                       # was a TypeError with Decimal('42')
+        json.dumps(s.spend("job-1"))
+        s.finish_attempt(lease, 1002, "develop", "1", result={"a": 1}, actual_cents=7)
+        self.assertEqual(s.spend()["total_cents"], 7)
+
+    def test_a_non_integral_or_float_number_fails_closed(self):
+        from decimal import Decimal
+        for conv in (lambda v: Decimal("1.5"), lambda v: float(v) + 0.5, lambda v: Decimal("NaN"), lambda v: Decimal("Infinity")):
+            PgCase.setUp(self)
+            s = self.driver_store(conv)
+            lease = self.claim(s)
+            with self.assertRaises(AdapterDenied) as cm:
+                s.attempt(lease, 1001, "develop", "1", provider="anthropic", cents=5)         # its reservation read gets a bad number
+            self.assertIn(cm.exception.code, ("INEXACT_NUMBER", pgstore.LOST))
+            self.assertEqual(self.store().get_attempt("job-1", "develop", "1"), None)         # nothing was recorded by the failed call
+
+    def test_the_runner_final_report_serializes_over_driver_shaped_decimals(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        outer = self
+
+        class PgRig(tr.Rig):
+            def boot(rig, owner):
+                from acc import runner
+                from tests import effect_harness as eh
+                rig.store = pgstore.PgStore(lambda: pl.DriverShaped(outer.connect()), rig.limits)
+                rig.ledger = store.DurableLedger(rig.store)
+                with eh.permitting():
+                    rig.runner = runner.Runner(rig.store, rig.ledger, rig.clock, tr.POL, owner=owner, dev=rig.dev, api=rig.api,
+                                               sandbox=rig.sandbox, reviewer=rig.reviewer, remote=rig.remote, checks=rig.checks,
+                                               gate_app=tr.APP, poster=rig.poster)
+        pg = PgRig(d.name)
+        self.addCleanup(pg.store.close)
+        pg.start()
+        self.assertEqual(len(pg.poster.posts), 1)
+        self.assertEqual(pg.store.job(tr.JOB)["state"], "DONE")
+        json.dumps(pg.store.spend())
+        self.assertIsNotNone(pg.store.job(tr.JOB)["report"])
+        self.assertTrue(all(type(v) is int for v in (pg.store.spend()["total_cents"], pg.store.job(tr.JOB)["budget"])))
+
+    def hostile_default(self):
+        c = pl.Connection(_SERVER)
+        c.run(f"alter database {self.db} set default_transaction_isolation = 'repeatable read';", expect_rows=False)
+        c.close()
+
+    def test_every_store_transaction_is_read_committed_even_when_the_session_default_is_repeatable_read(self):
+        self.hostile_default()
+        raw = self.connect()
+        self.assertEqual(raw.run("show default_transaction_isolation;"), "repeatable read")      # the hostile default is real here
+        s = self.store()
+        with s._tx() as db:
+            self.assertEqual(db.execute("select current_setting('transaction_isolation') as v").fetchone()["v"], "read committed")
+        self.assertEqual(pgstore.read_provenance(self.connect)["counts"]["jobs"], 0)
+
+    def test_disjoint_reservations_cannot_overspend_under_a_hostile_default_isolation(self):
+        self.hostile_default()
+        for i in range(4):                                                                      # repeated: a stale snapshot is timing dependent
+            if i:
+                PgCase.setUp(self)
+                self.hostile_default()
+            s = self.store()
+            l1 = self.claim(s, job="job-1", idem="k1", owner="a")
+            l2 = self.claim(s, job="job-2", idem="k2", owner="b", now=1001)
+            outs = self.race([{"op": "attempt", "job": "job-1", "owner": "a", "epoch": l1.epoch, "now": 1002, "key": "1", "cents": 100},
+                              {"op": "attempt", "job": "job-2", "owner": "b", "epoch": l2.epoch, "now": 1002, "key": "2", "cents": 100}])
+            self.assertEqual(sorted("ok" in o for o in outs), [False, True], (i, outs))
+            self.assertEqual(s.spend()["total_cents"], 100)
+
+    def test_a_connection_that_is_not_autocommit_or_not_clean_is_refused(self):
+        class NoAuto:
+            autocommit = False
+            closed = False
+
+            def close(self):
+                self.closed = True
+        na = NoAuto()
+        with self.assertRaises(AdapterDenied) as cm:
+            pgstore.PgStore(lambda: na, LIM)
+        self.assertEqual((cm.exception.code, na.closed), ("STORE_CONNECTION_NOT_AUTOCOMMIT", True))
+        dirty = self.connect()
+        dirty.run("begin isolation level repeatable read; select txid_current();", expect_rows=False)
+        with self.assertRaises(AdapterDenied) as cm:
+            pgstore.PgStore(lambda: dirty, LIM)
+        self.assertIn(cm.exception.code, ("STORE_CONNECTION_NOT_CLEAN", pgstore.LOST))             # PostgreSQL itself refuses BEGIN ... inside a transaction
+        with self.assertRaises(AdapterDenied):
+            pgstore._Conn(dirty).execute("select 1")
+
+    def test_a_driver_failure_or_uncertain_commit_discards_the_connection_with_no_retry_or_reuse(self):
+        s = self.store()
+        lease = self.claim(s)
+        raw = s._db._raw
+        real, seen = raw.cursor, []
+
+        def cursor():
+            c = real()
+            ex = c.execute
+
+            def execute(sql, args=()):
+                seen.append(sql.strip().lower()[:6])
+                if sql.strip().lower() == "commit":
+                    raise OSError("connection reset during commit")
+                return ex(sql, args)
+            c.execute = execute
+            return c
+        raw.cursor = cursor
+        with self.assertRaises(AdapterDenied) as cm:
+            s.attempt(lease, 1001, "develop", "1", provider="anthropic", cents=5)
+        self.assertEqual(cm.exception.code, "COMMIT_UNCERTAIN")
+        self.assertEqual(seen.count("commit"), 1)                                              # not retried
+        n = len(seen)
+        for call in (lambda: s.job("job-1"), lambda: s.spend(), lambda: s.cancel("job-1")):
+            with self.assertRaises(AdapterDenied) as cm:
+                call()
+            self.assertEqual(cm.exception.code, pgstore.LOST)
+        self.assertEqual(s.check(lease, 1002), pgstore.LOST)                                   # check() reports a stop code instead of raising
+        self.assertEqual(len(seen), n)                                                         # the dead connection is never used again
+        fresh = self.store()                                                                   # a NEW connection reads the truth; nothing assumed
+        self.assertIn(fresh.get_attempt("job-1", "develop", "1") is None, (True, False))
+
+
 class Provenance(PgCase):
     def test_digest_is_stable_across_restart_and_activity_and_differs_per_database(self):
         s = self.store()

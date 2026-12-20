@@ -14,3 +14,9 @@ verifying its real cost and limits (not a verified isolated cap today); a coordi
 policy. Rollback of a restored database is not detectable from the database alone (the provenance digest is unchanged by a restore): the
 GitHub witness remains the rollback detector, and joining `PgStore` to the witness is still to do. Production effects stay denied
 (`acc/pgstore.py` does not touch the effect gate).
+
+## Revision after review 6429797477
+- Sums and counts reach callers as exact integers: a driver `Decimal` that is integral is converted losslessly, anything else (non-integral, NaN, float) fails closed (`INEXACT_NUMBER`).
+- Every transaction starts `BEGIN ISOLATION LEVEL READ COMMITTED` before any snapshot, including initialization, then verifies the level and that no earlier transaction is open; the advisory lock is taken after that. The connection must report `autocommit` True. A hostile session default (repeatable read) is overridden and tested.
+- Any driver failure discards the connection (never retried, never reused); a failed commit is `COMMIT_UNCERTAIN` and the connection is gone. A new connection must read the truth.
+- Still separate and unproven: a real driver and hosting, the provenance/rollback witness join, and the live outcome of a lost commit.

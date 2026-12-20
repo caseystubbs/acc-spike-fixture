@@ -3,6 +3,7 @@ persistent `psql` process, so the PostgreSQL adapter can be exercised without in
 server cannot be started here, `start()` returns None and the conformance tests are reported as skipped (UNRUN), never as passed."""
 import json
 import os
+from decimal import Decimal
 import shutil
 import subprocess
 import tempfile
@@ -88,6 +89,8 @@ class Cursor:
 
 
 class Connection:
+    autocommit = True
+
     def __init__(self, sockdir, db="postgres"):
         self._p = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-h", sockdir, "-U", "postgres", "-d", db], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -118,3 +121,36 @@ class Connection:
             self._p.stdout.close()
         except Exception:  # noqa: BLE001
             self._p.kill()
+
+
+class DriverShaped:
+    """What a real driver does that the psql JSON shim does not: SUM(bigint) comes back as Decimal. Wraps a Connection."""
+    autocommit = True
+
+    def __init__(self, inner, convert=None):
+        self._i = inner
+        self._convert = convert or (lambda v: Decimal(v))
+
+    def cursor(self):
+        from decimal import Decimal  # noqa: F401
+        cur, conv = self._i.cursor(), self._convert
+
+        class C:
+            description = None
+            rowcount = -1
+            _sum = False
+
+            def execute(c, sql, args=()):
+                cur.execute(sql, args)
+                c.description, c.rowcount, c._sum = cur.description, cur.rowcount, "sum(" in sql.lower()
+                return c
+
+            def fetchall(c):
+                rows = cur.fetchall()
+                if not c._sum:
+                    return rows
+                return [tuple(conv(v) if isinstance(v, int) and not isinstance(v, bool) else v for v in r) for r in rows]
+        return C()
+
+    def close(self):
+        self._i.close()
