@@ -514,6 +514,12 @@ class Revision(WCase):
         self.assertEqual(r.start(True), "UNRESOLVED_AT_RESTART")                              # an unresolved ambiguity halts the restart
         self.assertEqual(self.code(self.claim, r, "job-2", "k2", "a", 2000), "UNRESOLVED_AT_RESTART")
 
+    def test_a_dict_or_a_truthy_value_is_not_an_attestation_and_start_has_no_evidence_path(self):
+        s = self.ws(start=False)
+        for v in ({"attested": True}, 1, "yes", object()):
+            self.assertEqual(s.start(v), "PROVENANCE_UNATTESTED")
+        self.assertEqual(self.code(self.claim, s), "NOT_STARTED")
+
     def test_an_ambiguous_write_that_a_reconcile_proves_is_settled_done_and_permits_the_next_job(self):
         s = self.ws()
         lease = self.claim(s)
