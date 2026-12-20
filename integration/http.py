@@ -43,6 +43,7 @@ class HttpGetTransport:
         if not _safe_text(token) or token != token.strip():
             raise TransportError("NO_TOKEN")
         self._token = token
+        self.real = opener is None            # only the built-in opener talks to api.github.com; an injected one is a test double
         self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
 
     def __repr__(self):
