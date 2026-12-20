@@ -16,6 +16,7 @@ Properties (all asserted by tests/test_providers.py with an injected opener; no 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import urllib.error
@@ -33,6 +34,7 @@ MAX_OUTPUT_TOKENS = 3000
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_INPUT_BYTES = 200_000
 MAX_EVENT_PAGES = 20
+MAX_UPLOAD_BYTES = 3_000_000
 # USD per million tokens for the one allowed reviewer model (spike measurement: input 2, cached input 0.10, output 10).
 PRICE_IN, PRICE_CACHED, PRICE_OUT = 2.0, 0.10, 10.0
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -205,6 +207,35 @@ class ManagedAgentsHttp:
               and all(type(e) is dict and e.get("type") in _OPEN_SEND for e in events), "BAD_EVENTS")
         return _json(self._call(self._req("POST", f"/v1/sessions/{sid}/events", {"events": events})))
 
+    def usage_cents(self, sid):
+        """Bounded actual read: the provider's own cumulative list cost for the session, whole cents. Missing or malformed
+        is an error (never zero)."""
+        u = self.get_session(sid).get("usage")
+        lc = u.get("list_cost") if type(u) is dict else None
+        _need(type(lc) is dict and lc.get("currency") == "USD" and type(lc.get("amount")) is str
+              and re.fullmatch(r"0|[1-9][0-9]{0,8}", lc["amount"]), "NO_USAGE")
+        return int(lc["amount"])
+
+    def set_budget(self, sid, cents):
+        """Change the session's hard cap (create-time budgets only; the provider requires it to exceed consumed cost)."""
+        _need(type(sid) is str and _ID.fullmatch(sid) and type(cents) is int and 0 < cents <= 1_000_000, "BAD_BUDGET")
+        body = {"budget": {"type": "limit", "max_list_cost": {"amount": str(cents), "currency": "USD"}}}
+        return _json(self._call(self._req("POST", f"/v1/sessions/{sid}", body)))
+
+    def upload(self, filename, data):
+        """Files API upload of one bounded, in-memory file. The only multipart request this module builds."""
+        _need(type(filename) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", filename), "BAD_FILENAME")
+        _need(type(data) is bytes and 0 < len(data) <= MAX_UPLOAD_BYTES, "BAD_UPLOAD")
+        boundary = "acc" + hashlib.sha256(data).hexdigest()[:32]
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        req = self._req("POST", "/v1/files", beta=False)
+        req.data = body
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        r = _json(self._call(req))
+        _need(type(r.get("id")) is str and _ID.fullmatch(r["id"]), "BAD_RESPONSE")
+        return r["id"]
+
     # creation lives outside the transport the adapter sees (acc.agent has no create method on purpose)
     def create(self, kind, body):
         path = {"environment": "/v1/environments", "agent": "/v1/agents", "session": "/v1/sessions"}.get(kind)
@@ -215,29 +246,44 @@ class ManagedAgentsHttp:
 
 
 class ManagedAgentsDeveloper:
-    """dev.start / dev.revise for the runner. The source snapshot upload is an injected callable (not implemented here):
-    `source_file_id(job_id, job) -> file id`. The session budget is the provider-side hard cap; the cost returned is that
-    cap, an upper bound, until a verified usage read exists."""
+    """dev.start / dev.revise for the runner. `source_file_id(job_id, job) -> file id` is the trusted snapshot uploader.
 
-    def __init__(self, http: ManagedAgentsHttp, source_file_id, build_specs, check_outbound):
+    Cost model: the provider enforces a hard session budget, so the runner is told the enforced cap as the cost, an upper
+    bound that can only be over-counted, never under-counted (the final request may cross the cap by one request, which the
+    provider documents). `start_cap_cents` clamps the session budget to the runner's develop reserve; each revision first
+    raises the cap by `revise_cap_cents` above what the provider reports consumed. `reconcile` reads the provider's actual
+    cumulative cost for comparison."""
+
+    def __init__(self, http: ManagedAgentsHttp, source_file_id, build_specs, check_outbound, *, start_cap_cents=60,
+                 revise_cap_cents=40):
         # build_specs / check_outbound are acc.agent's (injected: this package imports nothing from acc)
         self._h, self._src, self._specs, self._check = http, source_file_id, build_specs, check_outbound
+        _need(all(type(n) is int and 0 < n <= 100_000 for n in (start_cap_cents, revise_cap_cents)), "BAD_CAP")
+        self._start_cap, self._revise_cap = start_cap_cents, revise_cap_cents
 
     def start(self, job_id, job):
         spec = self._specs(job, job_id, self._src(job_id, job))
+        cap = min(int(job.budget_cents), self._start_cap)
+        sess = dict(spec["session"])
+        sess["budget"] = {"type": "limit", "max_list_cost": {"amount": str(cap), "currency": "USD"}}
+        events = sess.pop("initial_events")
         env = self._h.create("environment", {"name": f"acc-{job_id}", "config": spec["environment"]})
         ag = self._h.create("agent", spec["agent"])
-        sess = dict(spec["session"])
-        events = sess.pop("initial_events")
         s = self._h.create("session", {**sess, "agent": {"type": "agent", "id": ag["id"], "version": ag.get("version", 1)},
                                        "environment_id": env["id"], "async_tools": {"type": "enabled"}})
         self._h.send_events(s["id"], events)
-        return {"session_id": s["id"], "cost_cents": int(job.budget_cents)}
+        return {"session_id": s["id"], "cost_cents": cap}
+
+    def reconcile(self, session_id):
+        """Actual provider list cost so far (cents)."""
+        return self._h.usage_cents(session_id)
 
     def revise(self, session_id, findings):
         text = ("Revise the candidate. Fix only these blocking findings, then rewrite candidate.patch, manifest.json and "
                 "test-result.json:\n" + json.dumps(findings, sort_keys=True))
         ev = {"type": "user.message", "content": [{"type": "text", "text": text}]}
         self._check(ev)
+        used = self._h.usage_cents(session_id)                          # bounded actual read; failure raises -> ambiguous
+        self._h.set_budget(session_id, used + self._revise_cap)         # the provider's own cap bounds this revision
         self._h.send_events(session_id, [ev])
-        return {"revision": True, "cost_cents": None}
+        return {"revision": True, "cost_cents": self._revise_cap}

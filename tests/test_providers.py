@@ -216,14 +216,14 @@ class Developer(unittest.TestCase):
         with eh.permitting():
             dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), lambda j, job: "file_src1", agent.build_specs, agent.check_outbound)
             got = dev.start("job1", JC)
-        self.assertEqual(got, {"session_id": "sesn_1", "cost_cents": JC.budget_cents})
+        self.assertEqual(got, {"session_id": "sesn_1", "cost_cents": 60})
         urls = [(r.get_method(), r.full_url.replace("https://api.anthropic.com", "")) for r in op.reqs]
         self.assertEqual(urls, [("POST", "/v1/environments"), ("POST", "/v1/agents"), ("POST", "/v1/sessions"),
                                 ("POST", "/v1/sessions/sesn_1/events")])
         sess = json.loads(op.reqs[2].data)
         self.assertEqual(sess["agent"], {"type": "agent", "id": "agent_1", "version": 3})
         self.assertEqual(sess["environment_id"], "env_1")
-        self.assertEqual(sess["budget"]["max_list_cost"]["amount"], str(JC.budget_cents))
+        self.assertEqual(sess["budget"]["max_list_cost"]["amount"], "60")           # clamped to the runner reserve, below the job budget
         self.assertNotIn("initial_events", sess)
         self.assertEqual(json.loads(op.reqs[3].data)["events"][0]["type"], "user.message")
         ag = json.loads(op.reqs[1].data)
@@ -239,17 +239,22 @@ class Developer(unittest.TestCase):
             with self.assertRaises(ProviderError):
                 dev.start("job1", JC)
 
-    def test_revise_sends_one_guarded_message_and_reports_unknown_cost(self):
-        op = Opener(Resp({"ok": 1}))
+    def test_revise_raises_the_provider_cap_then_sends_one_guarded_message(self):
+        u = Resp({"status": "idle", "usage": {"list_cost": {"amount": "55", "currency": "USD"}}})
+        op = Opener(u, Resp({"ok": 1}), Resp({"ok": 1}))
         with eh.permitting():
             dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)
             got = dev.revise("sesn_1", [{"file": "a.py", "line": 3, "category": "correctness", "issue": "bug"}])
-        self.assertIsNone(got["cost_cents"])           # unknown cost: the runner pauses instead of assuming zero
-        self.assertEqual(op.reqs[0].full_url, "https://api.anthropic.com/v1/sessions/sesn_1/events")
+        self.assertEqual(got["cost_cents"], 40)        # the enforced increment: an upper bound, never an undercount
+        self.assertEqual([(r.get_method(), r.full_url.rsplit(".com", 1)[1]) for r in op.reqs],
+                         [("GET", "/v1/sessions/sesn_1"), ("POST", "/v1/sessions/sesn_1"), ("POST", "/v1/sessions/sesn_1/events")])
+        self.assertEqual(json.loads(op.reqs[1].data), {"budget": {"type": "limit", "max_list_cost": {"amount": "95", "currency": "USD"}}})
         with eh.permitting():
-            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=Opener()), None, agent.build_specs, agent.check_outbound)
+            op = Opener()
+            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)
             with self.assertRaises(agent.AdapterDenied):
                 dev.revise("sesn_1", [{"issue": "use key " + "sk-an" + "t-" + "a" * 20}])
+            self.assertEqual(op.reqs, [])               # refused before any request
 
     def test_no_environment_access_in_the_module(self):
         import pathlib
