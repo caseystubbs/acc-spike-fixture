@@ -164,6 +164,119 @@ class Durable(unittest.TestCase):
         d = self.coord()
         self.assertEqual(d.start(), "OPERATOR_TWICE")
 
+    def clear_flag(self):
+        sq = sqlite3.connect(self.path)
+        sq.execute("DELETE FROM halt")
+        sq.commit()
+        sq.close()
+
+    def test_a_deleted_flag_in_the_same_open_session_never_lets_work_run(self):
+        self.live[:] = [ta.auth(1)]
+        c = self.coord()
+        c.start()
+        t = c.begin("reservation", JOB, "k0", 10)                  # a witnessed token obtained before the halt
+        with self.assertRaises(p.Halted):
+            c.halt("STOP")
+        self.clear_flag()
+        ran = []
+        with self.assertRaises(p.Halted) as cm:
+            c.begin("reservation", JOB, "k1", 10)
+        self.assertEqual(cm.exception.code, "DURABLE_HALT_RECORDED")
+        self.clear_flag()
+        with self.assertRaises(p.Halted):
+            c.execute(t, lambda: ran.append(1))                    # the pre-halt token cannot execute either
+        self.assertEqual(ran, [])
+        self.clear_flag()
+        with self.assertRaises(p.Halted):
+            w = c.worker()
+            self.cs.append(w)
+            w.begin("reservation", JOB, "k2", 10)                  # nor a worker of the same run
+
+    def test_a_halt_row_that_was_never_witnessed_or_is_ambiguous_still_denies_with_the_flag_cleared(self):
+        self.live[:] = [ta.auth(1)]
+        c = self.coord()
+        c.start()
+        attempts = []
+
+        def down(gen, digest):
+            attempts.append(gen)
+            raise p.WitnessUnavailable("down")
+        self.w.append = down
+        with self.assertRaises(p.Halted):
+            c.halt("STOP")
+        self.assertEqual(attempts, [1])                            # one attempt, no retry
+        self.assertEqual([r[7] for r in self.halts()], ["PENDING_WITNESS"])
+        self.clear_flag()
+        with self.assertRaises(p.Halted):
+            c.begin("reservation", JOB, "k1", 10)
+        self.assertEqual(attempts, [1])
+        sq = sqlite3.connect(self.path)
+        sq.execute("UPDATE entries SET state='AMBIGUOUS' WHERE kind='halt'")
+        sq.commit()
+        sq.close()
+        self.clear_flag()
+        with self.assertRaises(p.Halted):
+            c.begin("reservation", JOB, "k1", 10)
+
+    def test_effect_denial_latches_flag_and_row_before_any_other_worker_can_proceed(self):
+        self.live[:] = [ta.auth(1)]
+        c = self.coord()
+        c.start()
+        t = c.begin("reservation", JOB, "k1", 10)
+        self.live[:] = [ta.auth(1), ta.cm(2, 'REVOKE-V1 {"job": "job1"}')]
+        other = c.worker()
+        self.cs.append(other)
+        seen, real = [], self.w.append
+
+        def append(gen, digest):                                   # runs after the latch committed, before the halt row is witnessed
+            if not self.halts():
+                return real(gen, digest)                           # the ordinary effect-start witness
+            self.live[:] = [ta.auth(1)]                            # the revocation is deleted in the gap
+            self.clear_flag()                                      # and even the flag is deleted
+            for fn in (lambda: other.begin("reservation", JOB, "k2", 10), lambda: other.execute(t, lambda: seen.append("ran"))):
+                try:
+                    fn()
+                    seen.append("PROGRESSED")
+                except p.Halted:
+                    seen.append("halted")
+            return real(gen, digest)
+        self.w.append = append
+        ran = []
+        with self.assertRaises(p.Halted) as cm:
+            c.execute(t, lambda: ran.append(1))
+        self.assertEqual((cm.exception.code, ran, seen), ("AUTHORITY_REVOKED", [], ["halted", "halted"]))
+        self.assertEqual([r[7] for r in self.halts()], ["DONE"])
+
+    def test_effect_denial_with_an_unavailable_witness_stays_halted_without_a_retry(self):
+        self.live[:] = [ta.auth(1)]
+        c = self.coord()
+        c.start()
+        t = c.begin("reservation", JOB, "k1", 10)
+        self.live[:] = []
+        calls, real = [], self.w.append
+
+        def down(gen, digest):
+            calls.append(gen)
+            raise p.WitnessUnavailable("down")
+        self.w.append = down
+        with self.assertRaises(p.Halted):
+            c.execute(t, lambda: calls.append("effect"))
+        n = len(calls)
+        self.w.append = real
+        self.live[:] = [ta.auth(1)]
+        with self.assertRaises(p.Halted):
+            c.begin("reservation", JOB, "k2", 10)
+        self.assertEqual(len(calls), n)
+        self.assertNotIn("effect", calls)
+
+    def test_begin_before_start_is_not_started_and_records_nothing(self):
+        self.live[:] = [ta.cm(2, "HALT-V1 {}")]
+        c = self.coord()
+        with self.assertRaises(p.Halted) as cm:
+            c.begin("reservation", JOB, "k1", 10)
+        self.assertEqual(cm.exception.code, "NOT_STARTED")
+        self.assertEqual(self.halts(), [])
+
 
 class AdvancedHeadPreflight(unittest.TestCase):
     def setUp(self):
@@ -221,6 +334,25 @@ class AdvancedHeadPreflight(unittest.TestCase):
         self.assertEqual(preflight.check_witness_branch(self.hub, cfg, []).status, "UNSET")
         import inspect
         self.assertIn("ledger_rows", inspect.signature(preflight.run).parameters)
+
+    def test_a_matched_but_halted_or_unresolved_ledger_is_consistent_but_not_execution_ready(self):
+        t = self.c.begin("reservation", "job1", "k1", 10)
+        self.c.execute(t, lambda: None)
+        rows = p.read_ledger_rows(self.path)
+        ready = preflight.check_ledger_ready(rows)
+        self.assertEqual(ready.status, "OK")
+        self.assertEqual(preflight.check_ledger_ready(None).status, "UNSET")
+        with self.assertRaises(p.Halted):
+            self.c.halt("STOP")
+        halted = p.read_ledger_rows(self.path)
+        self.assertEqual(self.chk(halted).status, "OK")                          # the chain is consistent ...
+        self.assertEqual(preflight.check_ledger_ready(halted).status, "FAIL")    # ... and not ready
+        self.assertFalse(preflight.run(self.hub, tw.SHIPPED, ledger_rows=halted)["shadow_ready"])
+        names = {c["name"]: c["status"] for c in preflight.run(self.hub, tw.SHIPPED, ledger_rows=halted)["checks"]}
+        self.assertEqual(names["ledger_ready"], "FAIL")
+        for state in ("PENDING_WITNESS", "WITNESSED", "EFFECT_STARTED", "AMBIGUOUS"):
+            rows = [r[:7] + (state,) + r[8:] if r[1] == "reservation" else r for r in rows]
+            self.assertEqual(preflight.check_ledger_ready(rows).status, "FAIL", state)
 
 
 if __name__ == "__main__":

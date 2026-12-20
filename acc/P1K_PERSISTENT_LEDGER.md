@@ -16,3 +16,8 @@ Either way the GitHub witness stays the independent rollback detector. A restore
 witness-ahead and mismatch halts, and every halt is now also a witnessed entry (see `Coordinator._durable_halt`). Required before
 choosing: Casey's decision and cost approval, a verified per-service resource and usage limit, and a negative test for the chosen
 design's restore and overlap cases. Until then live use stays blocked and the ledger stays a local mock.
+
+## Residual limits (unchanged by any choice above)
+
+- Candidate and authorization reads happen just before the effect (two full snapshots around one bounded diff read, then a second fresh authorization read). This is not atomic across GitHub and the provider: state can change after the last read.
+- Preflight "consistent chain" and "ledger_ready" are separate. Readiness denies on any halt row or unfinished entry. Where the ledger rows came from (provenance) is not proven by code and stays a prerequisite.

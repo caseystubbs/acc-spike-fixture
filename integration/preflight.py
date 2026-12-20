@@ -90,8 +90,22 @@ def check_witness_chain(gh, cfg, ledger_rows=None):
         return Check("witness_branch", "UNSET", f"verified chain of {len(entries)} generations needs the durable ledger to be accepted")
     code = protocol.check_consistency(ledger_rows, entries)
     if code is None:
-        return Check("witness_branch", "OK", f"{len(entries)} witnessed generations match the durable ledger; head {head}")
+        return Check("witness_branch", "OK", f"{len(entries)} witnessed generations match the durable ledger; head {head} "
+                                             "(a consistent chain only; execution readiness is the separate ledger_ready check)")
     return Check("witness_branch", "FAIL", "unwitnessed trailing ledger entry" if code == "BUSY" else code)
+
+
+def check_ledger_ready(ledger_rows):
+    """Execution readiness of the durable ledger, distinct from chain consistency: any halt row (any state) or any entry that is not
+    finished (pending, witnessed, started, ambiguous) denies. Where the rows came from is a separate, unproven prerequisite."""
+    if ledger_rows is None:
+        return Check("ledger_ready", "UNSET", "no durable ledger supplied")
+    if any(r[1] == "halt" for r in ledger_rows):
+        return Check("ledger_ready", "FAIL", "a durable halt is recorded; nothing resumes")
+    bad = [r[0] for r in ledger_rows if r[7] != "DONE"]
+    if bad:
+        return Check("ledger_ready", "FAIL", f"unresolved or ambiguous entries: {len(bad)}")
+    return Check("ledger_ready", "OK", f"{len(ledger_rows)} finished entries, no halt (provenance of the rows is unproven here)")
 
 
 def check_witness_branch(gh, cfg, ledger_rows=None):
@@ -181,6 +195,8 @@ def run(gh, cfg, b_install=None, c_install=None, ledger_rows=None):
               check_installation("c_witness", *c, cfg.app_c_id, config.APP_C_PERMISSIONS),
               check_witness_rulesets(gh, cfg), check_witness_branch(gh, cfg, ledger_rows), check_main_ruleset(gh),
               check_old_workflow(gh), check_receipt_source(gh, cfg)]
+    if ledger_rows is not None:
+        checks.append(check_ledger_ready(ledger_rows))
     report = {"checks": [c.__dict__ for c in checks]}
     report["shadow_ready"] = all(c.status in ("OK", "PENDING") for c in checks)
     report.update(live_status(report))

@@ -248,6 +248,10 @@ class Coordinator:
             self.db.execute("COMMIT")
             raise Halted("STALE_SESSION")
         rows = self._rows()
+        if not allow_halted and any(r[1] == "halt" for r in rows):
+            self._set_halt("DURABLE_HALT_RECORDED")            # a halt row in ANY state denies every normal transaction, even
+            self.db.execute("COMMIT")                          # with the local flag deleted while this session is open
+            raise Halted("DURABLE_HALT_RECORDED")
         code = self._check(rows)
         if code and code != "BUSY":
             self.db.execute("COMMIT")
@@ -329,23 +333,49 @@ class Coordinator:
         if moved != 1:  # the entry was fenced or changed while the witness was being written
             raise Halted("MARK_FAILED")
 
-    def _durable_halt(self, code, job="-"):
-        """Record a halt as a WITNESSED ledger entry first (so a deleted comment, a cleared halt flag or a rebuilt ledger cannot
-        undo it), then the sticky local halt. The witness is best effort: if it is unavailable the local halt still applies.
-        There is no un-halt and no replay: start() re-derives the halt from any halt entry in the ledger."""
+    def _latch_halt(self, code, job):
+        """Inside an OPEN write transaction: set the sticky flag and append the halt ledger row together, so no other worker can
+        progress between them. Returns the token to witness after the caller commits (None if that halt is already recorded)."""
+        self._set_halt(code)
+        key = f"halt:{code}"
+        if self.db.execute("SELECT 1 FROM entries WHERE kind='halt' AND key=?", (key,)).fetchone():
+            return None
+        rows = self._rows()
+        gen = len(rows) + 1
+        prev = rows[-1][6] if rows else GENESIS
+        digest = entry_hash(prev, gen, "halt", job, key, 0, self._session)
+        self.db.execute("INSERT INTO entries VALUES (?,?,?,?,?,?,?, 'PENDING_WITNESS', ?)",
+                        (gen, "halt", job, key, 0, prev, digest, self._session))
+        return Token(gen, digest, "halt", job, key, 0, self._session)
+
+    def _witness_halt(self, token):
+        """After the latch is committed. No retry: a witness failure leaves the (already latched) halt pending, which start() reads
+        as halted and ambiguous."""
+        if token is None:
+            return
         try:
-            token = self._create("halt", job, f"halt:{code}", 0, allow_halted=True)
             self._witness_and_mark(token, "DONE", "after_halt_")
         except (Halted, Denied, Busy, sqlite3.Error):
             pass
+
+    def _durable_halt(self, code, job="-"):
+        """Latch the sticky flag and a halt ledger row in ONE transaction, then witness it. A deleted comment, a cleared flag or a
+        rebuilt ledger cannot undo it; there is no un-halt and no replay."""
         self.db.execute("BEGIN IMMEDIATE")
-        self._set_halt(code)
-        self.db.execute("COMMIT")
+        try:
+            token = self._latch_halt(code, job)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self._abort()
+            raise
+        self._witness_halt(token)
 
     def halt(self, code, job="-"):
         """Operator or supervisor halt, durably recorded. There is deliberately no method that clears a halt."""
         if not isinstance(code, str) or not code.isidentifier() or not isinstance(job, str) or not job or "|" in job:
             raise Denied("BAD_ARGUMENTS")
+        if self._session is None:
+            raise Halted("NOT_STARTED")
         self._durable_halt("OPERATOR_" + code, job)
         raise Halted("OPERATOR_" + code)
 
@@ -354,7 +384,9 @@ class Coordinator:
             raise Denied("BAD_ARGUMENTS")
         if not job or not key or "|" in job or "|" in key or key.startswith("start:"):
             raise Denied("BAD_ARGUMENTS")
-        if self._session is not None and self._halted():
+        if self._session is None:
+            raise Halted("NOT_STARTED")
+        if self._halted():
             raise Halted(self._halted())                       # a sticky halt wins over any authority answer
         code = self._authority_code(job)
         if code:
@@ -411,8 +443,9 @@ class Coordinator:
                 raise Halted("TOKEN_OR_START_RECORD_MISMATCH")
             code = self._authority_code(token.job)         # live, immediately before the effect can start
             if code:
-                self.db.execute("ROLLBACK")
-                self._durable_halt("AUTHORITY_" + code, token.job)
+                htoken = self._latch_halt("AUTHORITY_" + code, token.job)    # flag and halt row latched BEFORE the lock is released
+                self.db.execute("COMMIT")
+                self._witness_halt(htoken)
                 raise Halted("AUTHORITY_" + code)
             moved = self.db.execute("UPDATE entries SET state='EFFECT_STARTED' WHERE gen=? AND state='WITNESSED'",
                                     (token.gen,)).rowcount

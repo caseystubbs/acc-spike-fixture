@@ -14,6 +14,7 @@ R = config.REPO
 BASE, HEAD = "b" * 40, ta.HEAD
 DIFF = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
 JOB = ta.JOB
+REPO = {"full_name": R, "id": 1502138610}
 RID = 1502138610
 BIND = candidate.Binding(JOB, 12, BASE, HEAD, hashlib.sha256(DIFF).hexdigest(), RID)
 ISSUE = f"/repos/{R}/issues/6/comments?per_page=100&page=1"
@@ -23,7 +24,7 @@ def world(**over):
     gh = ti.FakeGH({
         f"/repos/{R}": {"full_name": R, "id": RID, "default_branch": "main"},
         f"/repos/{R}/pulls/12": {"number": 12, "state": "open", "draft": False, "merged": False,
-                                 "base": {"ref": "main", "sha": BASE}, "head": {"sha": HEAD, "repo": {"full_name": R}}},
+                                 "base": {"ref": "main", "sha": BASE, "repo": REPO}, "head": {"sha": HEAD, "repo": REPO}},
         f"/repos/{R}/git/ref/heads/main": {"object": {"sha": BASE}},
         ISSUE: [ta.auth(1)]},
         {(f"/repos/{R}/pulls/12", "application/vnd.github.diff"): DIFF})
@@ -48,14 +49,16 @@ class Revalidate(unittest.TestCase):
             "CANDIDATE_NOT_OPEN": [(f"/repos/{R}/pulls/12", dict(pr, state="closed")), (f"/repos/{R}/pulls/12", dict(pr, draft=True)),
                                    (f"/repos/{R}/pulls/12", dict(pr, merged=True)), (f"/repos/{R}/pulls/12", dict(pr, number=13)),
                                    (f"/repos/{R}/pulls/12", {k: v for k, v in pr.items() if k != "draft"})],
-            "CANDIDATE_FORK": [(f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD, "repo": {"full_name": "evil/fork"}})),
+            "CANDIDATE_FORK": [(f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD, "repo": {"full_name": "evil/fork", "id": 5}})),
                                (f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD, "repo": None})),
-                               (f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD}))],
-            "CANDIDATE_BASE_MISMATCH": [(f"/repos/{R}/pulls/12", dict(pr, base={"ref": "main", "sha": "c" * 40})),
-                                        (f"/repos/{R}/pulls/12", dict(pr, base={"ref": "dev", "sha": BASE})),
+                               (f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD})),
+                               (f"/repos/{R}/pulls/12", dict(pr, head={"sha": HEAD, "repo": {"full_name": R, "id": 5}})),   # same name, other id
+                               (f"/repos/{R}/pulls/12", dict(pr, base={"ref": "main", "sha": BASE, "repo": {"full_name": R, "id": True}}))],
+            "CANDIDATE_BASE_MISMATCH": [(f"/repos/{R}/pulls/12", dict(pr, base={"ref": "main", "sha": "c" * 40, "repo": REPO})),
+                                        (f"/repos/{R}/pulls/12", dict(pr, base={"ref": "dev", "sha": BASE, "repo": REPO})),
                                         (f"/repos/{R}/git/ref/heads/main", {"object": {"sha": "c" * 40}}),   # main moved on
                                         (f"/repos/{R}/git/ref/heads/main", None)],
-            "CANDIDATE_HEAD_MISMATCH": [(f"/repos/{R}/pulls/12", dict(pr, head={"sha": "d" * 40, "repo": {"full_name": R}}))],
+            "CANDIDATE_HEAD_MISMATCH": [(f"/repos/{R}/pulls/12", dict(pr, head={"sha": "d" * 40, "repo": REPO}))],
         }
         for code, variants in cases.items():
             for path, value in variants:
@@ -69,17 +72,28 @@ class Revalidate(unittest.TestCase):
             gh.raws[(d, "application/vnd.github.diff")] = raw
             self.assertEqual(candidate.revalidate(gh, BIND), code)
 
-    def test_head_that_moves_while_the_diff_is_read_denies(self):
-        gh = world()
-        real, seen = gh.raw, []
+    def test_any_change_while_the_diff_is_read_denies(self):
+        pr = lambda **kw: dict(world().routes[f"/repos/{R}/pulls/12"], **kw)
+        changes = {
+            "head moved": (f"/repos/{R}/pulls/12", pr(head={"sha": "d" * 40, "repo": REPO}), "CANDIDATE_HEAD_MISMATCH"),
+            "closed with the same shas": (f"/repos/{R}/pulls/12", pr(state="closed"), "CANDIDATE_NOT_OPEN"),
+            "became draft": (f"/repos/{R}/pulls/12", pr(draft=True), "CANDIDATE_NOT_OPEN"),
+            "merged": (f"/repos/{R}/pulls/12", pr(merged=True, state="closed"), "CANDIDATE_NOT_OPEN"),
+            "head repo swapped": (f"/repos/{R}/pulls/12", pr(head={"sha": HEAD, "repo": {"full_name": "e/f", "id": 5}}), "CANDIDATE_FORK"),
+            "main advanced": (f"/repos/{R}/git/ref/heads/main", {"object": {"sha": "c" * 40}}, "CANDIDATE_BASE_MISMATCH"),
+            "main unreadable": (f"/repos/{R}/git/ref/heads/main", None, "CANDIDATE_BASE_MISMATCH"),
+            "repo changed": (f"/repos/{R}", {"full_name": R, "id": 7, "default_branch": "main"}, "CANDIDATE_REPO_MISMATCH"),
+        }
+        for name, (path, value, code) in changes.items():
+            gh = world()
+            real = gh.raw
 
-        def raw(path, accept):
-            out = real(path, accept)
-            gh.routes[f"/repos/{R}/pulls/12"] = dict(gh.routes[f"/repos/{R}/pulls/12"], head={"sha": "d" * 40, "repo": {"full_name": R}})
-            seen.append(1)
-            return out
-        gh.raw = raw
-        self.assertEqual(candidate.revalidate(gh, BIND), "CANDIDATE_HEAD_MISMATCH")
+            def raw(p_, accept, real=real, gh=gh, path=path, value=value):
+                out = real(p_, accept)
+                gh.routes[path] = value
+                return out
+            gh.raw = raw
+            self.assertEqual(candidate.revalidate(gh, BIND), code, name)
 
     def test_a_read_that_raises_denies_and_binding_is_validated(self):
         gh = world()
@@ -112,7 +126,7 @@ class ComposedAuthority(unittest.TestCase):
 
     def test_head_change_or_revocation_between_reservation_and_effect_halts_with_no_effect(self):
         for change, code in ((lambda gh: gh.routes.update({f"/repos/{R}/pulls/12": dict(
-                gh.routes[f"/repos/{R}/pulls/12"], head={"sha": "d" * 40, "repo": {"full_name": R}})}), "AUTHORITY_CANDIDATE_HEAD_MISMATCH"),
+                gh.routes[f"/repos/{R}/pulls/12"], head={"sha": "d" * 40, "repo": REPO})}), "AUTHORITY_CANDIDATE_HEAD_MISMATCH"),
                              (lambda gh: gh.routes.update({f"/repos/{R}/git/ref/heads/main": {"object": {"sha": "c" * 40}}}),
                               "AUTHORITY_CANDIDATE_BASE_MISMATCH"),
                              (lambda gh: gh.raws.update({(f"/repos/{R}/pulls/12", "application/vnd.github.diff"): DIFF + b"+"}),
@@ -130,6 +144,30 @@ class ComposedAuthority(unittest.TestCase):
                 c.execute(t, lambda: ran.append(1))
             self.assertEqual((cm.exception.code, ran), (code, []))
             c.close()
+
+    def test_authority_that_changes_while_the_candidate_is_read_denies(self):
+        for name, change, code in (
+                ("revoked", lambda gh: gh.routes[ISSUE].append(ta.cm(2, 'REVOKE-V1 {"job": "job1"}')), "REVOKED"),
+                ("halted", lambda gh: gh.routes[ISSUE].append(ta.cm(2, "HALT-V1 {}")), "HALTED"),
+                ("deleted", lambda gh: gh.routes.update({ISSUE: []}), "NOT_AUTHORIZED")):
+            gh = world()
+            real = gh.raw
+
+            def raw(p_, accept, real=real, gh=gh, change=change):
+                out = real(p_, accept)
+                change(gh)
+                return out
+            gh.raw = raw
+            self.assertEqual(self.authority(gh)(JOB), code, name)
+        gh = world()                                              # the authorization expires while the candidate is read
+        t = [ta.NOW]
+        real = gh.raw
+
+        def raw(p_, accept):
+            t[0] = ta.NOW + 10_000
+            return real(p_, accept)
+        gh.raw = raw
+        self.assertEqual(candidate.make_effect_authority(gh, BIND, lambda: t[0])(JOB), "EXPIRED")
 
 
 if __name__ == "__main__":
