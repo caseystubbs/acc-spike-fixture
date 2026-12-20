@@ -25,6 +25,15 @@ claim, reservation and attempt rows.
   AMBIGUOUS). A refused final transition settles its admission as DENIED_BEFORE_EFFECT. An unproven one stays unresolved: it halts
   the store at the next start and is never replayed.
 
+## Revision 2 (review 6429898006)
+- **Impossibility, documented.** If a cancel or halt is written while the witness is failing, the witness never learns of it. A
+  restore of the pre-cancel database then looks identical to the live one (same rows, same witness head), so no code here can
+  detect it. `start()` therefore denies by default (`PROVENANCE_UNATTESTED`, store not started, nothing written) unless the caller
+  passes `provenance_attested=True`. That is an independent operator statement, backed by recovery or quarantine evidence, that this
+  database was not restored. The code only requires it; it cannot verify it. This is an external prerequisite before any live use.
+- **AMBIGUOUS is unresolved.** Only DONE is settled. Restart halts on any AMBIGUOUS or EFFECT_STARTED entry
+  (`UNRESOLVED_AT_RESTART`). An ambiguous write that a reconcile actually proves (WRITTEN with proof) is settled DONE.
+
 ## Fail closed
 Witness unavailable / rejected / read-back mismatch, ambiguous commit, crash between attempt and start,
 restored older database with identical provenance (`WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK`), tampered row

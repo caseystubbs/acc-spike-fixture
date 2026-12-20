@@ -61,7 +61,7 @@ class WCase(PgCase):
         s = pgwitness.WitnessedPgStore(connect or self.connect, LIM, w or self.w)
         self.addCleanup(s.close)
         if start:
-            self.assertIsNone(s.start())
+            self.assertIsNone(s.start(True))
         return s
 
     def rows(self):
@@ -166,7 +166,7 @@ class WitnessFaults(WCase):
             self.assertNotIn("EFFECT_STARTED", [r[7] for r in self.rows()], (i, kw))
             r = pgwitness.WitnessedPgStore(self.connect, LIM, wp.LocalWitness(self.wpath))
             self.addCleanup(r.close)
-            self.assertTrue(r.start(), (i, kw))                                             # a restart is still halted
+            self.assertTrue(r.start(True), (i, kw))                                             # a restart is still halted
 
     def test_a_crash_between_the_attempt_and_its_effect_start_is_unresolved_at_restart_and_never_resumed(self):
         class Crash(Exception):
@@ -182,7 +182,7 @@ class WitnessFaults(WCase):
         s.close()
         r = pgwitness.WitnessedPgStore(self.connect, LIM, wp.LocalWitness(self.wpath))
         self.addCleanup(r.close)
-        self.assertEqual(r.start(), "UNRESOLVED_AT_RESTART")
+        self.assertEqual(r.start(True), "UNRESOLVED_AT_RESTART")
         self.assertEqual(self.code(r.attempt, lease, 1002, "develop", "1", provider="anthropic", cents=5), "UNRESOLVED_AT_RESTART")
         self.assertNotIn("EFFECT_STARTED", [x[7] for x in self.rows()])
 
@@ -221,7 +221,7 @@ class WitnessFaults(WCase):
             self.assertEqual(self.code(s.attempt, lease, 1002, "develop", "2", provider="anthropic", cents=5), pgstore.LOST)
             self.assertEqual(len(self.w.read_all()), 1)                                      # nothing was appended for the uncertain commit
             r = self.ws(start=False)
-            halt = r.start()
+            halt = r.start(True)
             self.assertEqual(halt, "UNRESOLVED_AT_RESTART" if applied else None)
             if applied:
                 self.assertEqual(self.code(r.attempt, lease, 1003, "develop", "1", provider="anthropic", cents=5), "UNRESOLVED_AT_RESTART")
@@ -247,7 +247,7 @@ class RollbackAndHalt(WCase):
         older = self.copy_db()                                                              # the "backup"
         s = pgwitness.WitnessedPgStore(self.connect, LIM, wp.LocalWitness(self.wpath))
         self.addCleanup(s.close)
-        self.assertIsNone(s.start())
+        self.assertIsNone(s.start(True))
         s.attempt(lease, 1003, "develop", "2", provider="anthropic", cents=10)
         s.finish_attempt(lease, 1004, "develop", "2", result={}, actual_cents=10)
         n = len(self.w.read_all())
@@ -256,7 +256,7 @@ class RollbackAndHalt(WCase):
         self.assertEqual(d_now, d_old)                                                      # the provenance digest cannot tell them apart
         r = pgwitness.WitnessedPgStore(lambda: pl.Connection(pl.shared(), older), LIM, wp.LocalWitness(self.wpath))
         self.addCleanup(r.close)
-        self.assertEqual(r.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
+        self.assertEqual(r.start(True), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
         ran = []
         with self.assertRaises(AdapterDenied) as cm:
             r.attempt(lease, 1005, "develop", "2", provider="anthropic", cents=10)           # replaying the lost attempt is denied
@@ -285,7 +285,7 @@ class RollbackAndHalt(WCase):
         self.assertEqual(self.code(s.attempt, lease, 1001, "develop", "1", provider="anthropic", cents=5), "DURABLE_HALT_RECORDED")
         r = pgwitness.WitnessedPgStore(lambda: pl.Connection(pl.shared(), before), LIM, wp.LocalWitness(self.wpath))
         self.addCleanup(r.close)
-        self.assertEqual(r.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")                  # a restore from before the halt cannot hide it
+        self.assertEqual(r.start(True), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")                  # a restore from before the halt cannot hide it
 
 
 class LedgerAndRunner(WCase):
@@ -393,7 +393,7 @@ class Revision(WCase):
             self.assertEqual(self.rows()[-1][1], {"cancel": "cancel", "takeover": "acquire", "unknown_cost": "settle"}[what])
             self.assertIsNone(self.consistent())
             r = self.restored(snap)                                                          # the older database, the newer witness
-            self.assertEqual(r.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", what)
+            self.assertEqual(r.start(True), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", what)
             ran = []
             with self.assertRaises(AdapterDenied):
                 r.attempt(lease, 1003, "develop", "2", provider="anthropic", cents=5)
@@ -410,7 +410,7 @@ class Revision(WCase):
         self.assertEqual(self.code(s.attempt, lease, 1001, "develop", "1", provider="anthropic", cents=5), "WITNESS_UNAVAILABLE")
         s.cancel("job-1")                                                                     # repeating it is still fine
         r = self.ws(wp.LocalWitness(self.wpath), start=False)
-        self.assertIsNotNone(r.start())                                                       # the restart halts: unresolved entry, no replay
+        self.assertIsNotNone(r.start(True))                                                       # the restart halts: unresolved entry, no replay
         self.assertEqual(self.code(r.attempt, lease, 1002, "develop", "2", provider="anthropic", cents=5), "WITNESS_UNAVAILABLE")
 
     def test_a_halt_injected_after_the_admission_and_before_the_final_transition_denies_the_effect(self):
@@ -494,7 +494,7 @@ class Revision(WCase):
         s.finish_job(lease, 1002, "DONE", {})
         s.close()
         r = self.ws(start=False)
-        self.assertEqual(r.start(), "UNRESOLVED_AT_RESTART")
+        self.assertEqual(r.start(True), "UNRESOLVED_AT_RESTART")
         self.assertEqual(self.code(self.claim, r, "job-2", "k2", "a", 2000), "UNRESOLVED_AT_RESTART")
         self.assertEqual([x[7] for x in self.rows() if x[3].endswith("check:set:auth-1")], ["AMBIGUOUS"])
 
@@ -509,6 +509,42 @@ class Revision(WCase):
         led.set("auth-1", "AMBIGUOUS")
         self.assertEqual(s.get_attempt("job-1", "write", "consume:auth-1")["state"], "AMBIGUOUS")
         self.assertEqual([x[7] for x in self.rows() if x[3].endswith("write:consume:auth-1")], ["AMBIGUOUS"])
+        s.close()
+        r = self.ws(start=False)
+        self.assertEqual(r.start(True), "UNRESOLVED_AT_RESTART")                              # an unresolved ambiguity halts the restart
+        self.assertEqual(self.code(self.claim, r, "job-2", "k2", "a", 2000), "UNRESOLVED_AT_RESTART")
+
+    def test_an_ambiguous_write_that_a_reconcile_proves_is_settled_done_and_permits_the_next_job(self):
+        s = self.ws()
+        lease = self.claim(s)
+        led = pgwitness.WitnessedLedger(s)
+        led.bind(lease, Clk())
+        auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+        led.issue(auth)
+        led.consume(auth, 1001)
+        led.set("auth-1", "AMBIGUOUS")
+        led.set("auth-1", "WRITING", reconciles=1)
+        led.set("auth-1", "WRITTEN", proof_sha256="a" * 64)
+        s.finish_job(lease, 1002, "DONE", {})
+        self.assertEqual({x[7] for x in self.rows()}, {"DONE"})
+        s.close()
+        r = self.ws()
+        self.claim(r, job="job-2", idem="k2", now=2000)
+
+    def test_a_restore_that_loses_a_cancel_written_while_the_witness_failed_cannot_be_detected_so_start_requires_attestation(self):
+        s = self.ws()
+        lease = self.claim(s)
+        snap = self.snapshot(s)                                                               # before the cancel, witness head = claim
+        w = Flaky(self.wpath, fail={("append", 1): wp.WitnessUnavailable()})                  # the cancel entry is this store's first append
+        s = self.ws(w)
+        s.cancel("job-1")                                                                     # durable stop, latched, witness never got it
+        self.assertEqual(len(self.w.read_all()), 1)
+        r = self.restored(snap)                                                               # the witness is back, the database is pre-cancel
+        self.assertEqual(r.start(True), None)                                                 # IMPOSSIBLE to tell: identical states, so an attested start passes
+        r2 = self.restored(snap)
+        self.assertEqual(r2.start(), "PROVENANCE_UNATTESTED")                                 # the default denies: evidence is required
+        self.assertEqual(self.code(r2.attempt, lease, 1003, "develop", "1", provider="anthropic", cents=5), "NOT_STARTED")
+        self.assertEqual(self.code(r2.claim, "job-9", "k9", "a", 2000, contract_sha256=H, timeout_seconds=600, budget_cents=10), "NOT_STARTED")
 
 
 class TwoProcessWitnessed(WCase):

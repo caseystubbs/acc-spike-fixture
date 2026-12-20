@@ -26,7 +26,7 @@ create table if not exists whalt(id bigint primary key check(id=1), code text no
 INTEGRITY = frozenset({"WITNESS_UNAVAILABLE", "WITNESS_REJECTED", "WITNESS_READBACK_MISMATCH", "CHAIN_BROKEN",
                        "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", "WITNESS_MISMATCH", "LEDGER_UNWITNESSED", "TOKEN_MISMATCH",
                        "MARK_FAILED", "TOKEN_OR_START_RECORD_MISMATCH"})
-OPEN = ("DONE", "AMBIGUOUS")
+OPEN = ("DONE",)            # only an actually reconciled terminal outcome is settled; AMBIGUOUS is unresolved and halts a restart
 
 
 @dataclass(frozen=True)
@@ -140,9 +140,15 @@ class WitnessedPgStore(pgstore.PgStore):
 
     # -- restart, halt ---------------------------------------------------------------------------------------------------
 
-    def start(self):
-        """Mandatory before any claim or attempt. Verifies the database against the witness; every unresolved entry becomes
+    def start(self, provenance_attested=False):
+        """Mandatory before any claim or attempt. Two databases that are identical cannot show that an unwitnessed stop (a cancel or
+        halt written while the witness was failing) was lost by a restore, so nothing here can prove the database is the live one.
+        Without `provenance_attested=True`, an independent statement by the operator process that this database was not restored or
+        has been verified against recovery evidence, the store stays NOT started and denies everything (PROVENANCE_UNATTESTED).
+        The attestation is a prerequisite this code only requires; it cannot verify it. Verifies the database against the witness; every unresolved entry becomes
         AMBIGUOUS and the store halts (a restart never resumes or replays); a recorded halt is re-derived."""
+        if provenance_attested is not True:
+            return "PROVENANCE_UNATTESTED"                      # not started, nothing written: the caller may start again with evidence
         with pgstore.PgStore._tx(self) as db:
             rows = self._rows(db)
             try:

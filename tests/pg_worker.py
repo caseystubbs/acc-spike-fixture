@@ -18,7 +18,7 @@ def main(sock, db, op, gate):
         from acc import pgwitness
         from witness import protocol as wp
         s = pgwitness.WitnessedPgStore(lambda: pl.Connection(sock, db), LIM, wp.LocalWitness(os.environ["ACC_TEST_WITNESS"]))
-        s.start()
+        s.start(True)
     else:
         s = pgstore.PgStore(lambda: pl.Connection(sock, db), LIM)
     while not os.path.exists(gate):
