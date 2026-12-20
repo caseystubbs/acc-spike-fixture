@@ -154,3 +154,17 @@ class DriverShaped:
 
     def close(self):
         self._i.close()
+
+
+_SHARED = []
+
+
+def shared():
+    """One disposable server per test process, started on first use and stopped at exit; None if it cannot be started (tests skip)."""
+    import atexit
+    if not _SHARED:
+        d = start()
+        _SHARED.append(d)
+        if d:
+            atexit.register(stop, d)
+    return _SHARED[0]
