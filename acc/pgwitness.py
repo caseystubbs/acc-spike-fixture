@@ -45,6 +45,7 @@ class WitnessedPgStore(pgstore.PgStore):
         if getattr(witness, "MOCK", False) is not True:
             raise AdapterDenied("REAL_WITNESS_NOT_ENABLED")        # only the local mock transport is accepted in this change
         self._w, self._wready, self._after, self._gated, self._started, self._pending = witness, False, None, False, False, None
+        self._verify = None
         super().__init__(connect, limits)
         try:
             with self._tx() as db:
@@ -61,18 +62,20 @@ class WitnessedPgStore(pgstore.PgStore):
         with super()._tx() as db:
             if self._wready and self._gated:
                 self._gate(db)                                   # integrity first, under the writer lock
+                if self._verify is not None:
+                    self._verify(db)                             # and the exact admission, in the SAME transaction as the transition
             yield db
             if self._after is not None:
                 after, self._after = self._after, None
                 after(db)                                        # same transaction, before the commit
 
     @contextmanager
-    def _gating(self, after=None, gated=True):
-        self._gated, self._after, self._pending = gated, after, None
+    def _gating(self, after=None, gated=True, verify=None):
+        self._gated, self._after, self._pending, self._verify = gated, after, None, verify
         try:
             yield
         finally:
-            self._gated, self._after = False, None
+            self._gated, self._after, self._verify = False, None, None
 
     @staticmethod
     def _rows(db):
@@ -213,40 +216,196 @@ class WitnessedPgStore(pgstore.PgStore):
                 moved = db.execute("update wlog set state='EFFECT_STARTED' where gen=? and state='WITNESSED'", (tok.gen,)).rowcount
                 _need(moved == 1, "TOKEN_OR_START_RECORD_MISMATCH")
 
-    def _after_attempt(self, lease, kind, key, state):
-        akey = f"{lease.job_id}:{kind}:{key}"
-        return lambda db: db.execute("update wlog set state=? where kind='attempt' and key=? and state='EFFECT_STARTED'", (state, akey))
+    # -- settlement of an admission, and witnessed safety-critical records ----------------------------------------------
+
+    @staticmethod
+    def _settle_rows(db, job, kind, key, state, outcome):
+        """In the caller's transaction: close the zero-cost or paid attempt and its witness-log row with the PROVEN outcome.
+        Never assumes success: a caller that cannot prove the outcome passes AMBIGUOUS."""
+        akey = f"{job}:{kind}:{key}"
+        if state == "DONE":
+            open_ = "('STARTED','AMBIGUOUS')" if outcome in ("WRITTEN", "PUBLISHED") else "('STARTED')"   # a reconcile may prove it
+            db.execute("update attempts set state='DONE', result=?, actual=0, counted=reserved where job_id=? and kind=? and akey=? "
+                       f"and state in {open_} and provider='none'", ('"%s"' % outcome, job, kind, key))
+            db.execute(f"update wlog set state='DONE' where kind='attempt' and key=? and state in {open_.replace('STARTED', 'EFFECT_STARTED')}", (akey,))
+            return
+        db.execute("update attempts set state='AMBIGUOUS' where job_id=? and kind=? and akey=? and state='STARTED' and provider='none'",
+                   (job, kind, key))
+        db.execute("update wlog set state=? where kind='attempt' and key=? and state='EFFECT_STARTED'", (state, akey))
+
+    def _bind(self, box, kind, job, key, session):
+        """In the caller's transaction: record a safety-critical fact (cancel, takeover, unknown settlement) as the next witnessed
+        entry. If the store cannot take one (not started, halted, inconsistent, busy) the caller latches: denied until reconciled."""
+        def after(db):
+            if db.execute("select 1 from wlog where kind=? and key=?", (kind, key)).fetchone():
+                return                                                  # already bound
+            ok = self._started and not db.execute("select 1 from whalt").fetchone()
+            if ok:
+                try:
+                    w = self._w.read_all()
+                except wp.WitnessUnavailable:
+                    w = None
+                ok = wp.check_consistency(self._rows(db), w) is None
+            if ok:
+                self._pend(db, kind, job, key, 0, session)
+                box.append(self._pending)
+            else:
+                box.append(None)
+        return after
+
+    def _bound(self, box, code):
+        """After the commit. The durable fact stays in force whatever happens here (STOP is never refused)."""
+        if not box:
+            return
+        if box[0] is None:
+            self._latch(code)
+            return
+        try:
+            self._witness_it(box[0], "DONE")
+        except AdapterDenied:
+            pass                                                        # _witness_it latched: further admission is denied
 
     def finish_attempt(self, lease, now, kind, key, *, result, actual_cents):
-        with self._gating(self._after_attempt(lease, kind, key, "DONE"), gated=False):   # a started effect must still be recorded
-            return super().finish_attempt(lease, now, kind, key, result=result, actual_cents=actual_cents)
+        box = []
+        bind = self._bind(box, "settle", lease.job_id, f"settle:{lease.job_id}:{kind}:{key}", f"{lease.owner}:{lease.epoch}")
+        akey = f"{lease.job_id}:{kind}:{key}"
+
+        def after(db):
+            db.execute("update wlog set state='DONE' where kind='attempt' and key=? and state='EFFECT_STARTED'", (akey,))
+            if db.execute("select 1 from attempts where job_id=? and kind=? and akey=? and uncertain=1", (lease.job_id, kind, key)).fetchone():
+                bind(db)                                                # unknown or over-reserve cost: the sticky halt is witnessed
+        with self._gating(after, gated=False):                          # a started effect must still be recorded
+            r = super().finish_attempt(lease, now, kind, key, result=result, actual_cents=actual_cents)
+        self._bound(box, "SETTLEMENT_UNWITNESSED")
+        return r
 
     def mark_ambiguous(self, lease, now, kind, key):
-        with self._gating(self._after_attempt(lease, kind, key, "AMBIGUOUS"), gated=False):
-            return super().mark_ambiguous(lease, now, kind, key)
+        box = []
+        bind = self._bind(box, "settle", lease.job_id, f"settle:{lease.job_id}:{kind}:{key}", f"{lease.owner}:{lease.epoch}")
+        akey = f"{lease.job_id}:{kind}:{key}"
+
+        def after(db):
+            db.execute("update wlog set state='AMBIGUOUS' where kind='attempt' and key=? and state='EFFECT_STARTED'", (akey,))
+            bind(db)
+        with self._gating(after, gated=False):
+            super().mark_ambiguous(lease, now, kind, key)
+        self._bound(box, "SETTLEMENT_UNWITNESSED")
+
+    def cancel(self, job_id):
+        """The durable stop is written first and always. It is then bound to the witness so a restore of an older database cannot
+        un-cancel the job; if that cannot be done the store latches (no further admission) but the stop stays."""
+        box = []
+        with self._gating(self._bind(box, "cancel", job_id, f"cancel:{job_id}", "-"), gated=False):
+            super().cancel(job_id)
+        self._bound(box, "CANCEL_UNWITNESSED")
 
     def acquire(self, job_id, owner, now, contract_sha256):
+        """A takeover advances the fence (a new epoch), so it is a witnessed generation too: restoring a database from before it
+        would otherwise revive the previous holder. Gated, and denied if the entry cannot be witnessed."""
+        box = []
+
         def after(db):
             db.execute("update wlog set state='AMBIGUOUS' where job=? and kind in ('attempt','start') "
                        "and state not in ('DONE','AMBIGUOUS')", (job_id,))
-        with self._gating(after, gated=False):
+            epoch = db.execute("select epoch from jobs where job_id=?", (job_id,)).fetchone()["epoch"]
+            self._pend(db, "acquire", job_id, f"acquire:{job_id}:{epoch}", 0, f"{owner}:{epoch}")
+            box.append(self._pending)
+        lease = self._guarded(self._acquire, job_id, owner, now, contract_sha256, after)
+        self._guarded(self._witness_it, box[0], "DONE")
+        return lease
+
+    def _acquire(self, job_id, owner, now, contract_sha256, after):
+        with self._gating(after):
             return super().acquire(job_id, owner, now, contract_sha256)
+
+    # -- exact admission, re-verified in the final transition ---------------------------------------------------------------
+
+    def admission_check(self, lease, kind, key):
+        """Returns the verifier the final transition runs inside its own transaction: the admission is exactly the one witnessed for
+        this job and lease, not settled, not ambiguous."""
+        akey = f"{lease.job_id}:{kind}:{key}"
+
+        def verify(db):
+            a = db.execute("select state, epoch from attempts where job_id=? and kind=? and akey=?", (lease.job_id, kind, key)).fetchone()
+            w = db.execute("select state, session from wlog where kind='attempt' and key=?", (akey,)).fetchone()
+            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch, "ADMISSION_NOT_CURRENT")
+            _need(w is not None and w["state"] == "EFFECT_STARTED" and w["session"] == f"{lease.owner}:{lease.epoch}",
+                  "ADMISSION_NOT_WITNESSED")
+        return verify
+
+    def settle(self, lease, now, kind, key, state, outcome):
+        """Ungated, one transaction, fenced like finish_attempt: used when the ledger outcome is proven (DONE) or unknown."""
+        with self._gating(gated=False):
+            with self._tx() as db:
+                self._tick(db, now)
+                self._fence(db, lease, now, stop=False)
+                self._settle_rows(db, lease.job_id, kind, key, state, outcome)
 
 
 class WitnessedLedger(store.DurableLedger):
     """The broker's ledger. Each transition that starts a branch write, a PR request or a gate publication first needs a witnessed
-    admission on the same store, then the normal fenced transition runs. A halted or inconsistent store denies it."""
+    admission on the same store, and the FINAL transition re-verifies, in its own transaction, the witness, the halt state, the
+    current lease and authorization (the base fence and checks) and that exact admission. A later outcome settles the admission with
+    what the ledger actually proved; an outcome that is not proven leaves it unresolved (sticky at restart, never replayed)."""
 
     def _admit(self, kind, key):
         self._s.attempt(self._lease, max(self._clock.now(), 0), kind, key, provider="none", cents=0)
 
+    def _deny_settle(self, kind, key, code):
+        """The final transition was refused and rolled back, so the effect it would have authorized provably did not start."""
+        if code in ("COMMIT_UNCERTAIN", "STORE_CONNECTION_LOST"):
+            return                                                       # unknown: stays unresolved
+        try:
+            self._s.settle(self._lease, max(self._clock.now(), 0), kind, key, "DONE", "DENIED_BEFORE_EFFECT")
+        except AdapterDenied:
+            pass                                                         # e.g. lease lost: takeover marks it ambiguous
+
+    def _final(self, admissions, fn, settle_after=None):
+        verifies = [self._s.admission_check(self._lease, k, key) for k, key in admissions]
+        try:
+            with self._s._gating(after=settle_after, verify=lambda db: [v(db) for v in verifies]):
+                fn()
+        except AdapterDenied as d:
+            for k, key in admissions:
+                self._deny_settle(k, key, d.code)
+            raise
+
     def consume(self, auth, now):
-        self._admit("write", f"consume:{auth['auth_id']}")
-        super().consume(auth, now)
+        key = ("write", f"consume:{auth['auth_id']}")
+        self._admit(*key)
+        self._final([key], lambda: super(WitnessedLedger, self).consume(auth, now))
 
     def set(self, auth_id, state, **kw):
+        adm = []
         if kw.get("pr_attempted") is True:
-            self._admit("pr", f"set:{auth_id}")
+            adm.append(("pr", f"set:{auth_id}"))
         if kw.get("gate") == "ATTEMPTED":
-            self._admit("check", f"set:{auth_id}")
-        super().set(auth_id, state, **kw)
+            adm.append(("check", f"set:{auth_id}"))
+        for a in adm:
+            self._admit(*a)
+        if adm:
+            return self._final(adm, lambda: super(WitnessedLedger, self).set(auth_id, state, **kw))
+        settle = self._settlements(auth_id, state, kw)
+        if not settle:
+            return super().set(auth_id, state, **kw)
+        job = self._lease.job_id
+
+        def after(db):
+            for kind, key, st, outcome in settle:
+                self._s._settle_rows(db, job, kind, key, st, outcome)
+        with self._s._gating(after=after, gated=False):                 # the proven outcome is recorded with the transition itself
+            super().set(auth_id, state, **kw)
+
+    def _settlements(self, auth_id, state, kw):
+        """What the ledger transition proves. WRITTEN with a proof closes the write and PR admissions; PUBLISHED closes the check
+        admission; FAILED closes the write; an ambiguous result closes nothing as done: the admissions become AMBIGUOUS."""
+        out = []
+        if state == "WRITTEN" and "proof_sha256" in kw:
+            out += [("write", f"consume:{auth_id}", "DONE", "WRITTEN"), ("pr", f"set:{auth_id}", "DONE", "WRITTEN")]
+        if kw.get("gate") == "PUBLISHED":
+            out.append(("check", f"set:{auth_id}", "DONE", "PUBLISHED"))
+        if state == "FAILED":
+            out += [("write", f"consume:{auth_id}", "DONE", "FAILED"), ("pr", f"set:{auth_id}", "AMBIGUOUS", "FAILED")]
+        if state == "AMBIGUOUS":
+            out += [("write", f"consume:{auth_id}", "AMBIGUOUS", "AMBIGUOUS"), ("pr", f"set:{auth_id}", "AMBIGUOUS", "AMBIGUOUS")]
+        return out

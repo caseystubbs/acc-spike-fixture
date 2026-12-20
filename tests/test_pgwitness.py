@@ -336,6 +336,7 @@ class LedgerAndRunner(WCase):
         self.assertIsNone(self.consistent())
         effects = sum(rig.calls().values())
         self.assertGreaterEqual(len(self.w.read_all()), effects)                              # every effect had a witnessed admission
+        self.assertNotIn("EFFECT_STARTED", {r[7] for r in self.rows()})                       # a finished job leaves nothing unresolved
         with self.assertRaises(AdapterDenied):
             rig.store.halt("STOP")
         before = rig.calls()
@@ -344,6 +345,170 @@ class LedgerAndRunner(WCase):
         except AdapterDenied:
             pass
         self.assertEqual(rig.calls(), before)
+
+
+class Clk:
+    def __init__(self, t=1001):
+        self.t = t
+
+    def now(self):
+        return self.t
+
+
+class Revision(WCase):
+    """Review 6429868394: same-head rollback of safety facts, final-transition re-verification, settlement of admissions."""
+
+    def fresh(self):
+        PgCase.tearDown(self)
+        PgCase.setUp(self)
+        self.wpath = os.path.join(tempfile.mkdtemp(), "w")
+        self.w = wp.LocalWitness(self.wpath)
+
+    def restored(self, name, w=None):
+        r = pgwitness.WitnessedPgStore(lambda: pl.Connection(pl.shared(), name), LIM, w or wp.LocalWitness(self.wpath))
+        self.addCleanup(r.close)
+        return r
+
+    def snapshot(self, s):
+        s.close()
+        name = RollbackAndHalt.copy_db(self)
+        return name
+
+    def test_a_restore_that_loses_a_cancel_a_takeover_or_an_unknown_settlement_is_witness_ahead_and_denied(self):
+        for what in ("cancel", "takeover", "unknown_cost"):
+            self.fresh()
+            s = self.ws()
+            lease = self.claim(s)
+            snap = self.snapshot(s)                                                         # the same witness head as the snapshot
+            s = self.ws()
+            if what == "cancel":
+                s.cancel("job-1")
+                self.assertTrue(s.is_cancelled("job-1"))
+            elif what == "takeover":
+                s.acquire("job-1", "b", 5000, H)
+            else:
+                s.attempt(lease, 1001, "develop", "1", provider="anthropic", cents=10)
+                s.finish_attempt(lease, 1002, "develop", "1", result={}, actual_cents=None)
+                self.assertEqual(s.job("job-1")["halt"], "COST_UNKNOWN")
+            self.assertEqual(self.rows()[-1][1], {"cancel": "cancel", "takeover": "acquire", "unknown_cost": "settle"}[what])
+            self.assertIsNone(self.consistent())
+            r = self.restored(snap)                                                          # the older database, the newer witness
+            self.assertEqual(r.start(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", what)
+            ran = []
+            with self.assertRaises(AdapterDenied):
+                r.attempt(lease, 1003, "develop", "2", provider="anthropic", cents=5)
+                ran.append(1)
+            self.assertEqual(ran, [])
+
+    def test_a_cancel_stays_available_when_the_witness_fails_and_then_everything_else_is_denied(self):
+        w = Flaky(self.wpath, fail={("append", 2): wp.WitnessUnavailable()})                  # claim is append 1, the cancel entry append 2
+        s = self.ws(w)
+        lease = self.claim(s)
+        s.cancel("job-1")
+        self.assertTrue(s.is_cancelled("job-1"))                                              # STOP is durable whatever the witness does
+        self.assertEqual(self.flag(), "WITNESS_UNAVAILABLE")
+        self.assertEqual(self.code(s.attempt, lease, 1001, "develop", "1", provider="anthropic", cents=5), "WITNESS_UNAVAILABLE")
+        s.cancel("job-1")                                                                     # repeating it is still fine
+        r = self.ws(wp.LocalWitness(self.wpath), start=False)
+        self.assertIsNotNone(r.start())                                                       # the restart halts: unresolved entry, no replay
+        self.assertEqual(self.code(r.attempt, lease, 1002, "develop", "2", provider="anthropic", cents=5), "WITNESS_UNAVAILABLE")
+
+    def test_a_halt_injected_after_the_admission_and_before_the_final_transition_denies_the_effect(self):
+        for what in ("consume", "pr", "check"):
+            self.fresh()
+            s = self.ws()
+            lease = self.claim(s)
+            led = pgwitness.WitnessedLedger(s)
+            led.bind(lease, Clk())
+            auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+            led.issue(auth)
+            if what != "consume":
+                led.consume(auth, 1001)
+            if what == "check":
+                led.set("auth-1", "WRITTEN", pr_attempted=True)
+                led.set("auth-1", "WRITTEN", proof_sha256="a" * 64)
+
+            class Injected(pgwitness.WitnessedLedger):
+                def _admit(me, kind, key):
+                    super()._admit(kind, key)
+                    with self.assertRaises(AdapterDenied):
+                        s.halt("STOP")                                                       # a durable halt lands right after the admission
+            inj = Injected(s)
+            inj.bind(lease, Clk())
+            if what == "consume":
+                self.assertEqual(self.code(inj.consume, auth, 1001), "OPERATOR_STOP")
+                self.assertEqual(led.state("auth-1"), "ISSUED")
+            elif what == "pr":
+                self.assertEqual(self.code(inj.set, "auth-1", "WRITING", pr_attempted=True), "OPERATOR_STOP")
+                self.assertFalse(led.entry("auth-1")["pr_attempted"])
+            else:
+                self.assertEqual(self.code(inj.set, "auth-1", "WRITTEN", gate="ATTEMPTED"), "OPERATOR_STOP")
+                self.assertIsNone(led.entry("auth-1")["gate"])
+
+    def test_the_final_transition_requires_the_exact_current_admission(self):
+        s = self.ws()
+        lease = self.claim(s)
+        led = pgwitness.WitnessedLedger(s)
+        led.bind(lease, Clk())
+        auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+        led.issue(auth)
+        verify = s.admission_check(lease, "write", "consume:auth-1")                          # no admission was ever made
+        with self.assertRaises(AdapterDenied) as cm:
+            with s._gating(verify=verify):
+                with s._tx():
+                    pass
+        self.assertEqual(cm.exception.code, "ADMISSION_NOT_CURRENT")
+
+    def test_every_admission_is_settled_with_its_proven_outcome_and_the_next_job_runs_after_a_restart(self):
+        s = self.ws()
+        lease = self.claim(s)
+        led = pgwitness.WitnessedLedger(s)
+        led.bind(lease, Clk())
+        auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+        led.issue(auth)
+        led.consume(auth, 1001)
+        led.set("auth-1", "WRITING", pr_attempted=True)
+        self.assertEqual(sorted(r[7] for r in self.rows() if r[1] == "attempt"), ["EFFECT_STARTED"] * 2)   # nothing assumed yet
+        led.set("auth-1", "WRITTEN", proof_sha256="a" * 64)
+        led.set("auth-1", "WRITTEN", gate="ATTEMPTED")
+        self.assertEqual(sorted(r[7] for r in self.rows() if r[1] == "attempt")[-1], "EFFECT_STARTED")      # the gate is not yet proven
+        led.set("auth-1", "WRITTEN", gate="PUBLISHED")
+        s.finish_job(lease, 1002, "DONE", {})
+        self.assertEqual({r[7] for r in self.rows()}, {"DONE"})
+        self.assertEqual(s.get_attempt("job-1", "write", "consume:auth-1")["state"], "DONE")
+        s.close()
+        r = self.ws()                                                                         # asserts start() is None: no halt
+        lease2 = self.claim(r, job="job-2", idem="k2", now=2000)
+        r.attempt(lease2, 2001, "develop", "1", provider="anthropic", cents=5)
+
+    def test_an_unproven_outcome_is_never_settled_as_success_and_stays_sticky_after_a_restart(self):
+        s = self.ws()
+        lease = self.claim(s)
+        led = pgwitness.WitnessedLedger(s)
+        led.bind(lease, Clk())
+        auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+        led.issue(auth)
+        led.consume(auth, 1001)
+        led.set("auth-1", "WRITTEN", proof_sha256="a" * 64)
+        led.set("auth-1", "WRITTEN", gate="ATTEMPTED")                                        # the publish result is never proven
+        s.finish_job(lease, 1002, "DONE", {})
+        s.close()
+        r = self.ws(start=False)
+        self.assertEqual(r.start(), "UNRESOLVED_AT_RESTART")
+        self.assertEqual(self.code(self.claim, r, "job-2", "k2", "a", 2000), "UNRESOLVED_AT_RESTART")
+        self.assertEqual([x[7] for x in self.rows() if x[3].endswith("check:set:auth-1")], ["AMBIGUOUS"])
+
+    def test_an_ambiguous_write_is_settled_ambiguous_not_done(self):
+        s = self.ws()
+        lease = self.claim(s)
+        led = pgwitness.WitnessedLedger(s)
+        led.bind(lease, Clk())
+        auth = {"auth_id": "auth-1", "job_id": "job-1", "issued_at": 1000, "expires_at": 1500}
+        led.issue(auth)
+        led.consume(auth, 1001)
+        led.set("auth-1", "AMBIGUOUS")
+        self.assertEqual(s.get_attempt("job-1", "write", "consume:auth-1")["state"], "AMBIGUOUS")
+        self.assertEqual([x[7] for x in self.rows() if x[3].endswith("write:consume:auth-1")], ["AMBIGUOUS"])
 
 
 class TwoProcessWitnessed(WCase):
