@@ -207,10 +207,12 @@ class ManagedAgentsHttp:
               and all(type(e) is dict and e.get("type") in _OPEN_SEND for e in events), "BAD_EVENTS")
         return _json(self._call(self._req("POST", f"/v1/sessions/{sid}/events", {"events": events})))
 
-    def usage_cents(self, sid):
+    def usage_cents(self, sid, require_idle=False):
         """Bounded actual read: the provider's own cumulative list cost for the session, whole cents. Missing or malformed
-        is an error (never zero)."""
-        u = self.get_session(sid).get("usage")
+        is an error (never zero). With require_idle, a session still working is NOT_IDLE: its figure is not final."""
+        sess = self.get_session(sid)
+        _need(not require_idle or sess.get("status") == "idle", "NOT_IDLE")
+        u = sess.get("usage")
         lc = u.get("list_cost") if type(u) is dict else None
         _need(type(lc) is dict and lc.get("currency") == "USD" and type(lc.get("amount")) is str
               and re.fullmatch(r"0|[1-9][0-9]{0,8}", lc["amount"]), "NO_USAGE")
@@ -246,23 +248,30 @@ class ManagedAgentsHttp:
 
 
 class ManagedAgentsDeveloper:
-    """dev.start / dev.revise for the runner. `source_file_id(job_id, job) -> file id` is the trusted snapshot uploader.
+    """dev.prepare_source / start / revise for the runner.
 
-    Cost model: the provider enforces a hard session budget, so the runner is told the enforced cap as the cost, an upper
-    bound that can only be over-counted, never under-counted (the final request may cross the cap by one request, which the
-    provider documents). `start_cap_cents` clamps the session budget to the runner's develop reserve; each revision first
-    raises the cap by `revise_cap_cents` above what the provider reports consumed. `reconcile` reads the provider's actual
-    cumulative cost for comparison."""
+    Cost model. A session budget is a PRE-ADMISSION control only: the provider lets the request that crosses it finish, so
+    cumulative cost can exceed the cap. `start`/`revise` therefore report the cap as the amount reserved up front, and the
+    runner reads `cumulative_cents` (provider usage, only once the session is idle) after each paid turn and durably books
+    any excess over what it has already counted. Nothing here assumes a cap is a ceiling.
 
-    def __init__(self, http: ManagedAgentsHttp, source_file_id, build_specs, check_outbound, *, start_cap_cents=60,
+    Source. The trusted snapshot is uploaded once (`prepare_source`) and the runner stores the returned provenance record
+    durably before the paid session starts; `start` mounts that exact file."""
+
+    def __init__(self, http: ManagedAgentsHttp, source_uploader, build_specs, check_outbound, *, start_cap_cents=60,
                  revise_cap_cents=40):
         # build_specs / check_outbound are acc.agent's (injected: this package imports nothing from acc)
-        self._h, self._src, self._specs, self._check = http, source_file_id, build_specs, check_outbound
+        self._h, self._up, self._specs, self._check = http, source_uploader, build_specs, check_outbound
         _need(all(type(n) is int and 0 < n <= 100_000 for n in (start_cap_cents, revise_cap_cents)), "BAD_CAP")
         self._start_cap, self._revise_cap = start_cap_cents, revise_cap_cents
 
-    def start(self, job_id, job):
-        spec = self._specs(job, job_id, self._src(job_id, job))
+    def prepare_source(self, job_id, job):
+        return dict(self._up(job_id, job))
+
+    def start(self, job_id, job, source=None):
+        src = source if source is not None else self.prepare_source(job_id, job)
+        _need(type(src) is dict and src.get("base_sha") == job.base_sha, "SOURCE_BASE_MISMATCH")
+        spec = self._specs(job, job_id, src["file_id"], {"path": src["probe_path"], "sha256": src["probe_sha256"]})
         cap = min(int(job.budget_cents), self._start_cap)
         sess = dict(spec["session"])
         sess["budget"] = {"type": "limit", "max_list_cost": {"amount": str(cap), "currency": "USD"}}
@@ -272,18 +281,18 @@ class ManagedAgentsDeveloper:
         s = self._h.create("session", {**sess, "agent": {"type": "agent", "id": ag["id"], "version": ag.get("version", 1)},
                                        "environment_id": env["id"], "async_tools": {"type": "enabled"}})
         self._h.send_events(s["id"], events)
-        return {"session_id": s["id"], "cost_cents": cap}
+        return {"session_id": s["id"], "cost_cents": cap, "source": src}
 
-    def reconcile(self, session_id):
-        """Actual provider list cost so far (cents)."""
-        return self._h.usage_cents(session_id)
+    def cumulative_cents(self, session_id):
+        """Provider cumulative cost after the turn finished. NOT_IDLE while the session still works; malformed is an error."""
+        return self._h.usage_cents(session_id, require_idle=True)
 
     def revise(self, session_id, findings):
         text = ("Revise the candidate. Fix only these blocking findings, then rewrite candidate.patch, manifest.json and "
                 "test-result.json:\n" + json.dumps(findings, sort_keys=True))
         ev = {"type": "user.message", "content": [{"type": "text", "text": text}]}
         self._check(ev)
-        used = self._h.usage_cents(session_id)                          # bounded actual read; failure raises -> ambiguous
-        self._h.set_budget(session_id, used + self._revise_cap)         # the provider's own cap bounds this revision
+        used = self._h.usage_cents(session_id, require_idle=True)       # a read that fails raises: nothing is sent
+        self._h.set_budget(session_id, used + self._revise_cap)         # admission cap relative to real consumption
         self._h.send_events(session_id, [ev])
         return {"revision": True, "cost_cents": self._revise_cap}

@@ -69,8 +69,22 @@ _DIGEST_KEYS = ("base_sha", "patch_sha256", "tree_sha256", "applied_files", "com
                 "tests_failed", "log_sha256")
 
 
+_SOURCE_KEYS = {"base_sha", "archive_sha256", "files", "file_id", "probe_path", "probe_sha256"}
+
+
+def source_digest(src: dict) -> str:
+    """The provenance record of the uploaded source snapshot, validated and hashed."""
+    _need(type(src) is dict and set(src) == _SOURCE_KEYS and type(src["files"]) is int and 0 < src["files"] <= 400
+          and all(type(src[k]) is str for k in ("base_sha", "archive_sha256", "file_id", "probe_path", "probe_sha256"))
+          and _HEX64.fullmatch(src["archive_sha256"]) and _HEX64.fullmatch(src["probe_sha256"]), "BAD_SOURCE")
+    return _h(src)
+
+
 def _digest(ev: dict) -> str:
-    return _h({k: ev[k] for k in _DIGEST_KEYS})
+    d = {k: ev[k] for k in _DIGEST_KEYS}
+    if "source_sha256" in ev:
+        d["source_sha256"] = ev["source_sha256"]
+    return _h(d)
 
 
 def tests_ok_of(ev: dict) -> bool:
@@ -79,7 +93,10 @@ def tests_ok_of(ev: dict) -> bool:
 
 def verify_evidence(ev) -> dict:
     """Recompute the digest and the pass/fail result from the full evidence. A copy with any field changed is refused."""
-    _need(type(ev) is dict and set(ev) == set(_DIGEST_KEYS) | {"evidence_sha256", "tests_ok"}, "EVIDENCE_TAMPERED")
+    base = set(_DIGEST_KEYS) | {"evidence_sha256", "tests_ok"}
+    _need(type(ev) is dict and set(ev) in (base, base | {"source_sha256"}), "EVIDENCE_TAMPERED")
+    _need("source_sha256" not in ev or (type(ev["source_sha256"]) is str and _HEX64.fullmatch(ev["source_sha256"])),
+          "EVIDENCE_TAMPERED")
     ok = (all(type(ev[k]) is str and _HEX64.fullmatch(ev[k]) for k in ("patch_sha256", "tree_sha256", "log_sha256", "evidence_sha256"))
           and all(type(ev[k]) is int and not isinstance(ev[k], bool) and 0 <= ev[k] <= 100_000
                   for k in ("exit_code", "tests_passed", "tests_failed"))
@@ -90,7 +107,7 @@ def verify_evidence(ev) -> dict:
     return ev
 
 
-def gather_evidence(sandbox, job, pol: Policy, candidate: dict, request_id: str) -> dict:
+def gather_evidence(sandbox, job, pol: Policy, candidate: dict, request_id: str, source=None) -> dict:
     """Ask the isolated evidence sandbox to apply the patch to the base and run the allowed command, then verify the
     answer against the candidate, the job scope and this request. Nothing from the agent's own claims is trusted."""
     _need(type(request_id) is str and _REQ.fullmatch(request_id), "BAD_REQUEST_ID")
@@ -115,13 +132,16 @@ def gather_evidence(sandbox, job, pol: Policy, candidate: dict, request_id: str)
     ev = {k: raw[k] for k in sorted(_EVIDENCE_KEYS - {"request_id"})}
     ev["applied_files"] = sorted(applied)
     ev["tests_ok"] = tests_ok_of(ev)
+    if source is not None:                      # the durable snapshot provenance is part of what the reviewer and gate hash
+        _need(type(source) is dict and source.get("base_sha") == job.base_sha, "SOURCE_BASE_MISMATCH")
+        ev["source_sha256"] = source_digest(source)
     ev["evidence_sha256"] = _digest(ev)  # excludes the per-call request id
     return ev
 
 
 # --- review schema ------------------------------------------------------------------------------------------------
 
-def build_review_request(job, candidate: dict, evidence: dict) -> dict:
+def build_review_request(job, candidate: dict, evidence: dict, source=None) -> dict:
     """The minimal context the reviewer needs. All of it is marked untrusted."""
     req = {"instructions": REVIEW_SYSTEM, "schema": REVIEW_SCHEMA, "criteria": list(job.acceptance_criteria),
            "candidate_sha256": candidate["patch_sha256"], "base_sha": candidate["base_sha"],
@@ -129,6 +149,8 @@ def build_review_request(job, candidate: dict, evidence: dict) -> dict:
            "evidence": {k: evidence[k] for k in ("command", "exit_code", "tests_passed", "tests_failed", "tests_ok",
                                                  "applied_files")},
            "patch": candidate["patch"].decode("utf-8")}
+    if source is not None:
+        req["source"] = dict(source)
     _need(not any(contains_secret(x) for x in agent._strings(req)), "SECRET_IN_REVIEW_REQUEST")
     return req
 
@@ -202,7 +224,7 @@ def _done(state, outcome, code=None, **extra):
 
 
 def review_candidate(state: ReviewState, job, pol: Policy, candidate: dict, sandbox, reviewer, *, request_id: str,
-                     reserve_cents: int):
+                     reserve_cents: int, source=None):
     """One bounded review round. Returns (new_state, outcome); expected refusals are outcomes, not exceptions.
     outcome['outcome'] is one of APPROVED REVISE REJECTED NEEDS_HUMAN PAUSED BLOCKED DENIED."""
     if state.status != "ACTIVE":
@@ -217,14 +239,14 @@ def review_candidate(state: ReviewState, job, pol: Policy, candidate: dict, sand
         state = replace(state, requests=state.requests | {request_id})
         _valid_candidate(job, pol, candidate)
         try:
-            ev = gather_evidence(sandbox, job, pol, candidate, request_id)
+            ev = gather_evidence(sandbox, job, pol, candidate, request_id, source)
         except AdapterDenied:
             raise
         except Exception:  # noqa: BLE001  the evidence service failed in an unknown way: nothing was spent, nothing is trusted
             raise AdapterDenied("EVIDENCE_UNAVAILABLE") from None
         key = (candidate["patch_sha256"], ev["evidence_sha256"])
         _need(key not in state.seen, "REPEAT_REVIEW")  # same candidate and same evidence: no new review, no spend
-        req = build_review_request(job, candidate, ev)
+        req = build_review_request(job, candidate, ev, source)
     except AdapterDenied as d:
         return _blocked(state, d.code)
     try:

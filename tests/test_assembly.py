@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -99,15 +100,17 @@ class Snapshot(unittest.TestCase):
         with eh.permitting():
             http = P.ManagedAgentsHttp(KEY, opener=op)
             up = S.SourceUploader(http, FakeGit(FILES), agent.contains_secret)
-            fid = up("job-7", JC)
-        self.assertEqual(fid, "file_src1")
+            rec = up("job-7", JC)
+        self.assertEqual(rec["file_id"], "file_src1")
+        self.assertEqual((rec["files"], rec["probe_path"], rec["base_sha"]), (2, "README.md", JC.base_sha))
+        self.assertEqual(rec["probe_sha256"], hashlib.sha256(FILES["README.md"]).hexdigest())
         r = op.reqs[0]
         self.assertEqual((r.get_method(), r.full_url), ("POST", "https://api.anthropic.com/v1/files"))
         self.assertTrue(r.get_header("Content-type").startswith("multipart/form-data; boundary="))
         self.assertIsNone(r.get_header("Anthropic-beta"))
         raw, digest = S.build_archive(FILES, agent.contains_secret)
         self.assertIn(raw, r.data)
-        self.assertEqual(up.digests["job-7"]["archive_sha256"], digest)
+        self.assertEqual(rec["archive_sha256"], digest)
         self.assertNotIn(KEY.encode(), r.data)
         with eh.permitting():
             h = P.ManagedAgentsHttp(KEY, opener=Opener())
@@ -159,16 +162,23 @@ class Server:
 
     def __init__(self, fail_usage=False):
         self.reqs, self.files, self.fail_usage, self.cost = [], artifacts(patch_text()), fail_usage, 21
+        self.bodies, self.running, self.no_usage, self.hook = [], False, False, None
 
     def anthropic(self, req, timeout=None):
         self.reqs.append((req.get_method(), req.full_url.replace("https://api.anthropic.com", "")))
         m, path = self.reqs[-1]
+        self.bodies.append((m, path, req.data))
+        if self.hook:
+            self.hook(m, path)
         ok = lambda o: Resp(o)
         if m == "POST":
             return ok({"id": "file_src1" if path == "/v1/files" else {"/v1/environments": "env_1", "/v1/agents": "agent_1",
                                                                       "/v1/sessions": SID}.get(path, "x1"), "version": 1})
         if path == f"/v1/sessions/{SID}":
-            return ok({"status": "idle", "usage": {"list_cost": {"amount": str(self.cost), "currency": "USD"}}})
+            r = {"status": "running" if self.running else "idle"}
+            if not self.no_usage:
+                r["usage"] = {"list_cost": {"amount": str(self.cost), "currency": "USD"}}
+            return ok(r)
         if path == f"/v1/sessions/{SID}/events":
             return ok({"data": [{"id": "idle0", "type": "session.status_idle", "stop_reason": {"type": "end_turn"},
                                  "processed_at": "2026-12-19T01:00:00Z"}]})
@@ -184,6 +194,7 @@ class Server:
 
     def openai(self, req, timeout=None):
         self.reqs.append((req.get_method(), req.full_url))
+        self.bodies.append((req.get_method(), req.full_url, req.data))
         body = json.loads(req.data)
         material = json.loads(body["input"][0]["content"])
         review = {"decision": "APPROVE", "candidate_sha256": material["candidate_sha256"], "base_sha": material["base_sha"],
@@ -229,11 +240,10 @@ class ThroughTheRunner(unittest.TestCase):
         # exactly one paid start, one review; spend booked from the cap (20 reserved start cap) and the computed review cost
         rep = out["report"]
         self.assertEqual(rep["openai_cents"], 1)
-        self.assertEqual(rep["anthropic_cents"], 60)         # the provider-enforced cap, an upper bound
+        self.assertEqual(rep["anthropic_cents"], 60)         # the reserved cap; actual (21) was below it, nothing more booked
         self.assertEqual(r.remote.count("open_pr"), 1)
         self.assertEqual(r.checks.publishes, 1)
-        self.assertEqual(r.uploader.digests[JOB]["base_sha"], JC.base_sha)
-        self.assertEqual(r.dev.reconcile(SID), 21)                # the actual provider figure, readable and bounded
+        self.assertEqual(r.uploader.records[JOB]["base_sha"], JC.base_sha)
 
     def test_resume_after_a_crash_does_not_pay_or_upload_twice(self):
         r = realrig(self)
@@ -263,6 +273,192 @@ class ThroughTheRunner(unittest.TestCase):
         out = run.start(JC, JOB, "issue-6-brief-1")
         self.assertNotEqual(out["outcome"], "DONE")
         self.assertEqual(server.reqs, [])
+
+
+def body(server, method, path):
+    return [b for m, p, b in server.bodies if (m, p) == (method, path)]
+
+
+class PathAndMount(unittest.TestCase):
+    def test_the_archive_in_the_actual_resource_payload_is_readable_at_the_instructed_path(self):
+        r = realrig(self)
+        r.start()
+        srv = r.server
+        sess = json.loads(body(srv, "POST", "/v1/sessions")[0])
+        res = sess["resources"]
+        self.assertEqual(len(res), 1)
+        self.assertEqual((res[0]["type"], res[0]["mount_path"]), ("file", agent.SOURCE_ARCHIVE))
+        task = json.loads(body(srv, "POST", f"/v1/sessions/{SID}/events")[0])["events"][0]["content"][0]["text"]
+        self.assertIn(agent.EXTRACT_COMMAND, task)
+        self.assertEqual(task.count("/mnt/session/uploads"), 2)       # the mount path and the extract command: one path only
+        self.assertNotIn("/source ", task.replace(agent.SOURCE_TREE, "").replace("source.tar", ""))
+        # the bytes the provider would mount are the uploaded file for the file id the session names
+        up = body(srv, "POST", "/v1/files")[0]
+        self.assertEqual(res[0]["file_id"], "file_src1")
+        start = up.index(b"\r\n\r\n") + 4
+        archive = up[start:up.rindex(b"\r\n--")]
+        with tempfile.TemporaryDirectory() as d:
+            mount, tree = Path(d) / "source.tar", Path(d) / "tree"
+            mount.write_bytes(archive)
+            cmd = agent.EXTRACT_COMMAND.replace(agent.SOURCE_ARCHIVE, str(mount)).replace(agent.SOURCE_TREE, str(tree))
+            subprocess.run(["sh", "-c", cmd], check=True)
+            for path, data in FILES.items():
+                self.assertEqual((tree / path).read_bytes(), data)
+            probe = r.store.job(JOB)["data"]["source"]
+            self.assertEqual(hashlib.sha256((tree / probe["probe_path"]).read_bytes()).hexdigest(), probe["probe_sha256"])
+            self.assertIn(f"{agent.SOURCE_TREE}/{probe['probe_path']} must print {probe['probe_sha256']}", task)
+
+    def test_a_bad_probe_or_no_probe_is_refused_or_omitted(self):
+        self.assertNotIn("sha256sum", agent.build_specs(JC, "job-7", "file_1")["session"]["initial_events"][0]["content"][0]["text"])
+        for bad in ({"path": "../x", "sha256": "a" * 64}, {"path": "a", "sha256": "z"}, {"path": "a"}, "x"):
+            with self.assertRaises(agent.AdapterDenied):
+                agent.build_specs(JC, "job-7", "file_1", bad)
+
+
+class CumulativeCost(unittest.TestCase):
+    def spent(self, r):
+        return r.store.spend(JOB)["by_provider"].get("anthropic", 0)
+
+    def test_usage_below_the_cap_books_nothing_more_and_is_not_double_counted(self):
+        r = realrig(self)
+        r.server.cost = 21
+        self.assertEqual(r.start()["outcome"], "DONE")
+        self.assertEqual(self.spent(r), 60)
+        st = r.store.get_attempt(JOB, "settle", "0")
+        self.assertEqual(st["result"], {"cumulative_cents": 21, "counted_before": 60, "excess_cents": 0})
+
+    def test_an_overshoot_within_headroom_is_booked_as_the_delta_once(self):
+        r = realrig(self)
+        r.server.cost = 75                                          # the in-flight request crossed the 60 cap by 15
+        out = r.start()
+        self.assertEqual(out["outcome"], "DONE", out)
+        self.assertEqual(self.spent(r), 75)                         # cap 60 + excess 15 = exactly the provider's figure
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["result"]["excess_cents"], 15)
+
+    def test_an_overshoot_beyond_headroom_stops_before_any_further_work(self):
+        r = realrig(self)
+        r.server.cost = 95                                          # excess 35 > the 20 headroom
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "COST_OVER_RESERVE"))
+        self.assertEqual(self.spent(r), 95)
+        self.assertEqual((r.remote.count("open_pr"), r.checks.publishes), (0, 0))
+        self.assertFalse([x for x in r.server.reqs if "responses" in x[1]])      # no review was bought
+        self.assertEqual(r.restart(wait=store.LEASE_SECONDS + 1)["code"], "JOB_FINISHED")
+
+    def test_a_session_still_running_or_an_unreadable_figure_stops_without_collecting(self):
+        for attr, code_ in (("running", "SESSION_NOT_SETTLED"), ("no_usage", "USAGE_UNREADABLE")):
+            r = realrig(self)
+            setattr(r.server, attr, True)
+            out = r.start()
+            self.assertEqual((out["outcome"], out["code"]), ("PAUSED", code_), attr)
+            self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
+            self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+
+    def test_a_revision_turn_is_settled_against_everything_already_counted(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        with eh.permitting():
+            st = store.Store(Path(d.name) / "a.db", LIMITS)
+            self.addCleanup(st.close)
+            led = store.DurableLedger(st)
+            srv = Server()
+            run, dev, _ = assembly.build_runner(st, led, Clock(), POL, owner="p", anthropic_key=KEY, openai_key=OAI,
+                                                github_get=FakeGit(FILES), sandbox=TreeSandbox(), remote=FakeRemote(),
+                                                checks=FakeChecks(APP), gate_app=APP, poster=Poster(),
+                                                anthropic_opener=srv.anthropic, openai_opener=srv.openai)
+            lease = st.claim(JOB, "k1", "p", 10_000, contract_sha256=JC.sha256(), timeout_seconds=3600, budget_cents=150)
+            led.bind(lease, Clock())
+            st.checkpoint(lease, 10_000, {"step": "COLLECT", "session_id": SID, "revisions": 1})
+            st.attempt(lease, 10_000, "develop", "1", provider="anthropic", cents=60)
+            st.finish_attempt(lease, 10_000, "develop", "1", result={}, actual_cents=60)
+            st.attempt(lease, 10_000, "revise", "1", provider="anthropic", cents=40)
+            st.finish_attempt(lease, 10_000, "revise", "1", result={}, actual_cents=40)
+            srv.cost = 112                                          # counted 100; provider says 112
+            self.assertIsNone(run._settle(lease, JOB, st.job(JOB)["data"]))
+            self.assertEqual(st.get_attempt(JOB, "settle", "1")["result"],
+                             {"cumulative_cents": 112, "counted_before": 100, "excess_cents": 12})
+            self.assertEqual(st.spend(JOB)["by_provider"]["anthropic"], 112)
+            self.assertIsNone(run._settle(lease, JOB, st.job(JOB)["data"]))      # a repeat reads and books nothing
+            self.assertEqual(st.spend(JOB)["by_provider"]["anthropic"], 112)
+
+
+class Crash(BaseException):
+    pass
+
+
+class Provenance(unittest.TestCase):
+    def test_the_source_record_is_durable_in_checkpoint_attempt_and_evidence(self):
+        r = realrig(self)
+        out = r.start()
+        self.assertEqual(out["outcome"], "DONE")
+        src = r.store.job(JOB)["data"]["source"]
+        self.assertEqual((src["base_sha"], src["files"], src["file_id"]), (JC.base_sha, 2, "file_src1"))
+        self.assertRegex(src["archive_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(r.store.get_attempt(JOB, "develop", "1")["result"]["source"], src)
+        review_in = json.loads(json.loads(body(r.server, "POST", "https://api.openai.com/v1/responses")[0])["input"][0]["content"])
+        self.assertEqual(review_in["source"], src)
+
+    def test_the_source_changes_the_evidence_and_authorization_hashes(self):
+        from acc import review
+        ev = lambda s: review.gather_evidence(TreeSandbox(), JC, POL, candidate_for(), "0" * 16, s)
+        src = {"base_sha": JC.base_sha, "archive_sha256": "a" * 64, "files": 2, "file_id": "file_1", "probe_path": "README.md",
+               "probe_sha256": "b" * 64}
+        e0, e1, e2 = ev(None), ev(src), ev(dict(src, archive_sha256="c" * 64))
+        self.assertEqual(len({e0["evidence_sha256"], e1["evidence_sha256"], e2["evidence_sha256"]}), 3)
+        self.assertEqual(review.verify_evidence(e1), e1)
+        self.assertNotIn("source_sha256", e0)
+        with self.assertRaises(agent.AdapterDenied):
+            ev(dict(src, base_sha="f" * 40))
+        with self.assertRaises(agent.AdapterDenied):
+            review.verify_evidence({**e1, "source_sha256": "d" * 64})
+
+    def test_a_crash_after_the_upload_loses_nothing_and_never_uploads_or_pays_twice(self):
+        r = realrig(self)
+
+        def boom(m, path):
+            if (m, path) == ("POST", "/v1/environments"):
+                raise Crash()
+        r.server.hook = boom
+        with self.assertRaises(Crash):
+            r.start()
+        src = r.store.job(JOB)["data"]["source"]                    # durable before any paid effect
+        self.assertEqual(src["file_id"], "file_src1")
+        r.server.hook = None
+        out = r.restart()
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT"))
+        self.assertEqual(len(body(r.server, "POST", "/v1/files")), 1)
+        self.assertEqual(body(r.server, "POST", "/v1/sessions"), [])
+
+    def test_a_crash_after_the_paid_turn_resumes_with_the_same_source_and_no_second_spend(self):
+        r = realrig(self)
+        seen = []
+
+        def boom(m, path):
+            if path.startswith("/v1/files?scope_id=") and not seen:
+                seen.append(1)
+                raise Crash()
+        r.server.hook = boom
+        with self.assertRaises(Crash):
+            r.start()
+        before = r.store.job(JOB)["data"]["source"]
+        out = r.restart()
+        self.assertEqual((out["outcome"], out["code"]), ("DONE", None), out)
+        self.assertEqual(r.store.job(JOB)["data"]["source"], before)
+        self.assertEqual(len(body(r.server, "POST", "/v1/files")), 1)
+        self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
+        self.assertEqual(r.store.spend(JOB)["by_provider"]["anthropic"], 60)
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")
+
+
+def candidate_for():
+    return agent.collect_artifacts(_FA(), JC, POL, SID)
+
+
+def _FA():
+    from tests.test_agent_adapter import FakeAgents
+    f = FakeAgents()
+    f.files = artifacts(patch_text())
+    return f
 
 
 if __name__ == "__main__":

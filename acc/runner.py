@@ -17,7 +17,7 @@ from types import MappingProxyType
 
 from . import agent, broker, events, review
 from integration import activation
-from .agent import AdapterDenied
+from .agent import AdapterDenied, _need
 from .store import DurableLedger, Store
 
 MAX_STEPS = 60
@@ -65,7 +65,7 @@ def _rid(job_id, what, n=0):
 
 class Runner:
     def __init__(self, store: Store, ledger: DurableLedger, clock, pol, *, owner, dev, api, sandbox, reviewer, remote,
-                 checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10):
+                 checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10, settle_reserve=20):
         self.store, self.ledger, self.clock, self.pol, self.owner = store, ledger, clock, pol, owner
         fx = activation.new_gate()              # production: every effect is denied; see integration.activation
         self.effects = fx
@@ -78,7 +78,7 @@ class Runner:
         self.broker = broker.Broker(ledger, remote)
         self.gate = broker.Gate(ledger, remote, checks, gate_app)
         self._reader = broker._Restricted(remote, broker.READER_OPS)
-        self.reserves = {"develop": dev_reserve, "revise": revise_reserve, "review": review_reserve}
+        self.reserves = {"develop": dev_reserve, "revise": revise_reserve, "review": review_reserve, "settle": settle_reserve}
 
     # -- entry points --------------------------------------------------------------------------------------------------
 
@@ -152,16 +152,25 @@ class Runner:
         except _Unfinished:
             return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
         if prior is None:
+            prep = getattr(self.dev, "prepare_source", None)
+            if prep is not None and "source" not in d:
+                try:
+                    src = prep(job_id, job)                      # a free upload of the exact base tree, before any paid effect
+                    review.source_digest(src)
+                    _need(src["base_sha"] == job.base_sha, "SOURCE_BASE_MISMATCH")
+                except Exception:  # noqa: BLE001
+                    return ("NEEDS_HUMAN", "SOURCE_SNAPSHOT_FAILED")
+                self._save(lease, d, source=src)                 # durable before the paid attempt can start
             self.store.attempt(lease, self.clock.now(), "develop", "1", provider="anthropic", cents=self.reserves["develop"])
             try:
-                got = self.dev.start(job_id, job)
+                got = self.dev.start(job_id, job, source=d["source"]) if "source" in d else self.dev.start(job_id, job)
                 sid = got.get("session_id")
                 if not (type(sid) is str and _SESSION.fullmatch(sid)):
                     raise ValueError("session")
             except Exception:  # noqa: BLE001
                 self.store.mark_ambiguous(lease, self.clock.now(), "develop", "1")
                 return ("NEEDS_HUMAN", "DEVELOP_AMBIGUOUS")
-            fin = self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"session_id": sid},
+            fin = self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"session_id": sid, "source": d.get("source")},
                                             actual_cents=got.get("cost_cents"))
             self._save(lease, d, step="COLLECT", session_id=sid)
             return self._cost_stop(fin)
@@ -176,7 +185,35 @@ class Runner:
             return ("PAUSED", "COST_OVER_RESERVE")
         return None
 
+    def _settle(self, lease, job_id, d):
+        """After a paid turn: read the provider's cumulative cost once the session is idle and durably book any excess over
+        what is already counted for this job (caps only admit work; they do not bound cost). One attempt per turn, never
+        repeated. Returns a stop, or None. A dev without `cumulative_cents` (a test double) has nothing to settle."""
+        read = getattr(self.dev, "cumulative_cents", None)
+        if read is None:
+            return None
+        key = str(d.get("revisions", 0))
+        try:
+            if self._existing(job_id, "settle", key) is not None:
+                return None
+        except _Unfinished:
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
+        try:
+            used = read(d["session_id"])
+        except Exception as e:  # noqa: BLE001  not idle: the figure is not final; unreadable: cost uncertain. Either way stop.
+            return ("PAUSED", "SESSION_NOT_SETTLED" if getattr(e, "code", None) == "NOT_IDLE" else "USAGE_UNREADABLE")
+        self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
+        counted = self.store.spend(job_id)["by_provider"].get("anthropic", 0) - self.reserves["settle"]
+        excess = max(0, used - counted)                          # delta against everything already booked: no double count
+        fin = self.store.finish_attempt(lease, self.clock.now(), "settle", key,
+                                        result={"cumulative_cents": used, "counted_before": counted, "excess_cents": excess},
+                                        actual_cents=excess)
+        return self._cost_stop(fin)
+
     def _step_collect(self, lease, job, job_id, d):
+        stop = self._settle(lease, job_id, d)
+        if stop:
+            return stop
         cand = agent.collect_artifacts(self.api, job, self.pol, d["session_id"])  # read-only, bounded, verified
         upd = {"step": "REVIEW", "candidate": _cand_to_j(cand)}
         if "review" not in d:
@@ -194,7 +231,8 @@ class Runner:
             try:
                 new, out = review.review_candidate(st, job, self.pol, cand, self.sandbox, self.reviewer,
                                                    request_id=_rid(job_id, "review", n),
-                                                   reserve_cents=min(self.reserves["review"], st.review_budget_cents))
+                                                   reserve_cents=min(self.reserves["review"], st.review_budget_cents),
+                                                   source=d.get("source"))
             except Exception:  # noqa: BLE001
                 self.store.mark_ambiguous(lease, self.clock.now(), "review", str(n))
                 return ("NEEDS_HUMAN", "REVIEW_AMBIGUOUS")
@@ -250,7 +288,7 @@ class Runner:
             auth = e["auth"]
         else:
             now = self.clock.now()
-            ev = review.gather_evidence(self.sandbox, job, self.pol, cand, _rid(job_id, "evidence"))
+            ev = review.gather_evidence(self.sandbox, job, self.pol, cand, _rid(job_id, "evidence"), d.get("source"))
             ttl = min(broker.MAX_TTL_SECONDS, self.store.job(job_id)["deadline"] - now)
             if ttl < 1:
                 return ("EXPIRED", "JOB_EXPIRED")

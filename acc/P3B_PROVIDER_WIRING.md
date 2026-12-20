@@ -18,3 +18,24 @@ Base: accepted PR 29 head 87f9353b8076a485fdbc579ec414be7b6c8babef. Nothing here
   started job sends zero provider requests.
 * Unverified against the live API (documented only): the `file` session resource shape and archive extraction at the mount
   path (the snapshot is a tar), budget update semantics, `usage.list_cost` on session retrieve.
+
+## Revision (review 6431642223, checkpoint 7891633395)
+
+1. **One exact source path.** The file resource mounts at `agent.SOURCE_ARCHIVE` (`/mnt/session/uploads/source.tar`); the task
+   text tells the agent to run exactly `agent.EXTRACT_COMMAND` (tar into `/workspace/source`) and to check a probe file's
+   sha256 before working. `tests/test_assembly.py::PathAndMount` takes the bytes actually uploaded and the actual session
+   resource payload, runs the exact instructed command on them, and proves the probe file reads back at the instructed path.
+   Unverified live: that the provider accepts a mount path under `/mnt/session/uploads`.
+2. **Caps are admission controls only.** `start`/`revise` report the cap as the up-front reservation. After each paid turn the
+   runner (`Runner._settle`, one `settle` attempt per turn) reads the provider's cumulative cost once the session is idle and
+   durably books the excess over everything already counted for the job (`counted_before` is read from the ledger, so a repeat
+   or a restart books nothing twice). Excess above the settle headroom (20 cents) stops the job with `COST_OVER_RESERVE`;
+   a running or unreadable figure stops it before any artifact is collected or review bought. Counted cost never falls
+   below the provider's figure; unused cap stays counted (conservative).
+3. **Durable source provenance.** `prepare_source` uploads the snapshot, the runner checkpoints `{base_sha, archive_sha256,
+   files, file_id, probe_path, probe_sha256}` before the paid attempt starts, repeats it in the develop attempt result, passes
+   it to the reviewer, and folds its hash into the evidence digest (`source_sha256`), so the review, approval and
+   authorization hashes all change with it. Restart reads it back from the store.
+
+Known limit, not added here: the runner has no wait loop. Right after `start` the session is still running, so a live job
+stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design question for the supervisor.

@@ -85,14 +85,27 @@ def _need(ok, code):
 
 # --- read-only spec -----------------------------------------------------------------------------------------------
 
-def build_specs(job, job_id: str, source_file_id: str) -> dict:
+SOURCE_ARCHIVE = "/mnt/session/uploads/source.tar"    # where the file resource is mounted: the one exact path
+SOURCE_TREE = "/workspace/source"                      # where the task instructs the agent to extract it
+EXTRACT_COMMAND = f"mkdir -p {SOURCE_TREE} && tar -xf {SOURCE_ARCHIVE} -C {SOURCE_TREE}"
+
+
+def build_specs(job, job_id: str, source_file_id: str, probe=None) -> dict:
     """Agent/environment/session payloads: no repository mount, no token, no network, no web tools, one custom tool."""
     _need(type(source_file_id) is str and _ID.fullmatch(source_file_id), "BAD_SOURCE_FILE")
+    _need(probe is None or (type(probe) is dict and set(probe) == {"path", "sha256"} and type(probe["path"]) is str
+                            and re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", probe["path"])
+                            and not {".", ".."} & set(probe["path"].split("/"))
+                            and type(probe["sha256"]) is str and _SHA256.fullmatch(probe["sha256"])), "BAD_PROBE")
     _need(not any(contains_secret(x) for x in [job.goal, *job.acceptance_criteria, *job.allowed_paths,
                                                *job.allowed_commands]), "SECRET_IN_SPEC")
     task = (f"Job {job_id}. Goal: {job.goal}\nAcceptance criteria:\n"
             + "\n".join(f"- {c}" for c in job.acceptance_criteria)
-            + "\nSource snapshot (read-only): /mnt/session/uploads/source. You may change only paths matching: "
+            + f"\nSource snapshot: the read-only archive is mounted at {SOURCE_ARCHIVE}. Before anything else run exactly: "
+              f"{EXTRACT_COMMAND}  (this one preparatory command is permitted). The source tree is then at {SOURCE_TREE}."
+            + (f" Check first: sha256sum {SOURCE_TREE}/{probe['path']} must print {probe['sha256']}; if it does not, stop "
+               f"and call {TOOL_NAME}." if probe else "")
+            + " You may change only paths matching: "
             + ", ".join(job.allowed_paths) + "\nYou may run only: " + "; ".join(job.allowed_commands)
             + f"\nCall {TOOL_NAME} for any material ambiguity. When done write candidate.patch, manifest.json "
               f"(base_sha, patch_sha256) and test-result.json (command, exit_code, tests_passed, tests_failed, "
@@ -106,7 +119,7 @@ def build_specs(job, job_id: str, source_file_id: str) -> dict:
                             GUIDANCE_TOOL]},
         "session": {"title": f"acc-{job_id}",
                     "budget": {"type": "limit", "max_list_cost": {"amount": str(job.budget_cents), "currency": "USD"}},
-                    "resources": [{"type": "file", "file_id": source_file_id, "mount_path": "/source"}],
+                    "resources": [{"type": "file", "file_id": source_file_id, "mount_path": SOURCE_ARCHIVE}],
                     "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": task}]}]}}
     assert_read_only(spec)
     return spec

@@ -93,16 +93,18 @@ def build_archive(files, contains_secret):
 
 
 class SourceUploader:
-    """`uploader(job_id, job) -> file id` for ManagedAgentsDeveloper. The digest of what was uploaded is kept per job so a
-    reviewer can compare it with a rebuild from the same base."""
+    """`uploader(job_id, job) -> provenance record` (base_sha, archive_sha256, files, file_id, probe_path, probe_sha256)."""
 
     def __init__(self, http, get, contains_secret):
         self._h, self._get, self._scan = http, get, contains_secret
-        self.digests = {}
+        self.records = {}   # a cache only: the runner stores the returned record durably before any paid effect
 
     def __call__(self, job_id, job):
         files = read_tree(self._get, job.repository, job.base_sha)
         raw, digest = build_archive(files, self._scan)
         file_id = self._h.upload(f"source-{job.base_sha[:12]}.tar", raw)
-        self.digests[job_id] = {"base_sha": job.base_sha, "archive_sha256": digest, "files": len(files), "file_id": file_id}
-        return file_id
+        probe = sorted(files)[0]
+        self.records[job_id] = rec = {"base_sha": job.base_sha, "archive_sha256": digest, "files": len(files),
+                                      "file_id": file_id, "probe_path": probe,
+                                      "probe_sha256": hashlib.sha256(files[probe]).hexdigest()}
+        return rec

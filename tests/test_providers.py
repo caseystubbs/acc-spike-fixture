@@ -10,6 +10,8 @@ from integration.providers import ProviderError
 from tests import effect_harness as eh
 from tests.test_agent_adapter import JC
 
+SRC = {"base_sha": "0" * 40, "archive_sha256": "a" * 64, "files": 2, "file_id": "file_src1", "probe_path": "README.md",
+       "probe_sha256": "b" * 64}
 KEY = "k" * 12 + "SECRETVALUE" + "9" * 12
 
 
@@ -214,9 +216,9 @@ class Developer(unittest.TestCase):
     def test_start_creates_env_agent_session_with_budget_and_sends_the_task_once(self):
         op = Opener(Resp({"id": "env_1"}), Resp({"id": "agent_1", "version": 3}), Resp({"id": "sesn_1"}), Resp({"ok": 1}))
         with eh.permitting():
-            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), lambda j, job: "file_src1", agent.build_specs, agent.check_outbound)
+            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), lambda j, job: dict(SRC, base_sha=job.base_sha), agent.build_specs, agent.check_outbound)
             got = dev.start("job1", JC)
-        self.assertEqual(got, {"session_id": "sesn_1", "cost_cents": 60})
+        self.assertEqual((got["session_id"], got["cost_cents"], got["source"]["file_id"]), ("sesn_1", 60, "file_src1"))
         urls = [(r.get_method(), r.full_url.replace("https://api.anthropic.com", "")) for r in op.reqs]
         self.assertEqual(urls, [("POST", "/v1/environments"), ("POST", "/v1/agents"), ("POST", "/v1/sessions"),
                                 ("POST", "/v1/sessions/sesn_1/events")])
@@ -235,7 +237,7 @@ class Developer(unittest.TestCase):
     def test_a_failed_step_raises_so_the_runner_marks_the_attempt_ambiguous(self):
         op = Opener(Resp({"id": "env_1"}), urllib.error.HTTPError("u", 500, "m", {}, None))
         with eh.permitting():
-            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), lambda j, job: "file_src1", agent.build_specs, agent.check_outbound)
+            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), lambda j, job: dict(SRC, base_sha=job.base_sha), agent.build_specs, agent.check_outbound)
             with self.assertRaises(ProviderError):
                 dev.start("job1", JC)
 
