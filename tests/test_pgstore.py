@@ -17,28 +17,19 @@ from tests import test_runner as tr
 ROOT = Path(__file__).resolve().parents[1]
 H = "a" * 64
 LIM = store.Limits(150, 200, 10, (("anthropic", 300), ("openai", 300)))
-_SERVER = None
-
-
-def setUpModule():
-    global _SERVER
-    _SERVER = pl.start()
-
-
-def tearDownModule():
-    if _SERVER:
-        pl.stop(_SERVER)
+def _server():
+    return pl.shared()
 
 
 class PgCase(unittest.TestCase):
     n = 0
 
     def setUp(self):
-        if not _SERVER:
+        if not _server():
             self.skipTest("local PostgreSQL unavailable: conformance UNRUN")
         PgCase.n += 1
         self.db = f"t{os.getpid()}_{PgCase.n}"
-        admin = pl.Connection(_SERVER)
+        admin = pl.Connection(_server())
         admin.run(f"create database {self.db};", expect_rows=False)
         admin.close()
         self.opened = []
@@ -48,7 +39,7 @@ class PgCase(unittest.TestCase):
             c.close()
 
     def connect(self):
-        c = pl.Connection(_SERVER, self.db)
+        c = pl.Connection(_server(), self.db)
         self.opened.append(c)
         return c
 
@@ -68,7 +59,7 @@ class PgCase(unittest.TestCase):
     def race(self, ops, limits=LIM):
         gate = os.path.join(tempfile.mkdtemp(), "go")
         env = dict(os.environ, ACC_TEST_LIMITS=json.dumps([limits.per_job_cents, limits.global_cents, limits.buffer_cents, limits.providers]))
-        ps = [subprocess.Popen([sys.executable, "-B", "-m", "tests.pg_worker", _SERVER, self.db, json.dumps(o), gate], cwd=ROOT, env=env,
+        ps = [subprocess.Popen([sys.executable, "-B", "-m", "tests.pg_worker", _server(), self.db, json.dumps(o), gate], cwd=ROOT, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for o in ops]
         import time
         time.sleep(1.0)                                                      # both processes are connected and waiting
@@ -251,7 +242,7 @@ class DriverShapedAndHostile(PgCase):
         self.assertTrue(all(type(v) is int for v in (pg.store.spend()["total_cents"], pg.store.job(tr.JOB)["budget"])))
 
     def hostile_default(self):
-        c = pl.Connection(_SERVER)
+        c = pl.Connection(_server())
         c.run(f"alter database {self.db} set default_transaction_isolation = 'repeatable read';", expect_rows=False)
         c.close()
 
@@ -344,12 +335,12 @@ class Provenance(PgCase):
         self.assertEqual(pgstore.read_provenance(self.connect)["digest"], first["digest"])
         PgCase.n += 1
         db2 = f"t{os.getpid()}_{PgCase.n}"
-        admin = pl.Connection(_SERVER)
+        admin = pl.Connection(_server())
         admin.run(f"create database {db2};", expect_rows=False)
         admin.close()
-        s2 = pgstore.PgStore(lambda: pl.Connection(_SERVER, db2), LIM)
+        s2 = pgstore.PgStore(lambda: pl.Connection(_server(), db2), LIM)
         s2.close()
-        other = pgstore.read_provenance(lambda: pl.Connection(_SERVER, db2))
+        other = pgstore.read_provenance(lambda: pl.Connection(_server(), db2))
         self.assertNotEqual(other["digest"], first["digest"])
         self.assertEqual(other["schema_sha256"], first["schema_sha256"])
 

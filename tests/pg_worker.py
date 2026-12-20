@@ -14,7 +14,13 @@ LIM = store.Limits(*json.loads(os.environ["ACC_TEST_LIMITS"])[:3], tuple(map(tup
 
 def main(sock, db, op, gate):
     o = json.loads(op)
-    s = pgstore.PgStore(lambda: pl.Connection(sock, db), LIM)
+    if os.environ.get("ACC_TEST_WITNESS"):
+        from acc import pgwitness
+        from witness import protocol as wp
+        s = pgwitness.WitnessedPgStore(lambda: pl.Connection(sock, db), LIM, wp.LocalWitness(os.environ["ACC_TEST_WITNESS"]))
+        s.start()
+    else:
+        s = pgstore.PgStore(lambda: pl.Connection(sock, db), LIM)
     while not os.path.exists(gate):
         time.sleep(0.005)
     try:
