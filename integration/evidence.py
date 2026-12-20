@@ -97,8 +97,11 @@ def collect(gh_app, gh_inst, cfg, *, job, pr, head_sha, artifact_sha256, now):
         res = shadow.shadow_decide(gh_inst, pr, cfg.receipt_issue)
         if not res.decision.allowed or res.decision.receipt_id != row["id"] or res.receipt_comment_id != ids[pr]:
             raise EvidenceDenied("PR_OR_DIFF_MISMATCH")
-        cur = shadow.GateTransport(gh_inst).get_pr(config.REPO, pr)
-        if not isinstance(cur, dict) or cur.get("head_sha") != head_sha or not isinstance(cur.get("base_sha"), str):
+        gt = shadow.GateTransport(gh_inst)                                       # final re-read: exactly the verified state, or deny
+        cur = gt.get_pr(config.REPO, pr)
+        if not isinstance(cur, dict) or (cur.get("state"), cur.get("merged"), cur.get("draft"), cur.get("base_ref"), cur.get("head_repo"),
+                                         cur.get("base_sha"), cur.get("head_sha"), cur.get("number")) != (
+                "open", False, False, "main", config.REPO, row["base_sha"], head_sha, pr) or gt.get_main_sha(config.REPO) != row["base_sha"]:
             raise EvidenceDenied("PR_OR_DIFF_MISMATCH")
         code, expires = authority.evaluate_ex(comments, job, head_sha, now)
         if code is not None or not _int(expires):
@@ -115,7 +118,7 @@ def collect(gh_app, gh_inst, cfg, *, job, pr, head_sha, artifact_sha256, now):
     except http.TransportError:
         raise EvidenceDenied("SOURCE_UNAVAILABLE") from None
     vals = {"repo": config.REPO, "app_id": cfg.app_b_id, "installation_id": cfg.app_b_installation_id, "pr": pr,
-            "base_sha": cur["base_sha"], "head_sha": head_sha, "artifact_sha256": artifact_sha256, "receipt_id": row["id"],
+            "base_sha": row["base_sha"], "head_sha": head_sha, "artifact_sha256": artifact_sha256, "receipt_id": row["id"],
             "receipt_comment_id": ids[pr], "check_run_id": r["id"], "job": job, "authority_expires_at": expires, "observed_at": now}
     return Evidence(**vals, seal=_seal(vals))
 

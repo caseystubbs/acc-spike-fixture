@@ -144,6 +144,26 @@ class Collect(unittest.TestCase):
             self.assertEqual(denied(**kw), "BAD_SUBJECT", kw)
 
 
+class Rereads(unittest.TestCase):
+    def test_a_pr_that_changes_on_the_final_read_cannot_seal_a_base_the_receipt_does_not_name(self):
+        for later in (dict(PR, base={"ref": "main", "sha": OTHER}, state="closed"), dict(PR, base={"ref": "main", "sha": OTHER}),
+                      dict(PR, state="closed"), dict(PR, draft=True), dict(PR, merged=True),
+                      dict(PR, head={"sha": HEAD, "repo": {"full_name": "x/y"}})):
+            seen = []
+
+            class Flip(Source):
+                def __call__(s, req, timeout):
+                    if req.full_url.endswith(f"/pulls/12") and req.get_header("Accept") == "application/vnd.github+json":
+                        seen.append(1)
+                        s.routes[f"/repos/{R}/pulls/12"] = PR if len(seen) <= 2 else later    # reads 1 and 2 are the gate's; 3 is mine
+                    return super().__call__(req, timeout)
+            self.assertEqual(denied(src=Flip()), "PR_OR_DIFF_MISMATCH", later)
+            self.assertEqual(len(seen), 3)
+        ev = collect()
+        self.assertEqual(ev.base_sha, BASE)
+        self.assertEqual(evidence.check(ev, dict(EXPECT, receipt_id=ev.receipt_id, base_sha=OTHER), NOW), "BINDING_MISMATCH:base_sha")
+
+
 class Bound(unittest.TestCase):
     def test_each_binding_is_exact_and_every_binding_must_be_named(self):
         ev = collect()
