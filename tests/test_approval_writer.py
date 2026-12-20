@@ -8,7 +8,9 @@ from deploy import approval_writer as aw
 from integration import config
 from signing import jwt as sjwt
 from tests import test_signing as ts
-from tests.test_gate_verifier import HEAD, OTHER
+import hashlib
+
+from tests.test_gate_verifier import BASE, HEAD, OTHER, SPIKE_DIFF
 from tests.test_integration import FakeGH, R, comment, pr_routes
 
 CFG = config.Config(app_b_id=ts.B_ID, app_b_installation_id=ts.B_INST, app_c_id=ts.C_ID, app_c_installation_id=ts.C_INST)
@@ -51,7 +53,8 @@ class Writer(unittest.TestCase):
         gh, t, p = rig()
         self.assertEqual(go(gh, t, p), [{"pr": 12, "head": HEAD, "outcome": "WRITTEN"}])
         self.assertEqual([(b["name"], b["head_sha"], b["status"], b["conclusion"]) for b in p.bodies], [("acc/gate", HEAD, "completed", "success")])
-        self.assertEqual(go(gh, t, p)[0]["outcome"], "ALREADY_PRESENT")                    # idempotent: never a second run
+        self.assertEqual(go(gh, t, p)[0]["code"], "ALREADY_PRESENT")                       # idempotent: never a second run
+        self.assertEqual(len([c for c in t.calls if c[0] == "POST"]), 1)                   # and no token minted for it
         self.assertEqual(len(p.bodies), 1)
         self.assertTrue(all(m == "GET" or "/access_tokens" in path for m, path, _ in t.calls))   # only the vetted token path writes
 
@@ -73,7 +76,7 @@ class Writer(unittest.TestCase):
         self.assertEqual(go(gh, t, p), [{"outcome": "PR_LIST_UNREADABLE_OR_UNBOUNDED"}])
         gh, t, p = rig()
         gh.routes[RUNS] = None
-        self.assertEqual(go(gh, t, p)[0]["outcome"], "CHECKS_UNREADABLE")
+        self.assertEqual(go(gh, t, p)[0]["code"], "CHECKS_UNREADABLE")
         gh, t, p = rig(readback=False)
         self.assertEqual(go(gh, t, p)[0]["outcome"], "READBACK_MISMATCH")
         gh, t, p = rig(app=999)
@@ -102,3 +105,50 @@ class Writer(unittest.TestCase):
             with redirect_stdout(buf):
                 self.assertEqual(aw.main(argv, e), 2)
             self.assertEqual(json.loads(buf.getvalue()), {"error": why})
+
+
+class Racing(ts.Fake):
+    """A transport whose token request (the moment between the decision and the effect) changes the world once."""
+
+    def __init__(self, change, *a, **k):
+        super().__init__(*a, **k)
+        self.change, self.fired = change, False
+
+    def request(self, method, path, bearer, body=None):
+        if method == "POST" and not self.fired:
+            self.fired = True
+            self.change()
+        return super().request(method, path, bearer, body)
+
+
+PR_PATH = f"/repos/{R}/pulls/12"
+COMMENTS = f"/repos/{R}/issues/6/comments?per_page=100&page=1"
+DIFF = (PR_PATH, "application/vnd.github.diff")
+
+
+class Race(unittest.TestCase):
+    def test_anything_that_changes_between_the_decision_and_the_effect_denies_it(self):
+        pr = lambda gh: gh.routes[PR_PATH]
+        cases = {
+            "head moved": (lambda gh: pr(gh)["head"].update(sha=OTHER), "CHANGED_BEFORE_EFFECT"),
+            "base moved": (lambda gh: pr(gh)["base"].update(sha=OTHER), "CHANGED_BEFORE_EFFECT"),
+            "main moved": (lambda gh: gh.routes.update({f"/repos/{R}/git/ref/heads/main": {"object": {"sha": OTHER}}}), "CHANGED_BEFORE_EFFECT"),
+            "pr closed": (lambda gh: pr(gh).update(state="closed"), "CHANGED_BEFORE_EFFECT"),
+            "now draft": (lambda gh: pr(gh).update(draft=True), "CHANGED_BEFORE_EFFECT"),
+            "diff changed": (lambda gh: gh.raws.update({DIFF: SPIKE_DIFF + b"\n"}), "CHANGED_BEFORE_EFFECT"),
+            "receipt gone": (lambda gh: gh.routes.update({COMMENTS: []}), "CHANGED_BEFORE_EFFECT"),
+            "receipt edited": (lambda gh: gh.routes.update({COMMENTS: [comment(1, edited=True)]}), "CHANGED_BEFORE_EFFECT"),
+            "halt posted": (lambda gh: gh.routes.update({COMMENTS: [comment(1), comment(2, "HALT-V1 {}", app={"id": 1, "slug": "x"})]}),
+                            "HALTED_OR_UNREADABLE"),
+            "check appeared": (lambda gh: gh.routes.update({RUNS: {"total_count": 1, "check_runs": [{"name": "acc/gate"}]}}), "ALREADY_PRESENT"),
+        }
+        for name, (change, code) in cases.items():
+            gh, _, p = rig()
+            t = Racing(lambda gh=gh, change=change: change(gh), ts.B_ID, ts.KEY_B, ts.B_INST, ts.PERM_B)
+            r = go(gh, t, p)
+            self.assertEqual((r[0].get("outcome"), r[0].get("code"), p.bodies), ("DENIED", code, []), name)
+
+    def test_the_check_is_posted_to_exactly_the_head_the_verifier_allowed_even_when_the_listed_head_differs_later(self):
+        gh, t, p = rig()
+        self.assertEqual(go(gh, t, p)[0]["outcome"], "WRITTEN")
+        self.assertEqual(p.bodies[0]["head_sha"], HEAD)

@@ -14,3 +14,33 @@ The only write is `POST /repos/{REPO}/check-runs` with a fixed body. It never me
   adding the cron schedule, after review of this PR. App B's key and read-only token are already set there (names verified, values never read).
 - Independent recovery authority: nothing readable from GitHub can attest a database restore. The first job uses no database, so
   it does not need one; Phase 2 (persistent coordinator) does.
+
+## Revision: exact-candidate binding (supervisor review of PR #29)
+
+The race: `shadow_decide` authorized one candidate, then the writer re-fetched the PR and posted `success` to whatever head
+it saw. Now the writer reads the PR *before* the decision and carries that exact `(head, base)` through. Immediately before
+the token is minted, and again immediately before the single POST, `_still_exact` re-reads current evidence and denies if
+any of these differ: halt state, PR still open/non-draft/unmerged against `main`, head, base, `main` tip, the same RECEIPT-V1
+comment id, the receipt's head/base, the receipt's `diff_sha256` against the live raw diff, and that no `acc/gate` check
+exists. The check body always uses the verified head, never a re-fetched one. `tests/test_approval_writer.py::Race` changes
+the world at the first token request (between decision and effect) for ten different mutations and asserts no check is
+posted and the denial code is exact. A residual window of one HTTP round trip between the last re-read and the POST remains
+(GitHub offers no compare-and-set on check creation); it cannot post to a different head, only to the verified one.
+
+## Provider transports (offline, `integration/providers.py`, `tests/test_providers.py`)
+
+* `OpenAIReviewer(api_key)` is the runner's `reviewer(req)`: `POST /v1/responses`, model `gpt-6.2-sol`, `store=false`,
+  `max_output_tokens=3000`, strict `json_schema` from `acc.review.REVIEW_SCHEMA`, cost from the response `usage` rounded up
+  to cents; missing usage is an error (cost unknown, runner pauses).
+* `ManagedAgentsHttp(api_key)` is the read/send transport `acc.agent.GuardedTransport` wraps (sessions, events with bounded
+  pagination, files, bounded download, event send) plus a closed `create` for environment/agent/session.
+  `ManagedAgentsDeveloper` is `dev.start/revise` using `acc.agent.build_specs` (read-only mount, no network, web tools off,
+  session budget cap). Revise reports unknown cost until a verified usage read exists.
+* Production: each class takes its gate from `activation.new_gate()` (always denies); the key is a constructor argument,
+  nothing reads the environment, no SDK. Not wired into any entrypoint; no request has ever been sent.
+* Beta header `managed-agents-2026-04-01` and `anthropic-version 2026-10-21` are from Anthropic's published reference; the
+  session `resources` entry for the source file and the usage field for real cost are unverified against the live API.
+
+Credentials (names only, no values read): per issue #6 the provider keys live in GitHub environment `acc-trusted`
+(main-only); the Railway `acc-approval-gate` service holds only `ACC_APP_B_PRIVATE_KEY` and `ACC_READONLY_TOKEN`. The
+environment secret names could not be enumerated from this container (the proxy returns 403 for that API).

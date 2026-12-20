@@ -6,6 +6,7 @@ acc/gate run already on that head and the installation scoped to checks:write, i
 exact head and reads it back (name, head, app id, success). It writes nothing else: the only write path is POST /repos/{REPO}/check-runs
 with a fixed body shape. App B only holds checks:write; branch protection (which pins App B's id) is what makes the run matter, and a
 merge still happens only through the protected process. No receipt, no check. Needs independent review before it is deployed."""
+import hashlib
 import json
 import os
 import re
@@ -85,24 +86,32 @@ def run(cfg, key_pem, gh, transport, poster, clock):
     if not isinstance(prs, list) or len(prs) >= 100:
         return [{"outcome": "PR_LIST_UNREADABLE_OR_UNBOUNDED"}]
     client = None
+    gt = shadow.GateTransport(gh)
     for p in prs:
         n = p.get("number") if isinstance(p, dict) else None
-        res = shadow.shadow_decide(gh, n, cfg.receipt_issue) if isinstance(n, int) and not isinstance(n, bool) else None
-        if res is None or not res.decision.allowed:
-            out.append({"pr": n, "outcome": "DENIED", "code": getattr(getattr(res, "decision", None), "code", "BAD_PR")})
+        if not isinstance(n, int) or isinstance(n, bool):
+            out.append({"pr": n, "outcome": "DENIED", "code": "BAD_PR"})
             continue
-        head = shadow.GateTransport(gh).get_pr(config.REPO, n)["head_sha"]
-        runs = gh.json(f"/repos/{config.REPO}/commits/{head}/check-runs?per_page=100")
-        got = runs.get("check_runs") if isinstance(runs, dict) else None
-        if not isinstance(got, list) or runs.get("total_count") != len(got):
-            out.append({"pr": n, "head": head, "outcome": "CHECKS_UNREADABLE"})
+        pre = gt.get_pr(config.REPO, n)                              # the candidate this pass is about: exact head and base
+        res = shadow.shadow_decide(gh, n, cfg.receipt_issue)
+        if not isinstance(pre, dict) or not res.decision.allowed:
+            out.append({"pr": n, "outcome": "DENIED", "code": res.decision.code})
             continue
-        if any(isinstance(r, dict) and r.get("name") == CHECK for r in got):
-            out.append({"pr": n, "head": head, "outcome": "ALREADY_PRESENT"})
+        head, base = pre["head_sha"], pre["base_sha"]
+        if not (SHA.fullmatch(str(head)) and SHA.fullmatch(str(base))):
+            out.append({"pr": n, "outcome": "DENIED", "code": "BAD_REFS"})
+            continue
+        why = _still_exact(gh, gt, cfg, n, head, base, res.decision.receipt_id, clock())       # cheap: no token for a PR with nothing to do
+        if why:
+            out.append({"pr": n, "head": head, "outcome": "DENIED", "code": why})
             continue
         try:
             client = client or st.InstallationClient("B", cfg.app_b_id, cfg.app_b_installation_id, key_pem, transport, clock)
             tok = client.mint_token()
+            why = _still_exact(gh, gt, cfg, n, head, base, res.decision.receipt_id, clock())     # immediately before the effect
+            if why:
+                out.append({"pr": n, "head": head, "outcome": "DENIED", "code": why})
+                continue
             poster.create(tok.authorization_header()["Authorization"], {
                 "name": CHECK, "head_sha": head, "status": "completed", "conclusion": "success",
                 "output": {"title": "acc/gate verified", "summary": f"receipt {res.decision.receipt_id} matched the current PR, base and diff"}})
@@ -113,6 +122,32 @@ def run(cfg, key_pem, gh, transport, poster, clock):
         except (sjwt.SigningError, http.TransportError) as e:
             out.append({"pr": n, "head": head, "outcome": "FAILED", "code": str(getattr(e, "code", None) or e)})
     return out
+
+
+def _still_exact(gh, gt, cfg, n, head, base, receipt_id, now):
+    """The candidate the verifier allowed (head, base, raw diff, receipt) must be exactly what is current right now, with no halt and
+    no existing run. Returns a denial code or None. Nothing is carried over from the first read except the values to compare."""
+    if _halted(gh, cfg, now):
+        return "HALTED_OR_UNREADABLE"
+    cur = gt.get_pr(config.REPO, n)
+    if not isinstance(cur, dict) or (cur.get("state"), cur.get("merged"), cur.get("draft"), cur.get("base_ref"), cur.get("head_repo"),
+                                     cur.get("head_sha"), cur.get("base_sha")) != ("open", False, False, "main", config.REPO, head, base):
+        return "CHANGED_BEFORE_EFFECT"
+    if gt.get_main_sha(config.REPO) != base:
+        return "CHANGED_BEFORE_EFFECT"
+    comments = receipt.read_all_comments(gh, cfg.receipt_issue)
+    row = receipt.read_receipts(comments)[0].by_pr.get((config.REPO, n)) if comments is not None else None
+    raw = gt.get_diff(config.REPO, n, head)
+    if row is None or row["id"] != receipt_id or (row["head_sha"], row["base_sha"]) != (head, base) \
+            or not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != row["diff_sha256"]:
+        return "CHANGED_BEFORE_EFFECT"
+    runs = gh.json(f"/repos/{config.REPO}/commits/{head}/check-runs?per_page=100")
+    got = runs.get("check_runs") if isinstance(runs, dict) else None
+    if not isinstance(got, list) or runs.get("total_count") != len(got):
+        return "CHECKS_UNREADABLE"
+    if any(isinstance(r, dict) and r.get("name") == CHECK for r in got):
+        return "ALREADY_PRESENT"
+    return None
 
 
 def main(argv, env, transport=None, poster=None, gh=None, clock=None):
@@ -127,7 +162,7 @@ def main(argv, env, transport=None, poster=None, gh=None, clock=None):
     gh = gh or http.GitHubRead(http.HttpGetTransport(env["ACC_READONLY_TOKEN"]))
     res = run(cfg, env[KEY_VAR].encode(), gh, transport or st.BoundedTransport(), poster or CheckPoster(), clock or (lambda: int(time.time())))
     print(json.dumps({"results": res}))
-    return 0 if all(r["outcome"] in ("WRITTEN", "DENIED", "ALREADY_PRESENT") for r in res) else 1
+    return 0 if all(r["outcome"] in ("WRITTEN", "DENIED") or r.get("code") == "ALREADY_PRESENT" for r in res) else 1
 
 
 if __name__ == "__main__":
