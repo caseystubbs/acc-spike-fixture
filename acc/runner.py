@@ -65,7 +65,8 @@ def _rid(job_id, what, n=0):
 
 class Runner:
     def __init__(self, store: Store, ledger: DurableLedger, clock, pol, *, owner, dev, api, sandbox, reviewer, remote,
-                 checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10, settle_reserve=20):
+                 checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10, settle_reserve=20, waiter=None, settle_wait_seconds=0,
+                 settle_poll_seconds=5):
         self.store, self.ledger, self.clock, self.pol, self.owner = store, ledger, clock, pol, owner
         fx = activation.new_gate()              # production: every effect is denied; see integration.activation
         self.effects = fx
@@ -78,6 +79,8 @@ class Runner:
         self.broker = broker.Broker(ledger, remote)
         self.gate = broker.Gate(ledger, remote, checks, gate_app)
         self._reader = broker._Restricted(remote, broker.READER_OPS)
+        # bounded wait for a running session to go idle. `waiter(seconds)` is injected; None keeps the stop-at-once behaviour.
+        self.waiter, self.settle_wait, self.settle_poll = waiter, int(settle_wait_seconds), max(1, int(settle_poll_seconds))
         self.reserves = {"develop": dev_reserve, "revise": revise_reserve, "review": review_reserve, "settle": settle_reserve}
 
     # -- entry points --------------------------------------------------------------------------------------------------
@@ -198,13 +201,28 @@ class Runner:
                 return None
         except _Unfinished:
             return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
-        try:
-            used = read(d["session_id"])
-        except Exception as e:  # noqa: BLE001  not idle: the figure is not final; unreadable: cost uncertain. Either way stop.
-            c = getattr(e, "code", None)
-            if c in ("BUDGET_PAUSED", "GUIDANCE_PENDING"):
-                return ("NEEDS_HUMAN", c)                            # idle, but the work is not finished
-            return ("PAUSED", "SESSION_NOT_SETTLED" if c == "NOT_IDLE" else "USAGE_UNREADABLE")
+        used = None
+        for _ in range(self.settle_wait // self.settle_poll + 2):          # bounded: never an open-ended loop
+            try:
+                used = read(d["session_id"])
+                break
+            except Exception as e:  # noqa: BLE001
+                if getattr(e, "code", None) != "NOT_IDLE":
+                    return ("PAUSED", "USAGE_UNREADABLE")                 # idle but unverifiable: cost uncertain, no retry
+            if self.waiter is None or self.settle_wait <= 0:
+                return ("PAUSED", "SESSION_NOT_SETTLED")
+            now = self.clock.now()
+            dk = f"settle_deadline_{key}"
+            if dk not in d:
+                self._save(lease, d, **{dk: now + self.settle_wait})      # durable: a restart cannot extend the wait
+            if now >= d[dk]:
+                return ("PAUSED", "SESSION_SETTLE_TIMEOUT")
+            stop = self.store.check(lease, now)                          # renews the lease; cancel, deadline and halt still bind
+            if stop:
+                raise AdapterDenied(stop)
+            self.waiter(self.settle_poll)
+        if used is None:
+            return ("PAUSED", "SESSION_SETTLE_TIMEOUT")
         self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
         counted = self.store.spend(job_id)["by_provider"].get("anthropic", 0) - self.reserves["settle"]
         excess = max(0, used - counted)                          # delta against everything already booked: no double count

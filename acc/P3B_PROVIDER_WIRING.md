@@ -48,3 +48,13 @@ stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design qu
   reserving or sending) and `revise` itself require idle AND latest stop reason `end_turn`; `budget_reached`,
   `requires_action` or anything else is a fixed stop (`BUDGET_PAUSED`, `GUIDANCE_PENDING`, `NOT_FINISHED`) and no budget
   change or event is sent. The same check gates `cumulative_cents`, so a budget-paused turn is never collected.
+
+## P3C (separate branch): bounded wait for SESSION_NOT_SETTLED
+
+`Runner(..., waiter=fn, settle_wait_seconds=N, settle_poll_seconds=M)`. Inside the existing `_settle`, a `NOT_IDLE` read now
+polls up to N seconds through the injected `waiter` (no sleep in the package; production passes none, which keeps the stop-at-once
+behaviour). The deadline is checkpointed on first wait (a restart cannot extend it), each poll calls `store.check` (renews
+the lease; cancel, job deadline and sticky halt still bind). Outcomes: settled -> books the delta and continues; deadline ->
+terminal `PAUSED SESSION_SETTLE_TIMEOUT`; idle but usage missing or malformed -> `PAUSED USAGE_UNREADABLE` with no wait.
+The develop attempt is already DONE before any wait, so a crash and restart resumes at the settle and never starts a second
+paid turn. Tests: `tests/test_settle_wait.py`.
