@@ -14,6 +14,7 @@ import re
 
 from . import agent, review
 from .agent import AdapterDenied, _need, _path_ok
+from integration import activation
 from .policy import Policy
 
 MAX_TTL_SECONDS = 900
@@ -30,6 +31,8 @@ _AUTH_KEYS = {"v", "auth_id", "job_id", "repo", "base_branch", "base_sha", "head
 WRITER_OPS = frozenset({"read_base", "read_branch", "find_pr", "prepare_tree", "create_branch_commit", "open_pr"})
 READER_OPS = frozenset({"read_base", "read_branch", "find_pr"})
 CHECK_OPS = frozenset({"identity", "publish_check", "list_checks"})
+EFFECT_WRITER_OPS = frozenset({"create_branch_commit", "open_pr"})
+EFFECT_CHECK_OPS = frozenset({"publish_check"})
 LIVE = frozenset({"ISSUED", "WRITING", "AMBIGUOUS", "WRITTEN"})
 
 
@@ -170,7 +173,9 @@ def _pr_body(a: dict) -> str:  # fixed template from trusted fields only: no age
 class Broker:
     def __init__(self, ledger: Ledger, writer):
         self._ledger = ledger
-        self._w = _Restricted(writer, WRITER_OPS)  # no check publishing, no merge, no ref deletion
+        fx = activation.new_gate()                   # production: every effect is denied
+        # no check publishing, no merge, no ref deletion; the two writes also pass the activation gate (reads do not)
+        self._w = fx.wrap(_Restricted(writer, WRITER_OPS), EFFECT_WRITER_OPS, "branch_or_pr_write")
 
     def execute(self, auth, job, pol: Policy, candidate: dict, now: int) -> dict:
         try:
@@ -316,7 +321,8 @@ class Gate:
     def __init__(self, ledger: Ledger, reader, checks, pinned_app_id: int):
         self._ledger = ledger
         self._r = _Restricted(reader, READER_OPS)  # cannot write
-        self._c = _Restricted(checks, CHECK_OPS)   # cannot write branches or merge
+        fx = activation.new_gate()
+        self._c = fx.wrap(_Restricted(checks, CHECK_OPS), EFFECT_CHECK_OPS, "check_publish")   # cannot write branches or merge
         self._app = pinned_app_id
 
     def _verify(self, proof, now, *, need_unattempted):

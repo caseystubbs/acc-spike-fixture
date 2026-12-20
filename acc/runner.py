@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 
 from . import agent, broker, events, review
+from integration import activation
 from .agent import AdapterDenied
 from .store import DurableLedger, Store
 
@@ -66,7 +67,14 @@ class Runner:
     def __init__(self, store: Store, ledger: DurableLedger, clock, pol, *, owner, dev, api, sandbox, reviewer, remote,
                  checks, gate_app, poster, dev_reserve=60, revise_reserve=40, review_reserve=10):
         self.store, self.ledger, self.clock, self.pol, self.owner = store, ledger, clock, pol, owner
-        self.dev, self.api, self.sandbox, self.reviewer, self.poster = dev, api, sandbox, reviewer, poster
+        fx = activation.new_gate()              # production: every effect is denied; see integration.activation
+        self.effects = fx
+        # every provider, write, check and comment effect goes through the one gate; reads and pure logic do not
+        self.dev = fx.wrap(dev, ("start", "revise"), "provider_developer")
+        self.sandbox = fx.wrap(sandbox, ("evaluate",), "provider_sandbox")
+        self.reviewer = fx.wrap_callable(reviewer, "provider_reviewer")
+        self.poster = fx.wrap(poster, ("post",), "comment_post")
+        self.api = agent.GuardedTransport(api)
         self.broker = broker.Broker(ledger, remote)
         self.gate = broker.Gate(ledger, remote, checks, gate_app)
         self._reader = broker._Restricted(remote, broker.READER_OPS)

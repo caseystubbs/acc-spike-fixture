@@ -183,7 +183,9 @@ class GuardedTransport:
     """Wraps a transport; exposes read methods and a send that can only carry exactly-shaped, secret-free events."""
 
     def __init__(self, inner):
+        from integration import activation
         self._i = inner
+        self._fx = activation.new_gate()        # production: sending is denied
 
     def get_session(self, sid):
         return self._i.get_session(sid)
@@ -202,7 +204,7 @@ class GuardedTransport:
         _need(type(events) is list and 1 <= len(events) <= 2, "SEND_SHAPE")
         for e in events:
             check_outbound(e)
-        return self._i.send_events(sid, events)
+        return self._fx.call("provider_send", self._i.send_events, sid, events)
 
 
 # --- guidance round trip ------------------------------------------------------------------------------------------
@@ -323,7 +325,7 @@ def resume_with_answer(api, job, pol: Policy, req: dict, answer: dict) -> dict:
 def deny_unexpected_call(api, session_id: str, tool_use_id: str) -> None:
     """Refuse a tool call that needs approval and is not the guidance tool. Never approves."""
     _need(type(tool_use_id) is str and _ID.fullmatch(tool_use_id), "BAD_TOOL_USE_ID")
-    GuardedTransport(api).send_events(session_id, [{"type": "user.tool_confirmation", "tool_use_id": tool_use_id,
+    (api if isinstance(api, GuardedTransport) else GuardedTransport(api)).send_events(session_id, [{"type": "user.tool_confirmation", "tool_use_id": tool_use_id,
                                                     "result": "deny", "deny_message": "Not permitted."}])
 
 
@@ -419,7 +421,7 @@ def parse_patch(text: str, allowed_paths, pol: Policy) -> dict:
 
 def collect_artifacts(api, job, pol: Policy, session_id: str) -> dict:
     """Read the session's outputs and return a bounded, verified candidate. Everything in it is an untrusted claim."""
-    g = GuardedTransport(api)
+    g = api if isinstance(api, GuardedTransport) else GuardedTransport(api)
     listed = g.list_files(session_id)
     _need(type(listed) is list and len(listed) <= MAX_FILES, "TOO_MANY_FILES")
     by = {}
