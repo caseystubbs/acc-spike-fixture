@@ -37,3 +37,14 @@ Fail-closed on missing data: absent or inconsistent `total_count`, empty or shor
 `paid-review` step, and a jobs `total_count` that differs from the list all refuse the run. Base and head SHA are both rechecked after
 the diff fetch. The cost bound adds a 2,000-byte framing margin. Rates must have been re-verified within 14 days (`RATES_VERIFIED_ON`
 in `review_pr.py`; bump it only in a reviewed PR after checking the provider's current rates and the project/key caps).
+
+## Phase 1 one-shot (supersedes the per-PR+SHA claim)
+
+The reviewer key's $0.25 cumulative cap cannot be read, so the claim is a GLOBAL one-shot latch: any other run of `acc-review` whose
+`paid-review` step started (any PR, any SHA, any outcome, or still running) blocks every later paid run, and also the free provider
+preflight, until a reviewed PR raises `RECONCILED_THROUGH_RUN_ID` after reconciling the spend. `PRIOR_SPEND_CENTS` (1) + the 15c per-run
+cap must stay <= `KEY_CAP_CENTS` (25), checked at run time. The latch covers retained run history only (same bound as above).
+
+Post-call validation is strict: duplicate JSON keys refused; usage requires integer (not boolean) input/output tokens and
+`0 <= cached_tokens <= input_tokens` (missing details fail, never default to zero); findings must be exactly `{file, line, issue}`
+with `file` among the diff's files, `1 <= line <= 1,000,000`, bounded printable text, at most 10 each; rationale <= 600 chars.

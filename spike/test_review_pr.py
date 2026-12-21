@@ -66,7 +66,7 @@ class OA:
         self.calls, self.key_ok, self.boom, self.http, self.model_id = [], key_ok, boom, http, "gpt-6.2-sol"
         self.resp = {"status": status, "usage": usage or {"input_tokens": 1000, "output_tokens": 200,
                                                           "input_tokens_details": {"cached_tokens": 0}},
-                     "output": [{"type": "message", "content": [{"type": "output_text", "text": text if text is not None else json.dumps(review or GOOD)}]}]}
+                     "output": [{"type": "message", "content": [{"type": "output_text", "text": text if text is not None else json.dumps(GOOD if review is None else review)}]}]}
 
     def __call__(self, method, path, raw):
         self.calls.append((method, path))
@@ -117,7 +117,7 @@ class Tests(unittest.TestCase):
                  ("DIFF_UNAVAILABLE_OR_TOO_LARGE", dict(net=Net(diff=big))), ("DIFF_UNAVAILABLE_OR_TOO_LARGE", dict(net=Net(diff=b""))),
                  ("DIFF_NOT_UTF8", dict(net=Net(diff=b"\xff\xfe"))),
                  ("SECRET_SHAPED_TEXT_IN_DIFF", dict(net=Net(diff=b"+k = 'ghp_" + b"a" * 20 + b"'\n"))),
-                 ("ALREADY_CLAIMED_NO_RETRY", dict(net=Net(runs=[run_rec(1)]))),
+                 ("GLOBAL_ONE_SHOT_LATCHED", dict(net=Net(runs=[run_rec(1)]))),
                  ("REQUEST_TOO_LARGE", dict(net=Net(diff=b"x" * 20_000 + b"\n" * 40_000))),
                  ("WORST_CASE_COST_ABOVE_CAP", dict(net=Net(diff=b"x" * 30_000), env={"REVIEW_CAP_CENTS": "5"}))]
         for want, kw in cases:
@@ -144,7 +144,7 @@ class Tests(unittest.TestCase):
 
     def test_malformed_and_inconsistent_post_call_output_is_recorded_billed_and_failed(self):
         bad = [({"text": "not json"}, "UNEXPECTED"), ({"review": {**GOOD, "head_sha": "c" * 40}}, "REVIEW_NOT_BOUND_TO_SHA"),
-               ({"review": {**GOOD, "blocking_findings": [{"file": "x", "line": 1, "issue": "y"}]}}, "INCONSISTENT_REVIEW"),
+               ({"review": {**GOOD, "blocking_findings": [{"file": "x.py", "line": 1, "issue": "y"}]}}, "INCONSISTENT_REVIEW"),
                ({"review": {**GOOD, "decision": "MERGE"}}, "MALFORMED_REVIEW"), ({"status": "incomplete"}, "RESPONSE_NOT_COMPLETED"),
                ({"http": 500}, "PAID_CALL_HTTP_500"), ({"usage": {"input_tokens": 5}}, "USAGE_UNREPORTED")]
         for kw, want in bad:
@@ -157,22 +157,83 @@ class Tests(unittest.TestCase):
             self.assertTrue(st["paid_call_made"], want)
             self.assertNotIn("review", st)
 
-    def test_a_failed_or_unknown_billed_run_beyond_the_first_page_still_blocks_the_same_pr_and_sha(self):
-        others = [run_rec(1000 + i, name=f"acc-review pr=9 sha={'d' * 40}") for i in range(250)]
-        net = Net(runs=others + [run_rec(5, conclusion="failure", paid="failure")])           # only on page 3
-        self.assertEqual(go(net=net)[0]["refused"], "ALREADY_CLAIMED_NO_RETRY")
-        for paid, concl in (("success", "success"), ("cancelled", "cancelled"), ("failure", "failure")):
-            self.assertEqual(go(net=Net(runs=[run_rec(5, conclusion=concl, paid=paid)]))[0]["refused"], "ALREADY_CLAIMED_NO_RETRY")
-        self.assertEqual(go(net=Net(runs=[run_rec(5, status="in_progress", conclusion=None)]))[0]["refused"], "ALREADY_CLAIMED_NO_RETRY")
+    def test_the_global_latch_blocks_every_later_sha_after_any_billed_or_unknown_run_even_beyond_the_first_page(self):
+        old = rp.RECONCILED_THROUGH_RUN_ID
+        rp.RECONCILED_THROUGH_RUN_ID = 5000                                                   # earlier runs were reconciled in review
+        try:
+            ignored = [run_rec(1000 + i, name="x", paid="failure") for i in range(220)]
+            net = Net(runs=ignored + [run_rec(6000, name=f"acc-review pr=9 sha={'d' * 40}", conclusion="failure", paid="failure")])
+            self.assertEqual(go(net=net)[0]["refused"], "GLOBAL_ONE_SHOT_LATCHED")           # a DIFFERENT PR+SHA still latches, on page 3
+            self.assertEqual(go(net=Net(runs=ignored))[0].get("refused"), None)               # reconciled runs do not
+            for paid, concl in (("success", "success"), ("cancelled", "cancelled"), ("failure", "failure")):
+                r = run_rec(6001, name="other", conclusion=concl, paid=paid)
+                self.assertEqual(go(net=Net(runs=[r]))[0]["refused"], "GLOBAL_ONE_SHOT_LATCHED")
+            self.assertEqual(go(net=Net(runs=[run_rec(6002, name="other", status="in_progress", conclusion=None)]))[0]["refused"],
+                             "GLOBAL_ONE_SHOT_LATCHED")
+        finally:
+            rp.RECONCILED_THROUGH_RUN_ID = old
 
-    def test_runs_that_never_started_the_paid_step_other_shas_and_this_run_do_not_block(self):
-        runs = [run_rec(1, paid="skipped"), run_rec(2, name=f"acc-review pr=7 sha={'c' * 40}", paid="success"),
-                run_rec(9, paid="success")]                                                   # 9 is this run
+    def test_runs_that_never_started_the_paid_step_and_this_run_do_not_latch(self):
+        runs = [run_rec(1, paid="skipped"), run_rec(2, name="other", paid="skipped"), run_rec(9, paid="success")]   # 9 is this run
         st, oa = go(net=Net(runs=runs))
         self.assertEqual(len(oa.posts), 1)
-        self.assertEqual(go(net=Net(runs=[run_rec(i, paid="skipped") for i in range(1, 25)]))[0]["refused"], "RUN_HISTORY_TOO_LONG")
+        self.assertEqual(go(net=Net(runs=[run_rec(i, paid="skipped") for i in range(1, 70)]))[0]["refused"], "RUN_HISTORY_TOO_LONG")
         self.assertEqual(go(net=Net(runs=[run_rec(1000 + i, name="o") for i in range(100 * (rp.MAX_RUN_PAGES + 1))]))[0]["refused"],
                          "RUN_HISTORY_TOO_LONG")
+
+    def test_cumulative_key_cap_is_enforced_by_constants_and_the_latch_not_per_run_limits_alone(self):
+        self.assertLessEqual(rp.PRIOR_SPEND_CENTS + rp.CAP_CENTS, rp.KEY_CAP_CENTS)
+        old = rp.PRIOR_SPEND_CENTS
+        rp.PRIOR_SPEND_CENTS = 11
+        try:
+            st, oa = go()
+            self.assertEqual(st["refused"], "CUMULATIVE_KEY_CAP_WOULD_BE_EXCEEDED")
+            self.assertEqual(oa.calls, [])
+        finally:
+            rp.PRIOR_SPEND_CENTS = old
+        # two different SHAs: the first runs; the second, seeing the first's started paid step, is refused before any provider call
+        first, _ = go()
+        self.assertTrue(first["paid_call_made"])
+        second, oa2 = go(net=Net(runs=[run_rec(77, name=f"acc-review pr=8 sha={'e' * 40}", paid="failure")]), mode="provider-preflight")
+        self.assertEqual(second["refused"], "GLOBAL_ONE_SHOT_LATCHED")
+        self.assertEqual(oa2.calls, [])                                                       # not even the free preflight
+
+    def test_strict_local_validation_of_usage_and_findings(self):
+        U = lambda **k: {"input_tokens": 1000, "output_tokens": 200, "input_tokens_details": {"cached_tokens": 0}, **k}  # noqa: E731
+        bad_usage = [U(input_tokens=True), U(output_tokens=True), U(output_tokens=-1), U(output_tokens=1.5), U(input_tokens="9"),
+                     U(input_tokens_details={"cached_tokens": 2000}), U(input_tokens_details={"cached_tokens": -1}),
+                     U(input_tokens_details={"cached_tokens": True}), U(input_tokens_details={"cached_tokens": 1.0}),
+                     U(input_tokens_details={}), U(input_tokens_details=None), {"input_tokens": 1, "output_tokens": 1}, None]
+        for u in bad_usage:
+            o = OA()
+            o.resp["usage"] = u
+            st, _ = go(oa=o)
+            self.assertEqual(st["refused"], "USAGE_UNREPORTED", u)
+            self.assertTrue(st["paid_call_made"])
+            self.assertNotIn("review", st)
+        F = {"file": "x.py", "line": 1, "issue": "bad"}
+        bad_reviews = [
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "extra": 1}]}, {**GOOD, "decision": "REVISE", "blocking_findings": [{"file": "x.py", "line": 1}]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "line": True}]}, {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "line": 0}]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "line": "1"}]}, {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "line": 2_000_000}]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "file": "not/in/diff.py"}]}, {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "file": 5}]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "issue": "i" * 401}]}, {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "issue": ""}]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [{**F, "issue": "a\x00b"}]}, {**GOOD, "decision": "REVISE", "blocking_findings": ["x"]},
+            {**GOOD, "decision": "REVISE", "blocking_findings": [F] * 11}, {**GOOD, "blocking_findings": "none"},
+            {**GOOD, "non_blocking_findings": [5]}, {**GOOD, "non_blocking_findings": ["n" * 201]}, {**GOOD, "non_blocking_findings": ["n"] * 11},
+            {**GOOD, "rationale": "r" * 601}, {**GOOD, "rationale": 5}, {**GOOD, "decision": 5}, {**GOOD, "head_sha": 5}, {**GOOD, "extra": 1},
+            {k: v for k, v in GOOD.items() if k != "rationale"}, [], "x"]
+        for rev in bad_reviews:
+            st, oa = go(oa=OA(review=rev))
+            self.assertIn(st.get("refused"), ("MALFORMED_REVIEW", "INCONSISTENT_REVIEW", "REVIEW_NOT_BOUND_TO_SHA"), rev)
+            self.assertTrue(st["paid_call_made"])
+            self.assertNotIn("review", st)
+        o = OA(text='{"decision": "APPROVE", "decision": "REVISE", "head_sha": "%s", "blocking_findings": [], "non_blocking_findings": [], "rationale": ""}' % SHA)
+        with self.assertRaises(ValueError):                                                   # duplicate key: ambiguous JSON, main() records UNEXPECTED
+            go(oa=o)
+        good_find = {**GOOD, "decision": "REVISE", "blocking_findings": [{"file": "x.py", "line": 3, "issue": "real"}]}
+        st, _ = go(oa=OA(review=good_find))
+        self.assertEqual(st["review"]["decision"], "REVISE")
 
     def test_adversarial_token_heavy_input_is_refused_by_a_byte_level_bound(self):
         # 1 token per byte is the ceiling for any tokenizer: a diff that would cost >cap at that rate is refused up front,

@@ -28,7 +28,11 @@ RATES_VERIFIED_ON = datetime.date(2026, 12, 18)   # date the rates were last con
 MAX_RATE_AGE_DAYS = 14
 MAX_KEY_LIFETIME_DAYS = 8                         # the pilot reviewer key lives 7 days; a longer attested expiry is refused
 MAX_DIFF_BYTES = 60_000
-MAX_RUN_PAGES, MAX_MATCHING_RUNS = 30, 20
+MAX_RUN_PAGES, MAX_MATCHING_RUNS = 30, 60
+KEY_CAP_CENTS = 25                               # reported cumulative cap of the reviewer key ($0.25); never raised here
+PRIOR_SPEND_CENTS = 1                            # measured spend before this workflow ($0.00281, rounded up); reviewed constant
+RECONCILED_THROUGH_RUN_ID = 0                    # global latch reset: runs with id <= this were reconciled in a reviewed PR
+MAX_FINDINGS, MAX_FILE, MAX_ISSUE, MAX_NONBLOCKING, MAX_RATIONALE, MAX_OUTPUT_TEXT = 10, 300, 400, 200, 600, 20_000
 _SHA40, _INT = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9]{1,9}")
 _PR, _DATE = re.compile(r"[1-9][0-9]{0,8}"), re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _KEY = re.compile(r"sk-[A-Za-z0-9_-]{20,200}")
@@ -89,6 +93,7 @@ def _inputs(env):
     _need(_PR.fullmatch(pr), "BAD_PR")                                   # canonical decimal only: 032 and 32 must not be two names
     _need(_SHA40.fullmatch(sha), "BAD_SHA")
     _need(_INT.fullmatch(cap) and 1 <= int(cap) <= CAP_CENTS, "BAD_CAP")
+    _need(PRIOR_SPEND_CENTS + int(cap) <= KEY_CAP_CENTS, "CUMULATIVE_KEY_CAP_WOULD_BE_EXCEEDED")
     today = env.get("REVIEW_TODAY") or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     _need(_DATE.fullmatch(today), "BAD_DATE")
     today = datetime.date.fromisoformat(today)
@@ -108,11 +113,12 @@ def _inputs(env):
     return repo, int(pr), sha, int(cap)
 
 
-def _claimed(gh, repo, run_name, me):
-    """True if a different run with this name ever started its `paid-review` step (outcome irrelevant). Exhaustive and bounded.
-    Anything incomplete, inconsistent or unreadable (pagination metadata, missing jobs or steps) refuses: never a silent pass.
-    This is a claim over RETAINED run history only; see REVIEW_ACTIVATION.md for the retention and key-lifetime bound."""
-    matching, seen, page = [], 0, 1
+def _latched(gh, repo, me):
+    """GLOBAL one-shot latch. True if ANY other run of this workflow (any PR, any SHA) after the last reconciled run ever started its
+    `paid-review` step, whatever its outcome or whether it is still running. The reviewer key's $0.25 cumulative cap cannot be read,
+    so a second paid call is never allowed without a reviewed reset (RECONCILED_THROUGH_RUN_ID). Exhaustive and bounded; anything
+    incomplete, inconsistent or unreadable refuses. Covers RETAINED run history only (see REVIEW_ACTIVATION.md)."""
+    runs_all, seen, page = [], 0, 1
     while True:
         _need(page <= MAX_RUN_PAGES, "RUN_HISTORY_TOO_LONG")
         st, raw = gh(f"/repos/{repo}/actions/workflows/acc-review.yml/runs?per_page=100&page={page}", "application/vnd.github+json")
@@ -121,15 +127,19 @@ def _claimed(gh, repo, run_name, me):
         runs, total = d.get("workflow_runs"), d.get("total_count")
         _need(type(runs) is list and type(total) is int and total >= 0 and all(type(r) is dict for r in runs), "RUN_HISTORY_INCOMPLETE")
         seen += len(runs)
-        matching += [r for r in runs if r.get("display_title") == run_name and r.get("id") != me]
+        runs_all += runs
         if seen >= total:
             break
         _need(runs, "RUN_HISTORY_INCOMPLETE")                              # an empty page before total_count is reached
         page += 1
     _need(seen == total, "RUN_HISTORY_INCOMPLETE")
-    _need(len(matching) <= MAX_MATCHING_RUNS, "RUN_HISTORY_TOO_LONG")
-    for r in matching:
+    live = []
+    for r in runs_all:
         _need(type(r.get("id")) is int and type(r.get("status")) is str, "RUN_HISTORY_INCOMPLETE")
+        if r["id"] != me and r["id"] > RECONCILED_THROUGH_RUN_ID:
+            live.append(r)
+    _need(len(live) <= MAX_MATCHING_RUNS, "RUN_HISTORY_TOO_LONG")
+    for r in live:
         if r["status"] != "completed":
             return True                                                    # another run is in flight: it may be about to bill
         st, raw = gh(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100", "application/vnd.github+json")
@@ -171,16 +181,34 @@ def local_checks(env, gh, run_name):
     except UnicodeDecodeError:
         raise Refused("DIFF_NOT_UTF8") from None
     _need(not _SECRET.search(text), "SECRET_SHAPED_TEXT_IN_DIFF")
+    files = set(re.findall(r"^diff --git a/(\S+) b/", text, re.M))
     ctx = {"repo": repo, "pr": pr, "head_sha": sha, "cap_cents": cap, "base_sha": p["base"]["sha"], "diff_bytes": len(diff),
            "diff_sha256": hashlib.sha256(diff).hexdigest(), "model": MODEL}
-    _need(not _claimed(gh, repo, run_name, int(env.get("GITHUB_RUN_ID", "0"))), "ALREADY_CLAIMED_NO_RETRY")
+    _need(not _latched(gh, repo, int(env.get("GITHUB_RUN_ID", "0"))), "GLOBAL_ONE_SHOT_LATCHED")
     body = request_body(sha, pr, ctx["base_sha"], ctx["diff_sha256"], text)
     raw = json.dumps(body).encode()
     ctx.update(request_bytes=len(raw), worst_case_cents=worst_case_cents(len(raw)))
     _need(len(raw) + FRAMING_MARGIN_BYTES <= MAX_REQUEST_BYTES, "REQUEST_TOO_LARGE")
     _need(ctx["worst_case_cents"] <= cap, "WORST_CASE_COST_ABOVE_CAP")
-    ctx["_raw"] = raw
+    ctx["_raw"], ctx["_files"] = raw, files
     return ctx
+
+
+def _no_dupes(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")                              # ambiguous JSON: which value did the provider mean?
+        d[k] = v
+    return d
+
+
+def _nn(v):
+    return type(v) is int and v >= 0                                       # bool is not an integer count
+
+
+def _txt(v, hi, lo=1):
+    return type(v) is str and lo <= len(v) <= hi and not any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in v)
 
 
 def _output_text(resp):
@@ -199,7 +227,7 @@ def run(env, mode, gh, oa, run_name, state):
     has_key = bool(env.get("OPENAI_API_KEY"))
     _need(has_key == (mode != "checks"), "KEY_PRESENCE_WRONG_FOR_STEP")        # the checks step never sees the key
     ctx = local_checks(env, gh, run_name)
-    raw = ctx.pop("_raw")
+    raw, files = ctx.pop("_raw"), ctx.pop("_files")
     state.update(ctx, claim_scope="retained_run_history_only")
     if mode == "checks":
         return state
@@ -222,21 +250,31 @@ def run(env, mode, gh, oa, run_name, state):
     except Exception:  # noqa: BLE001  timeout or transport failure after sending: billing unknown, never retried
         raise Refused("PAID_CALL_OUTCOME_UNKNOWN") from None
     _need(st == 200, "PAID_CALL_HTTP_%s" % st)
-    resp = json.loads(resp_raw)
-    u = resp.get("usage") or {}
-    ok_u = all(type(u.get(k)) is int and u[k] >= 0 for k in ("input_tokens", "output_tokens"))
-    _need(ok_u, "USAGE_UNREPORTED")
-    cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0)
-    usage = {"input": u["input_tokens"], "output": u["output_tokens"], "cached": cached if type(cached) is int else 0}
+    resp = json.loads(resp_raw, object_pairs_hook=_no_dupes)
+    _need(type(resp) is dict, "MALFORMED_RESPONSE")
+    u = resp.get("usage")
+    _need(type(u) is dict and _nn(u.get("input_tokens")) and _nn(u.get("output_tokens")), "USAGE_UNREPORTED")
+    det = u.get("input_tokens_details")
+    _need(type(det) is dict and _nn(det.get("cached_tokens")) and det["cached_tokens"] <= u["input_tokens"], "USAGE_UNREPORTED")
+    usage = {"input": u["input_tokens"], "output": u["output_tokens"], "cached": det["cached_tokens"]}
     state["tokens"], state["cost_usd"] = usage, round(cost_usd(usage), 5)
     _need(usage["input"] <= ctx["request_bytes"] + FRAMING_MARGIN_BYTES and usage["output"] <= MAX_OUTPUT_TOKENS, "USAGE_EXCEEDS_BOUND")
     _need(math.ceil(cost_usd(usage) * 100 - 1e-9) <= ctx["cap_cents"], "ACTUAL_COST_OVER_CAP")
     _need(resp.get("status") == "completed", "RESPONSE_NOT_COMPLETED")
-    rev = json.loads(_output_text(resp))
-    _need(type(rev) is dict and set(rev) == set(SCHEMA["required"]) and rev["decision"] in ("APPROVE", "REVISE", "ESCALATE"),
-          "MALFORMED_REVIEW")
+    text = _output_text(resp)
+    _need(len(text) <= MAX_OUTPUT_TEXT, "MALFORMED_REVIEW")
+    rev = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+    _need(type(rev) is dict and set(rev) == set(SCHEMA["required"]) and type(rev["decision"]) is str
+          and rev["decision"] in ("APPROVE", "REVISE", "ESCALATE") and type(rev["head_sha"]) is str, "MALFORMED_REVIEW")
     _need(rev["head_sha"] == ctx["head_sha"], "REVIEW_NOT_BOUND_TO_SHA")
-    _need((rev["decision"] == "APPROVE") == (not rev["blocking_findings"]) or rev["decision"] == "ESCALATE", "INCONSISTENT_REVIEW")
+    bf, nb = rev["blocking_findings"], rev["non_blocking_findings"]
+    _need(type(bf) is list and len(bf) <= MAX_FINDINGS and type(nb) is list and len(nb) <= MAX_FINDINGS, "MALFORMED_REVIEW")
+    for f in bf:
+        _need(type(f) is dict and set(f) == {"file", "line", "issue"} and _txt(f["file"], MAX_FILE) and f["file"] in files
+              and type(f["line"]) is int and 1 <= f["line"] <= 1_000_000 and _txt(f["issue"], MAX_ISSUE), "MALFORMED_REVIEW")
+    _need(all(_txt(x, MAX_NONBLOCKING) for x in nb) and type(rev["rationale"]) is str and len(rev["rationale"]) <= MAX_RATIONALE
+          and _txt(rev["rationale"], MAX_RATIONALE, lo=0), "MALFORMED_REVIEW")
+    _need((rev["decision"] == "APPROVE") == (not bf) or rev["decision"] == "ESCALATE", "INCONSISTENT_REVIEW")
     _need(not _SECRET.search(json.dumps(rev)), "SECRET_SHAPED_TEXT_IN_REVIEW")
     state["review"] = rev
     return state
