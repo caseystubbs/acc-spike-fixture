@@ -35,6 +35,13 @@ def gh(method, path, token, **kw):
     return _retry(lambda: requests.request(method, API + path, headers=h, timeout=30, **kw))
 
 
+def gh_read_get(path, token, accept="application/vnd.github+json"):
+    """One read-only GET (no retry, no body). Returns (status, bytes). The token is never printed."""
+    h = {"Authorization": f"Bearer {token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
+    r = requests.get(API + path, headers=h, timeout=30)
+    return r.status_code, r.content
+
+
 def api_status_retry(fn):
     """Wrap an SDK call: one retry on HTTP 429/5xx (SDKs created with max_retries=0)."""
     for attempt in (0, 1):
