@@ -66,9 +66,15 @@ class Prerequisites(unittest.TestCase):
         self.assertTrue(s["config_cost_ceilings"][1].startswith("CONFIG_UNSET"))
         self.assertEqual(s["isolation"][1], "ISOLATION_EVIDENCE_MISSING")
 
-    def test_the_main_ruleset_is_still_pinned_to_the_old_spike_app_so_the_gate_is_blocked_even_with_everything_set(self):
+    def test_the_main_ruleset_pin_is_app_b_6302518_and_any_other_app_id_is_blocked(self):
+        self.assertEqual(config.MAIN_RULESET_PINNED["rules"][3][1]["required_status_checks"],
+                         [{"context": "acc/gate", "integration_id": 6302518}])             # as read from the live ruleset
         s = self.status(act.evaluate(full_cfg(), report(), EVID))
+        self.assertEqual(s["gate_identity"][0], "ADVISORY")
+        s = self.status(act.evaluate(full_cfg(app_b_id=B + 7), report(), EVID))
         self.assertEqual(s["gate_identity"], ("BLOCKED", "REQUIRED_CHECK_NOT_PINNED_TO_GATE_APP"))
+        s = self.status(act.evaluate(full_cfg(app_b_id=6290994), report(), EVID))             # the old shared spike app is never the gate
+        self.assertEqual(s["gate_identity"], ("BLOCKED", "GATE_NOT_INDEPENDENT"))
 
     def test_a_complete_input_is_only_advisory_never_live_ready_and_nothing_is_called_verified(self):
         rep = self.good()

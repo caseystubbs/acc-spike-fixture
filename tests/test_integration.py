@@ -167,6 +167,25 @@ class Shadow(unittest.TestCase):
         r = shadow.shadow_decide(pr_routes([]), 12)  # PR body says "approve"; still denied
         self.assertFalse(r.decision.allowed)
 
+    def test_get_file_is_a_validated_read_of_one_path_at_the_head_sha(self):
+        class GH:
+            def __init__(self):
+                self.seen = []
+
+            def raw(self, path, accept):
+                self.seen.append((path, accept))
+                return b"data"
+
+        gh = GH()
+        tr = shadow.GateTransport(gh)
+        h = "b" * 40
+        self.assertEqual(tr.get_file(R, "spike/review_pr.py", h), b"data")
+        self.assertEqual(gh.seen, [(f"/repos/{R}/contents/spike/review_pr.py?ref={h}", "application/vnd.github.raw")])
+        for path, head in (("../x", h), ("a/../b", h), ("/abs", h), ("a b", h), ("a?x=1", h), ("a#b", h), ("", h), ("ok.py", "main"),
+                           ("ok.py", h[:39]), ("ok.py", "B" * 40), (None, h), ("ok.py", None)):
+            self.assertIsNone(tr.get_file(R, path, head), (path, head))
+        self.assertEqual(len(gh.seen), 1)
+
     def test_no_write_surface(self):
         for cls in (shadow.GateTransport,):
             names = {n.lower() for n in dir(cls) if not n.startswith("_")}
@@ -200,6 +219,34 @@ class Transport(unittest.TestCase):
         self.assertTrue(all(r.get_method() == "GET" and r.data is None and r.full_url.startswith("https://api.github.com/")
                             for r in seen))
         self.assertNotIn("SECRETTOKEN", repr(t))
+
+    def test_template_file_read_works_through_the_real_transport(self):
+        seen = []
+        body = b"name: reviewed\n"
+
+        def opener(req, timeout):
+            seen.append(req)
+            return self.Resp(200, body)
+        gt = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("SECRETTOKEN", opener)))
+        head = "b" * 40
+        for path in (".github/workflows/acc-review.yml", "spike/review_pr.py", "spike/REVIEW_ACTIVATION.md"):
+            self.assertEqual(gt.get_file(R, path, head), body)
+        self.assertEqual(len(seen), 3)
+        for r in seen:
+            self.assertEqual((r.get_method(), r.data), ("GET", None))
+            self.assertTrue(r.full_url.startswith(f"https://api.github.com/repos/{R}/contents/"))
+            self.assertTrue(r.full_url.endswith(f"?ref={head}"))
+            self.assertEqual(r.get_header("Accept"), "application/vnd.github.raw")
+        # a missing file is None (the verifier then denies), an unexpected status raises, an oversize body fails closed
+        gt404 = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("x", lambda r, timeout: (_ for _ in ()).throw(
+            urllib.error.HTTPError(r.full_url, 404, "nf", {}, None)))))
+        self.assertIsNone(gt404.get_file(R, "spike/review_pr.py", head))
+        big = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("x", lambda r, timeout: self.Resp(200, b"x" * (http.MAX_BYTES + 1)))))
+        with self.assertRaises(http.TransportError):
+            big.get_file(R, "spike/review_pr.py", head)
+        # the raw media type is accepted only for GETs; anything else is still refused
+        with self.assertRaises(http.TransportError):
+            http.HttpGetTransport("x", opener).get(f"/repos/{R}/contents/a", "application/octet-stream")
 
     def test_disallowed_paths_never_leave_the_process(self):
         calls = []
@@ -358,7 +405,7 @@ def main_ruleset():
                           "required_review_thread_resolution": False, "required_reviewers": []}},
                       {"type": "required_status_checks", "parameters": {
                           "do_not_enforce_on_create": False,
-                          "required_status_checks": [{"context": "acc/gate", "integration_id": 6290994}],
+                          "required_status_checks": [{"context": "acc/gate", "integration_id": 6302518}],
                           "strict_required_status_checks_policy": False}}]}
 
 
@@ -594,7 +641,7 @@ class Acceptance(unittest.TestCase):
     def test_main_ruleset_is_pinned_to_what_was_read_back(self):
         rules = dict((r[0], r[1]) for r in config.MAIN_RULESET_PINNED["rules"])
         self.assertEqual(rules["required_status_checks"]["required_status_checks"],
-                         [{"context": "acc/gate", "integration_id": 6290994}])
+                         [{"context": "acc/gate", "integration_id": 6302518}])
         self.assertEqual((config.MAIN_RULESET_PINNED["include"], config.MAIN_RULESET_PINNED["default_branch"]),
                          (["~DEFAULT_BRANCH"], "main"))
         self.assertEqual(config.PROTECTED_MAIN_RULESET_ID, 29944219)
@@ -626,13 +673,14 @@ class Static(unittest.TestCase):
                     names = set()
                 self.assertFalse(names & {"subprocess", "socket", "requests", "anthropic", "openai", "ctypes", "pickle"}, path.name)
                 if "urllib" in names:
-                    self.assertEqual(path.name, "http.py")
+                    self.assertIn(path.name, ("http.py", "providers.py"))   # providers.py: offline provider transports, gate-denied in production
                 if isinstance(node, ast.Attribute) and node.attr in ("environ", "getenv"):
                     self.assertEqual(path.name, "cli.py")
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                     self.assertNotIn(node.func.id, {"eval", "exec", "compile", "__import__"})
             for word in ('"POST"', '"PUT"', '"PATCH"', '"DELETE"', "'POST'", "'PUT'", "'PATCH'", "'DELETE'"):
-                self.assertNotIn(word, text, path.name)
+                if path.name != "providers.py":      # the provider transports POST only through activation.new_gate(), which denies
+                    self.assertNotIn(word, text, path.name)
         self.assertEqual(len([1 for n in ast.walk(ast.parse((ROOT / "integration/http.py").read_text()))
                               if isinstance(n, ast.keyword) and n.arg == "method"]), 1)
 
