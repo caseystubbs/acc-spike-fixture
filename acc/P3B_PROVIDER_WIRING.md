@@ -48,3 +48,36 @@ stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design qu
   reserving or sending) and `revise` itself require idle AND latest stop reason `end_turn`; `budget_reached`,
   `requires_action` or anything else is a fixed stop (`BUDGET_PAUSED`, `GUIDANCE_PENDING`, `NOT_FINISHED`) and no budget
   change or event is sent. The same check gates `cumulative_cents`, so a budget-paused turn is never collected.
+
+## P3C (separate branch, revised): deadline-first bounded settle wait
+
+- The settle deadline is persisted in the job checkpoint before the first read and never extended by a restart.
+- Before EVERY read (first read after a restart, every read after a sleep) the runner checks: deadline (strictly past
+  means stop), then `store.check` (lease, cancel, expiry, sticky halt). A session found idle after the deadline is not
+  accepted.
+- A session still running when the wait ends, is cancelled, or loses a halt is never abandoned: it is interrupted once
+  through the effect gate (`user.interrupt` only) and reconciled once. If the cumulative cost is proven it is booked and
+  the job pauses (`SESSION_SETTLE_TIMEOUT` / `SESSION_NOT_SETTLED`); otherwise the open `settle` reservation is marked
+  ambiguous, a durable halt for every paid reservation (`NEEDS_HUMAN SPEND_UNRESOLVED`).
+- Unreadable usage on an idle session is not waited on: reconcile once, else the same unresolved-spend halt.
+- `requires_action` is guidance: the question is saved on the job and the job stops `NEEDS_HUMAN GUIDANCE_REQUIRED`;
+  `budget_reached` stays `NEEDS_HUMAN BUDGET_PAUSED`. Neither waits.
+- Design tradeoff (flagged): a crash mid-wait leaves an open `settle` attempt, which `store.acquire` converts to an
+  ambiguous attempt plus the sticky halt. Restart therefore stops at `NEEDS_HUMAN AMBIGUOUS_ATTEMPT` rather than
+  resuming: conservative, never a second paid turn.
+- Not verified live: the real interrupt behaviour of a Managed Agents session and the usage field after an interrupt.
+
+### Stop boundaries (review 6433851874)
+
+The `settle` reservation is now made BEFORE the paid turn (develop and each revise), so a cancel, expiry or halt that lands
+at any later point can never be refused a cleanup reservation. `_drive` runs `_stop_cleanup` on every non-lost stop: one
+bounded `user.interrupt`, one reconcile, booking or a durable unresolved-spend halt; never a new paid turn. A reservation
+for a turn that was never started is released at cost 0. Idle stops (budget-paused, guidance) book the real cost and close
+the attempt. Consequence: a crash after the paid turn and before settle leaves the reservation open, so restart is the
+ambiguous halt (already the flagged tradeoff).
+
+## Runner environment check
+
+`python -m acc.run_runner` (the only other file allowed to read the environment) verifies credential metadata only:
+the two provider names present, well-formed and distinct, no other role's credential present. It prints fixed codes,
+never a value, starts no job, makes no request and builds no runner.

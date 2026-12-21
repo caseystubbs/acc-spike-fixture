@@ -166,7 +166,7 @@ class Server:
     def __init__(self, fail_usage=False):
         self.reqs, self.files, self.fail_usage, self.cost = [], artifacts(patch_text()), fail_usage, 21
         self.bodies, self.running, self.no_usage, self.hook = [], False, False, None
-        self.stop, self.mounts = "end_turn", []
+        self.stop, self.mounts, self.interrupts, self.stuck = "end_turn", [], 0, False
 
     def anthropic(self, req, timeout=None):
         self.reqs.append((req.get_method(), req.full_url.replace("https://api.anthropic.com", "")))
@@ -181,6 +181,9 @@ class Server:
                 if not mp.startswith("/") or mp.startswith("/mnt/"):    # provider semantics: mount_path is relative to uploads
                     raise urllib.error.HTTPError(req.full_url, 400, "bad mount", {}, None)
                 self.mounts.append(("/mnt/session/uploads" + mp, res["file_id"]))
+        if m == "POST" and path.endswith("/events") and req.data and b"user.interrupt" in req.data:
+            self.interrupts += 1
+            self.running = self.running and self.stuck                      # an interrupt stops the session unless it is stuck
         if m == "POST":
             return ok({"id": "file_src1" if path == "/v1/files" else {"/v1/environments": "env_1", "/v1/agents": "agent_1",
                                                                       "/v1/sessions": SID}.get(path, "x1"), "version": 1})
@@ -190,7 +193,12 @@ class Server:
                 r["usage"] = {"list_cost": {"amount": str(self.cost), "currency": "USD"}}
             return ok(r)
         if path == f"/v1/sessions/{SID}/events":
-            return ok({"data": [{"id": "idle0", "type": "session.status_idle", "stop_reason": {"type": self.stop, **({"event_ids": ["x1"]} if self.stop == "requires_action" else {})},
+            ask = [] if self.stop != "requires_action" else [{
+                "id": "toolu_q1", "type": "agent.custom_tool_use", "name": agent.TOOL_NAME, "evaluated_permission": "allow",
+                "processed_at": "2026-12-19T00:59:00Z", "input": {
+                    "question": "Reject or zero on empty input?", "recommendation": "reject", "consequences": "Public behaviour.",
+                    "options": [{"id": "zero", "text": "zero"}, {"id": "reject", "text": "reject"}], "context_refs": []}}]
+            return ok({"data": ask + [{"id": "idle0", "type": "session.status_idle", "stop_reason": {"type": self.stop, **({"event_ids": ["toolu_q1"]} if self.stop == "requires_action" else {})},
                                  "processed_at": "2026-12-19T01:00:00Z"}]})
         if path.startswith("/v1/files?scope_id="):
             return ok({"data": [{"id": f"file_{n.split('.')[0].replace('-', '')}", "filename": n, "size_bytes": len(b)}
@@ -369,13 +377,13 @@ class CumulativeCost(unittest.TestCase):
         self.assertEqual(r.restart(wait=store.LEASE_SECONDS + 1)["code"], "JOB_FINISHED")
 
     def test_a_session_still_running_or_an_unreadable_figure_stops_without_collecting(self):
-        for attr, code_ in (("running", "SESSION_NOT_SETTLED"), ("no_usage", "USAGE_UNREADABLE")):
+        for attr, want in (("running", ("PAUSED", "SESSION_NOT_SETTLED")), ("no_usage", ("NEEDS_HUMAN", "SPEND_UNRESOLVED"))):
             r = realrig(self)
             setattr(r.server, attr, True)
             out = r.start()
-            self.assertEqual((out["outcome"], out["code"]), ("PAUSED", code_), attr)
+            self.assertEqual((out["outcome"], out["code"]), want, attr)
             self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
-            self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+            self.assertIsNotNone(r.store.get_attempt(JOB, "settle", "0"))     # the spend is reserved, never lost
 
     def test_a_revision_turn_is_settled_against_everything_already_counted(self):
         d = tempfile.TemporaryDirectory()
@@ -426,7 +434,7 @@ class BudgetResume(unittest.TestCase):
         out = r.start()
         self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "BUDGET_PAUSED"))
         self.assertFalse([b for b in r.server.bodies if b[0] == "POST" and b[1] == f"/v1/sessions/{SID}"])   # no budget raise
-        self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")      # closed against the real cost, never left open
         self.assertFalse([x for x in r.server.reqs if "responses" in x[1]])
 
     def test_a_revision_on_a_budget_paused_session_reserves_nothing_and_raises_no_budget(self):

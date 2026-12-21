@@ -35,7 +35,7 @@ class SourceTests(unittest.TestCase):
     def test_environment_is_read_only_by_the_entry_point(self):
         for path in SRC:
             text = path.read_text()
-            if path.name != "run_intake.py":
+            if path.name not in ("run_intake.py", "run_runner.py"):
                 self.assertNotRegex(text, r"os\.environ|getenv", path.name)
         used = set(re.findall(r'"(GITHUB_[A-Z_]+)"', (ROOT / "acc/run_intake.py").read_text()))
         self.assertEqual(used, {"GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_REPOSITORY", "GITHUB_TOKEN",

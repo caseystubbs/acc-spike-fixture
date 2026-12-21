@@ -304,6 +304,16 @@ class ManagedAgentsDeveloper:
         """Provider cumulative cost after the turn finished. NOT_IDLE while the session still works; malformed is an error."""
         return self._h.finished_usage_cents(session_id)
 
+    def settled_cents(self, session_id):
+        """Reconciliation after an interrupt: the session must be idle (any stop reason); returns its cumulative cost."""
+        return self._h.usage_cents(session_id, require_idle=True)
+
+    def interrupt(self, session_id):
+        """Stop a session that is still spending. Sends exactly one user.interrupt event."""
+        ev = {"type": "user.interrupt"}
+        self._check(ev)
+        return self._h.send_events(session_id, [ev])
+
     def revision_blocker(self, session_id):
         """None if a revision may be sent; otherwise a fixed code. Raising a budget resumes any budget-paused work, so a
         session that is not cleanly finished (end_turn) is never given one."""
