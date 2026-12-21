@@ -434,7 +434,7 @@ class BudgetResume(unittest.TestCase):
         out = r.start()
         self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "BUDGET_PAUSED"))
         self.assertFalse([b for b in r.server.bodies if b[0] == "POST" and b[1] == f"/v1/sessions/{SID}"])   # no budget raise
-        self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")      # closed against the real cost, never left open
         self.assertFalse([x for x in r.server.reqs if "responses" in x[1]])
 
     def test_a_revision_on_a_budget_paused_session_reserves_nothing_and_raises_no_budget(self):

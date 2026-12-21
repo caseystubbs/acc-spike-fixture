@@ -67,6 +67,15 @@ stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design qu
   resuming: conservative, never a second paid turn.
 - Not verified live: the real interrupt behaviour of a Managed Agents session and the usage field after an interrupt.
 
+### Stop boundaries (review 6433851874)
+
+The `settle` reservation is now made BEFORE the paid turn (develop and each revise), so a cancel, expiry or halt that lands
+at any later point can never be refused a cleanup reservation. `_drive` runs `_stop_cleanup` on every non-lost stop: one
+bounded `user.interrupt`, one reconcile, booking or a durable unresolved-spend halt; never a new paid turn. A reservation
+for a turn that was never started is released at cost 0. Idle stops (budget-paused, guidance) book the real cost and close
+the attempt. Consequence: a crash after the paid turn and before settle leaves the reservation open, so restart is the
+ambiguous halt (already the flagged tradeoff).
+
 ## Runner environment check
 
 `python -m acc.run_runner` (the only other file allowed to read the environment) verifies credential metadata only:

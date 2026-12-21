@@ -170,6 +170,70 @@ class SettleWait(unittest.TestCase):
         self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")
         self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
 
+    # -- stop boundaries with a possibly running paid session (supervisor review 6433851874) --------------------------
+
+    def _assert_cleaned_up(self, r, out, codes):
+        self.assertIn(out["code"], codes, out)
+        self.assertEqual(r.server.interrupts, 1)                                    # exactly one bounded interrupt
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")  # reconciled and booked, nothing open
+        self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)            # no new paid session
+        self.assertEqual(r.store.get_attempt(JOB, "develop", "1")["state"], "DONE")
+        self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
+
+    def _expire(self, r):
+        r.store._db.execute("update jobs set deadline=? where job_id=?", (r.clock.t + 1, JOB))
+        r.clock.t += 2
+        r.store._db.commit()
+
+    def test_cancel_right_after_session_creation_still_interrupts_and_reconciles(self):
+        r = rig(self)
+        r.server.running = True
+        r.server.hook = lambda m, p: r.store.cancel(JOB) if (m, p) == ("POST", "/v1/sessions/sesn_test1/events") else None
+        out = r.start()
+        self._assert_cleaned_up(r, out, ("JOB_CANCELLED",))
+
+    def test_expiry_right_after_session_creation_still_interrupts_and_reconciles(self):
+        r = rig(self)
+        r.server.running = True
+        r.server.hook = lambda m, p: self._expire(r) if (m, p) == ("POST", "/v1/sessions/sesn_test1/events") else None
+        out = r.start()
+        self._assert_cleaned_up(r, out, ("JOB_EXPIRED",))
+
+    def _stop_before_first_read(self, how):
+        r = rig(self)
+        r.server.running = True
+        state = {"created": False, "done": False}
+        r.server.hook = lambda m, p: state.update(created=True) if (m, p) == ("POST", "/v1/sessions/sesn_test1/events") else None
+        real = r.store.check
+
+        def spy(lease, now):
+            res = real(lease, now)
+            if state["created"] and not state["done"]:
+                state["done"] = True                                               # the COLLECT loop-top check just passed;
+                how(r)                                                             # the stop lands before the first settle read
+            return res
+        r.store.check = spy
+        return r, r.start()
+
+    def test_cancel_immediately_before_the_first_settle_read_is_cleaned_up(self):
+        r, out = self._stop_before_first_read(lambda rg: rg.store.cancel(JOB))
+        self._assert_cleaned_up(r, out, ("JOB_CANCELLED",))
+        self.assertEqual(session_reads(r.server), 1)                               # only the single reconcile read
+
+    def test_expiry_immediately_before_the_first_settle_read_is_cleaned_up(self):
+        r, out = self._stop_before_first_read(self._expire)
+        self._assert_cleaned_up(r, out, ("JOB_EXPIRED",))
+
+    def test_a_stuck_session_at_a_stop_boundary_becomes_a_durable_unresolved_spend_halt(self):
+        r = rig(self)
+        r.server.running = r.server.stuck = True
+        r.server.hook = lambda m, p: r.store.cancel(JOB) if (m, p) == ("POST", "/v1/sessions/sesn_test1/events") else None
+        out = r.start()
+        self.assertEqual(r.server.interrupts, 1)
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["uncertain"], 1)
+        self.assertEqual(r.store.job(JOB)["halt"], "AMBIGUOUS_ATTEMPT")
+        self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
+
     def test_requires_action_is_guidance_not_something_to_wait_for(self):
         r = rig(self)
         r.server.stop = "requires_action"

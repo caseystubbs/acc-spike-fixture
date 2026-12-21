@@ -129,10 +129,35 @@ class Runner:
         except AdapterDenied as d:
             if d.code in _LOST:
                 return {"outcome": "STOPPED", "code": d.code}
+            self._stop_cleanup(lease, job_id)
             try:
                 return self._finish(lease, job_id, _STOPS.get(d.code, "FAILED"), d.code)
             except AdapterDenied as e2:
                 return {"outcome": "STOPPED", "code": e2.code}
+
+    def _stop_cleanup(self, lease, job_id):
+        """Any stop (cancel, expiry, halt) that lands while a paid session may be running: its `settle` reservation was made
+        BEFORE the session could exist, so cleanup needs no new reservation and cannot be refused by the stop. At most one
+        bounded interrupt, one reconcile; unresolved spend becomes the durable halt. Never starts a paid turn."""
+        try:
+            d = self.store.job(job_id)["data"]
+            sid, key = d.get("session_id"), str(d.get("revisions", 0))
+            a = self.store.get_attempt(job_id, "settle", key)
+            if not sid or a is None or a["state"] != "STARTED" or a["epoch"] != lease.epoch:
+                return                                           # nothing running that is ours, or already resolved once
+            self._abandon(lease, job_id, sid, key, True, None)
+        except Exception:  # noqa: BLE001  the stop code being reported must survive a failed cleanup
+            pass
+
+    def _reserve_settle(self, lease, key):
+        """Reserve the settle cost with the paid turn, before the session can exist. Returns True when reserved."""
+        if getattr(self.dev, "cumulative_cents", None) is None:
+            return False
+        self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
+        return True
+
+    def _release_settle(self, lease, key):
+        self.store.finish_attempt(lease, self.clock.now(), "settle", key, result={"not_started": True}, actual_cents=0)
 
     def _save(self, lease, d, **upd):
         d.update(upd)
@@ -164,7 +189,13 @@ class Runner:
                 except Exception:  # noqa: BLE001
                     return ("NEEDS_HUMAN", "SOURCE_SNAPSHOT_FAILED")
                 self._save(lease, d, source=src)                 # durable before the paid attempt can start
-            self.store.attempt(lease, self.clock.now(), "develop", "1", provider="anthropic", cents=self.reserves["develop"])
+            held = self._reserve_settle(lease, "0")
+            try:
+                self.store.attempt(lease, self.clock.now(), "develop", "1", provider="anthropic", cents=self.reserves["develop"])
+            except AdapterDenied:
+                if held:
+                    self._release_settle(lease, "0")             # nothing was started: give the reservation back
+                raise
             try:
                 got = self.dev.start(job_id, job, source=d["source"]) if "source" in d else self.dev.start(job_id, job)
                 sid = got.get("session_id")
@@ -200,14 +231,17 @@ class Runner:
             return None
         key, sid = str(d.get("revisions", 0)), d["session_id"]
         dk = f"settle_deadline_{key}"
-        try:
-            if self._existing(job_id, "settle", key) is not None:
-                return None
-        except _Unfinished:
-            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")        # includes a settle that was open when a process died
+        pre = self.store.get_attempt(job_id, "settle", key)
+        mine = pre is not None and pre["state"] == "STARTED" and pre["epoch"] == lease.epoch   # reserved with the paid turn
+        if not mine:
+            try:
+                if self._existing(job_id, "settle", key) is not None:
+                    return None
+            except _Unfinished:
+                return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")    # includes a settle that was open when a process died
         if dk not in d:
             self._save(lease, d, **{dk: self.clock.now() + max(0, self.settle_wait)})   # durable before the first read
-        opened, used = False, None
+        opened, used = mine, None
         for _ in range(self.settle_wait // self.settle_poll + 2):          # bounded: never an open-ended loop
             now = self.clock.now()
             late = now > d[dk]                                   # strictly past: the deadline instant itself still allows one read
@@ -231,9 +265,9 @@ class Runner:
                         self._save(lease, d, guidance=g["request"])        # durable question; the idle session is not spending
                 except Exception:  # noqa: BLE001
                     pass
-                return ("NEEDS_HUMAN", "GUIDANCE_REQUIRED")
+                return self._idle_stop(lease, job_id, sid, key, opened, "GUIDANCE_REQUIRED")
             if c == "BUDGET_PAUSED":
-                return ("NEEDS_HUMAN", c)
+                return self._idle_stop(lease, job_id, sid, key, opened, c)
             if c != "NOT_IDLE":
                 return self._abandon(lease, job_id, sid, key, opened, "USAGE_UNREADABLE", interrupt=False)
             if self.waiter is None or self.settle_wait <= 0:
@@ -247,6 +281,12 @@ class Runner:
         if not opened:
             self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
         return self._book(lease, job_id, key, used)
+
+    def _idle_stop(self, lease, job_id, sid, key, opened, code):
+        """The session is idle (budget-paused or waiting on a person): book what the turn really cost and close the
+        reservation, so no open attempt outlives the job. Unprovable cost stays an unresolved-spend halt."""
+        res = self._abandon(lease, job_id, sid, key, opened, None, interrupt=False)
+        return res if res and res[1] is not None and res[0] != "PAUSED" else ("NEEDS_HUMAN", code)
 
     def _book(self, lease, job_id, key, used):
         counted = self.store.spend(job_id)["by_provider"].get("anthropic", 0) - self.reserves["settle"]
@@ -341,7 +381,13 @@ class Runner:
                     why = "REVISE_UNVERIFIED"
                 if why:
                     return ("NEEDS_HUMAN", why)
-            self.store.attempt(lease, self.clock.now(), "revise", str(k), provider="anthropic", cents=self.reserves["revise"])
+            held = self._reserve_settle(lease, str(k))
+            try:
+                self.store.attempt(lease, self.clock.now(), "revise", str(k), provider="anthropic", cents=self.reserves["revise"])
+            except AdapterDenied:
+                if held:
+                    self._release_settle(lease, str(k))
+                raise
             try:
                 got = self.dev.revise(d["session_id"], d["findings"])
                 cost = got.get("cost_cents")
