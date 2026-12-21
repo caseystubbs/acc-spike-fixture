@@ -3,6 +3,7 @@ RETURNS a decision. It has no method that publishes a check, comment, status, ru
 posts_check=False. A shadow success is not an approval and authorizes nothing."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from gate import verifier as gv
@@ -33,6 +34,13 @@ class GateTransport:
 
     def get_diff(self, repo, number, head):
         return self.gh.raw(f"/repos/{repo}/pulls/{number}", "application/vnd.github.diff")
+
+    def get_file(self, repo, path, head):
+        """Exact bytes of one file at the verified head SHA (read-only GET; path and ref are validated before use)."""
+        if not (isinstance(path, str) and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
+                and re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*", path) and ".." not in path.split("/")):
+            return None
+        return self.gh.raw(f"/repos/{repo}/contents/{path}?ref={head}", "application/vnd.github.raw")
 
     def get_files(self, repo, number, head):
         out = []

@@ -6,6 +6,9 @@ import json
 import unittest
 from pathlib import Path
 
+from types import MappingProxyType
+from unittest import mock
+
 from gate import verifier as v
 
 BASE = "a" * 40
@@ -66,6 +69,7 @@ class MockTransport:
         self.diff, self.files, self.main, self.calls = diff, files, main, []
         self.on_get_pr = None
         self.n = 0
+        self.blobs = {}
 
     def get_pr(self, repo, number):
         self.calls.append("get_pr")
@@ -85,6 +89,13 @@ class MockTransport:
     def get_files(self, repo, number, head):
         self.calls.append("get_files")
         return copy.deepcopy(self.files)
+
+    def get_file(self, repo, path, head):
+        self.calls.append(("get_file", path, head))
+        b = self.blobs.get(path)
+        if isinstance(b, Exception):
+            raise b
+        return b
 
 
 SPIKE_FILES = [{"filename": v.SPIKE, "status": "removed"}]
@@ -130,6 +141,108 @@ class Positive(unittest.TestCase):
         self.assertFalse(d.enforces_expiry)
         self.assertEqual(set(t.calls), {"get_pr", "get_main_sha", "get_diff", "get_files"})
         self.assertFalse([n for n in dir(t) if n.startswith(("post", "put", "create", "merge", "update"))])
+
+
+TPL_WF = ".github/workflows/acc-review.yml"
+TPL_BODIES = {TPL_WF: b"name: reviewed\n", "spike/review_pr.py": b"print(1)\n", "spike/test_review_pr.py": b"x = 2\n",
+              "spike/REVIEW_ACTIVATION.md": b"# doc\n"}
+TPL_PATCH = MappingProxyType({p: ("added", hashlib.sha256(b).hexdigest()) for p, b in TPL_BODIES.items()})
+
+
+def tpl_setup(diff_paths=None, bodies=None, statuses=None, **kw):
+    paths = list(diff_paths or TPL_BODIES)
+    diff = "".join(new_file(p) for p in paths).encode()
+    files = [{"filename": p, "status": (statuses or {}).get(p, "added")} for p in paths]
+    kw.setdefault("number", 32)
+    t = MockTransport(diff, files, **kw)
+    t.blobs = dict(TPL_BODIES if bodies is None else bodies)
+    return t, receipts(make_receipt(32, "REVIEWED_TEMPLATE", diff, [(f["filename"], f["status"]) for f in files])), diff, files
+
+
+class ReviewedTemplate(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(v, "TEMPLATE_FILES", TPL_PATCH)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def code(self, t, r):
+        return v.verify_bootstrap(t, r, 32).code
+
+    def test_exact_template_is_allowed_and_bound_to_head(self):
+        t, r, _, _ = tpl_setup()
+        d = v.verify_bootstrap(t, r, 32)
+        self.assertEqual((d.allowed, d.code, d.cls), (True, "OFFLINE_RECEIPT_MATCH", "REVIEWED_TEMPLATE"))
+        gets = [c for c in t.calls if isinstance(c, tuple)]
+        self.assertEqual({c[1] for c in gets}, set(TPL_BODIES))
+        self.assertTrue(all(c[2] == HEAD for c in gets))
+
+    def test_one_changed_byte_denied(self):
+        for path in TPL_BODIES:
+            with self.subTest(path=path):
+                b = dict(TPL_BODIES)
+                b[path] = b[path] + b" "
+                t, r, _, _ = tpl_setup(bodies=b)
+                self.assertEqual(self.code(t, r), "TEMPLATE_BYTES_MISMATCH")
+
+    def test_extra_missing_or_wrong_status_files_denied(self):
+        t, r, _, _ = tpl_setup(diff_paths=list(TPL_BODIES) + ["acc/extra.py"])
+        self.assertEqual(self.code(t, r), "TEMPLATE_FILES_MISMATCH")
+        t, r, _, _ = tpl_setup(diff_paths=list(TPL_BODIES)[:3])
+        self.assertEqual(self.code(t, r), "TEMPLATE_FILES_MISMATCH")
+        t, r, _, _ = tpl_setup(statuses={TPL_WF: "modified"})
+        self.assertEqual(self.code(t, r), "FILES_MISMATCH")  # the files API must agree with the diff first
+
+    def test_a_different_workflow_is_still_prohibited(self):
+        paths = [p for p in TPL_BODIES if p != TPL_WF] + [".github/workflows/other.yml"]
+        t, r, _, _ = tpl_setup(diff_paths=paths)
+        self.assertEqual(self.code(t, r), "TEMPLATE_FILES_MISMATCH")
+        t, r, _, _ = tpl_setup(diff_paths=[".github/workflows/other.yml"])
+        self.assertEqual(self.code(t, r), "WORKFLOW_PROHIBITED")
+
+    def test_unreadable_empty_oversize_or_failing_file_denied(self):
+        for bad in (None, b"", "text", b"x" * (v.MAX_TEMPLATE_FILE_BYTES + 1)):
+            with self.subTest(bad=type(bad).__name__ + str(len(bad or ""))):
+                b = dict(TPL_BODIES)
+                b[TPL_WF] = bad
+                t, r, _, _ = tpl_setup(bodies=b)
+                self.assertEqual(self.code(t, r), "TEMPLATE_UNREADABLE")
+        b = dict(TPL_BODIES)
+        b[TPL_WF] = OSError("boom")
+        t, r, _, _ = tpl_setup(bodies=b)
+        self.assertFalse(v.verify_bootstrap(t, r, 32).allowed)
+
+    def test_receipt_class_diff_base_and_head_are_bound(self):
+        t, _, diff, files = tpl_setup()
+        fl = [(f["filename"], f["status"]) for f in files]
+        for r in (receipts(make_receipt(32, "STACK", diff, fl)), receipts(make_receipt(32, "RETIRE_SPIKE", diff, fl)),
+                  receipts(make_receipt(32, "REVIEWED_TEMPLATE", diff + b"\n", fl)),
+                  receipts(make_receipt(32, "REVIEWED_TEMPLATE", diff, fl, head=OTHER)),
+                  receipts(make_receipt(32, "REVIEWED_TEMPLATE", diff, fl, base=OTHER))):
+            self.assertFalse(v.verify_bootstrap(t, r, 32).allowed)
+        t2, r2, _, _ = tpl_setup(main=OTHER)
+        self.assertFalse(v.verify_bootstrap(t2, r2, 32).allowed)
+
+    def test_head_moving_between_reads_is_denied(self):
+        t, r, _, _ = tpl_setup()
+        t.on_get_pr = lambda tt, n: tt.pr.update(head_sha=OTHER) if n >= 2 else None
+        self.assertFalse(v.verify_bootstrap(t, r, 32).allowed)
+
+    def test_other_classes_unaffected_and_do_not_read_files(self):
+        t, r = spike_setup()
+        self.assertTrue(v.verify_bootstrap(t, r, 12).allowed)
+        t, r = stack_setup()
+        self.assertTrue(v.verify_bootstrap(t, r, 13).allowed)
+        self.assertFalse([c for c in t.calls if isinstance(c, tuple)])
+
+    def test_trusted_constants_are_exact_and_independent_of_receipt(self):
+        real = v.__dict__["TEMPLATE_FILES"]
+        with mock.patch.object(v, "TEMPLATE_FILES", real):
+            self.assertEqual(set(real), {".github/workflows/acc-review.yml", "spike/review_pr.py", "spike/test_review_pr.py", "spike/REVIEW_ACTIVATION.md"})
+            for st, h in real.values():
+                self.assertEqual(st, "added")
+                self.assertRegex(h, "^[0-9a-f]{64}$")
+            with self.assertRaises(TypeError):
+                real["x"] = ("added", "0" * 64)
 
 
 class Receipts(unittest.TestCase):

@@ -24,7 +24,17 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 PATH = re.compile(r"^[A-Za-z0-9_.][A-Za-z0-9_./-]*$")
 SPIKE = ".github/workflows/spike.yml"
-CLASSES = ("RETIRE_SPIKE", "STACK")
+CLASSES = ("RETIRE_SPIKE", "STACK", "REVIEWED_TEMPLATE")
+# Reviewed immutable template (PR #32, accepted offline at head ef567dc01a6da9d3ecf9d5e43fb756b5432748ba): exact paths, statuses and
+# SHA-256 of the exact file bytes at the PR head. Trusted code constants, independent of any receipt or candidate text. A change to
+# any byte, any extra or missing file, or any other workflow change is not this class (the latter stays WORKFLOW_PROHIBITED).
+TEMPLATE_FILES = MappingProxyType({
+    ".github/workflows/acc-review.yml": ("added", "93d51df17d1c1050d550c0e87dafcfde23647d8015bac8479ce5b8408e2a765d"),
+    "spike/REVIEW_ACTIVATION.md": ("added", "aeec08f0193adccd7b6795d32ffe14c915a93707d1758492a53b7f1f235426cc"),
+    "spike/review_pr.py": ("added", "c99ad91abb12c77e0bc6beba502c192defeaa8192a02f51f1d72a1201b5ee0d2"),
+    "spike/test_review_pr.py": ("added", "6f9f2ba53774b640b9f9217d77a4c873e276ef84bf9100853f95adedb5f79c64"),
+})
+MAX_TEMPLATE_FILE_BYTES = 100_000
 PR_KEYS = frozenset({"number", "state", "draft", "merged", "title", "body", "base_ref", "base_sha", "head_sha", "head_repo"})
 FILE_KEYS = frozenset({"filename", "status"})
 BLOCKED_PREREQUISITES = ("independent_receipt_source", "durable_pre_effect_witness", "enforced_current_authorization")
@@ -257,7 +267,10 @@ def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
     Workflow additions or changes are denied outright: no content scan is trusted to judge YAML. They can be permitted only
-    later, by exact bytes of a separately reviewed immutable template whose hash is trusted outside receipt and candidate."""
+    later, by exact bytes of a separately reviewed immutable template whose hash is trusted outside receipt and candidate.
+    That route is `template_class` (REVIEWED_TEMPLATE, constant TEMPLATE_FILES): exactly four named paths, status added, each
+    file's bytes at the verified head hashing to the constant. Nothing here is broadened: every other workflow change still
+    reaches the WORKFLOW_PROHIBITED denial below."""
     paths = set(parsed)
     if paths == {SPIKE} and parsed[SPIKE] == "removed":
         return "RETIRE_SPIKE"
@@ -269,6 +282,20 @@ def derive_class(parsed):
         if status != "added" or not (p.startswith("acc/") or p.startswith("tests/")):
             return None  # includes spike/**, gate/**, and anything at the root
     return "STACK"
+
+
+def template_class(transport, parsed, head):
+    """REVIEWED_TEMPLATE only if the PR touches exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
+    verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
+    if set(parsed) != set(TEMPLATE_FILES) or any(parsed[p] != TEMPLATE_FILES[p][0] for p in TEMPLATE_FILES):
+        raise Deny("TEMPLATE_FILES_MISMATCH")
+    for path, (_, want) in sorted(TEMPLATE_FILES.items()):
+        data = transport.get_file(REPO, path, head)
+        if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= MAX_TEMPLATE_FILE_BYTES:
+            raise Deny("TEMPLATE_UNREADABLE")
+        if hashlib.sha256(bytes(data)).hexdigest() != want:
+            raise Deny("TEMPLATE_BYTES_MISMATCH")
+    return "REVIEWED_TEMPLATE"
 
 
 def verify_bootstrap(transport, receipts, number):
@@ -293,7 +320,7 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    cls = derive_class(parsed)
+    cls = template_class(transport, parsed, head) if any(p in TEMPLATE_FILES for p in parsed) else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     # Re-read: base, head and state must not move between the reads above.

@@ -26,7 +26,7 @@ MAIN_RULESET_PINNED = {             # exactly what was read back; the old rule s
                           "require_last_push_approval": False, "required_approving_review_count": 0,
                           "required_review_thread_resolution": False, "required_reviewers": []}],
         ["required_status_checks", {"do_not_enforce_on_create": False,
-                                    "required_status_checks": [{"context": "acc/gate", "integration_id": 6290994}],
+                                    "required_status_checks": [{"context": "acc/gate", "integration_id": 6302518}],
                                     "strict_required_status_checks_policy": False}],
     ],
 }
