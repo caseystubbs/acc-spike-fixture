@@ -85,7 +85,9 @@ def _need(ok, code):
 
 # --- read-only spec -----------------------------------------------------------------------------------------------
 
-SOURCE_ARCHIVE = "/mnt/session/uploads/source.tar"    # where the file resource is mounted: the one exact path
+UPLOADS_DIR = "/mnt/session/uploads"                   # the provider resolves every file resource's mount_path under this
+SOURCE_MOUNT = "/source.tar"                           # the API `mount_path` value: relative to UPLOADS_DIR, never the full path
+SOURCE_ARCHIVE = UPLOADS_DIR + SOURCE_MOUNT            # the real filesystem path the agent reads
 SOURCE_TREE = "/workspace/source"                      # where the task instructs the agent to extract it
 EXTRACT_COMMAND = f"mkdir -p {SOURCE_TREE} && tar -xf {SOURCE_ARCHIVE} -C {SOURCE_TREE}"
 
@@ -119,7 +121,7 @@ def build_specs(job, job_id: str, source_file_id: str, probe=None) -> dict:
                             GUIDANCE_TOOL]},
         "session": {"title": f"acc-{job_id}",
                     "budget": {"type": "limit", "max_list_cost": {"amount": str(job.budget_cents), "currency": "USD"}},
-                    "resources": [{"type": "file", "file_id": source_file_id, "mount_path": SOURCE_ARCHIVE}],
+                    "resources": [{"type": "file", "file_id": source_file_id, "mount_path": SOURCE_MOUNT}],
                     "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": task}]}]}}
     assert_read_only(spec)
     return spec

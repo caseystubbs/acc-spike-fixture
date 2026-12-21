@@ -119,6 +119,9 @@ class Snapshot(unittest.TestCase):
             self.assertEqual(code(h.upload, "a.tar", b"x" * (P.MAX_UPLOAD_BYTES + 1)), "BAD_UPLOAD")
 
 
+IDLE_END = {"id": "i0", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}, "processed_at": "2026-12-19T01:00:00Z"}
+
+
 class Usage(unittest.TestCase):
     def test_actual_cost_is_read_from_the_provider_and_malformed_is_an_error(self):
         sess = lambda lc: Resp({"status": "idle", "usage": {"list_cost": lc}})
@@ -135,11 +138,11 @@ class Usage(unittest.TestCase):
 
     def test_revise_fails_before_sending_if_usage_cannot_be_read(self):
         with eh.permitting():
-            op = Opener(Resp({"status": "idle"}))
+            op = Opener(Resp({"status": "idle"}), Resp({"data": [IDLE_END]}))
             dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)
             with self.assertRaises(ProviderError):
                 dev.revise("sesn_1", [{"issue": "bug"}])
-            self.assertEqual(len(op.reqs), 1)          # only the read; no budget change, nothing sent
+            self.assertEqual([r.get_method() for r in op.reqs], ["GET", "GET"])   # only reads; no budget change, nothing sent
 
 
 class Credentials(unittest.TestCase):
@@ -163,6 +166,7 @@ class Server:
     def __init__(self, fail_usage=False):
         self.reqs, self.files, self.fail_usage, self.cost = [], artifacts(patch_text()), fail_usage, 21
         self.bodies, self.running, self.no_usage, self.hook = [], False, False, None
+        self.stop, self.mounts = "end_turn", []
 
     def anthropic(self, req, timeout=None):
         self.reqs.append((req.get_method(), req.full_url.replace("https://api.anthropic.com", "")))
@@ -171,6 +175,12 @@ class Server:
         if self.hook:
             self.hook(m, path)
         ok = lambda o: Resp(o)
+        if m == "POST" and path == "/v1/sessions":
+            for res in json.loads(req.data).get("resources", []):
+                mp = res.get("mount_path", "")
+                if not mp.startswith("/") or mp.startswith("/mnt/"):    # provider semantics: mount_path is relative to uploads
+                    raise urllib.error.HTTPError(req.full_url, 400, "bad mount", {}, None)
+                self.mounts.append(("/mnt/session/uploads" + mp, res["file_id"]))
         if m == "POST":
             return ok({"id": "file_src1" if path == "/v1/files" else {"/v1/environments": "env_1", "/v1/agents": "agent_1",
                                                                       "/v1/sessions": SID}.get(path, "x1"), "version": 1})
@@ -180,7 +190,7 @@ class Server:
                 r["usage"] = {"list_cost": {"amount": str(self.cost), "currency": "USD"}}
             return ok(r)
         if path == f"/v1/sessions/{SID}/events":
-            return ok({"data": [{"id": "idle0", "type": "session.status_idle", "stop_reason": {"type": "end_turn"},
+            return ok({"data": [{"id": "idle0", "type": "session.status_idle", "stop_reason": {"type": self.stop, **({"event_ids": ["x1"]} if self.stop == "requires_action" else {})},
                                  "processed_at": "2026-12-19T01:00:00Z"}]})
         if path.startswith("/v1/files?scope_id="):
             return ok({"data": [{"id": f"file_{n.split('.')[0].replace('-', '')}", "filename": n, "size_bytes": len(b)}
@@ -287,10 +297,12 @@ class PathAndMount(unittest.TestCase):
         sess = json.loads(body(srv, "POST", "/v1/sessions")[0])
         res = sess["resources"]
         self.assertEqual(len(res), 1)
-        self.assertEqual((res[0]["type"], res[0]["mount_path"]), ("file", agent.SOURCE_ARCHIVE))
+        self.assertEqual((res[0]["type"], res[0]["mount_path"]), ("file", agent.SOURCE_MOUNT))
+        self.assertEqual(srv.mounts, [(agent.SOURCE_ARCHIVE, "file_src1")])      # what the provider resolves it to
+        self.assertEqual(agent.SOURCE_ARCHIVE, "/mnt/session/uploads/source.tar")
         task = json.loads(body(srv, "POST", f"/v1/sessions/{SID}/events")[0])["events"][0]["content"][0]["text"]
         self.assertIn(agent.EXTRACT_COMMAND, task)
-        self.assertEqual(task.count("/mnt/session/uploads"), 2)       # the mount path and the extract command: one path only
+        self.assertEqual(task.count("/mnt/session/uploads"), 2)       # the extract command names the real path, once
         self.assertNotIn("/source ", task.replace(agent.SOURCE_TREE, "").replace("source.tar", ""))
         # the bytes the provider would mount are the uploaded file for the file id the session names
         up = body(srv, "POST", "/v1/files")[0]
@@ -307,6 +319,17 @@ class PathAndMount(unittest.TestCase):
             probe = r.store.job(JOB)["data"]["source"]
             self.assertEqual(hashlib.sha256((tree / probe["probe_path"]).read_bytes()).hexdigest(), probe["probe_sha256"])
             self.assertIn(f"{agent.SOURCE_TREE}/{probe['probe_path']} must print {probe['probe_sha256']}", task)
+
+    def test_the_old_full_path_mount_is_refused_by_the_provider_model(self):
+        r = realrig(self)
+        real = agent.build_specs
+        bad = lambda job, jid, fid, probe=None: {**real(job, jid, fid, probe), "session": {
+            **real(job, jid, fid, probe)["session"], "resources": [{"type": "file", "file_id": fid, "mount_path": agent.SOURCE_ARCHIVE}]}}
+        with eh.permitting():
+            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=r.server.anthropic), r.uploader, bad, agent.check_outbound)
+            with self.assertRaises(ProviderError):
+                dev.start(JOB, JC)
+        self.assertEqual(r.server.mounts, [])
 
     def test_a_bad_probe_or_no_probe_is_refused_or_omitted(self):
         self.assertNotIn("sha256sum", agent.build_specs(JC, "job-7", "file_1")["session"]["initial_events"][0]["content"][0]["text"])
@@ -380,6 +403,44 @@ class CumulativeCost(unittest.TestCase):
             self.assertEqual(st.spend(JOB)["by_provider"]["anthropic"], 112)
             self.assertIsNone(run._settle(lease, JOB, st.job(JOB)["data"]))      # a repeat reads and books nothing
             self.assertEqual(st.spend(JOB)["by_provider"]["anthropic"], 112)
+
+
+class BudgetResume(unittest.TestCase):
+    def blocker(self, stop):
+        ev = {**IDLE_END, "stop_reason": {"type": stop}}
+        op = Opener(Resp({"status": "idle", "usage": {"list_cost": {"amount": "5", "currency": "USD"}}}), Resp({"data": [ev]}))
+        with eh.permitting():
+            dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)
+            return dev.revision_blocker("sesn_1"), op
+
+    def test_only_a_cleanly_finished_turn_may_be_revised(self):
+        self.assertEqual(self.blocker("end_turn")[0], None)
+        for stop, want in (("budget_reached", "BUDGET_PAUSED"), ("requires_action", "GUIDANCE_PENDING"), ("weird", "NOT_FINISHED")):
+            why, op = self.blocker(stop)
+            self.assertEqual(why, want)
+            self.assertTrue(all(r.get_method() == "GET" for r in op.reqs))      # never a budget change or a send
+
+    def test_the_runner_stops_before_reserving_or_sending_when_the_turn_is_budget_paused(self):
+        r = realrig(self)
+        r.server.stop = "budget_reached"
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "BUDGET_PAUSED"))
+        self.assertFalse([b for b in r.server.bodies if b[0] == "POST" and b[1] == f"/v1/sessions/{SID}"])   # no budget raise
+        self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+        self.assertFalse([x for x in r.server.reqs if "responses" in x[1]])
+
+    def test_a_revision_on_a_budget_paused_session_reserves_nothing_and_raises_no_budget(self):
+        r = realrig(self)
+        with eh.permitting():
+            r.store.claim(JOB, "kk", "p", 10_000, contract_sha256=JC.sha256(), timeout_seconds=3600, budget_cents=150)
+        lease = store.Lease(JOB, "p", 1)
+        r.ledger.bind(lease, r.clock)
+        r.server.stop = "budget_reached"
+        before = len(r.server.bodies)
+        res = r.runner._step_revise(lease, JC, JOB, {"session_id": SID, "revisions": 0, "findings": [{"issue": "x"}]})
+        self.assertEqual(res, ("NEEDS_HUMAN", "BUDGET_PAUSED"))
+        self.assertIsNone(r.store.get_attempt(JOB, "revise", "1"))
+        self.assertTrue(all(m == "GET" for m, _, _ in r.server.bodies[before:]))
 
 
 class Crash(BaseException):

@@ -201,7 +201,10 @@ class Runner:
         try:
             used = read(d["session_id"])
         except Exception as e:  # noqa: BLE001  not idle: the figure is not final; unreadable: cost uncertain. Either way stop.
-            return ("PAUSED", "SESSION_NOT_SETTLED" if getattr(e, "code", None) == "NOT_IDLE" else "USAGE_UNREADABLE")
+            c = getattr(e, "code", None)
+            if c in ("BUDGET_PAUSED", "GUIDANCE_PENDING"):
+                return ("NEEDS_HUMAN", c)                            # idle, but the work is not finished
+            return ("PAUSED", "SESSION_NOT_SETTLED" if c == "NOT_IDLE" else "USAGE_UNREADABLE")
         self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
         counted = self.store.spend(job_id)["by_provider"].get("anthropic", 0) - self.reserves["settle"]
         excess = max(0, used - counted)                          # delta against everything already booked: no double count
@@ -269,6 +272,14 @@ class Runner:
             return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
         stop = None
         if prior is None:
+            blocker = getattr(self.dev, "revision_blocker", None)   # before reserving or sending anything
+            if blocker is not None:
+                try:
+                    why = blocker(d["session_id"])
+                except Exception:  # noqa: BLE001
+                    why = "REVISE_UNVERIFIED"
+                if why:
+                    return ("NEEDS_HUMAN", why)
             self.store.attempt(lease, self.clock.now(), "revise", str(k), provider="anthropic", cents=self.reserves["revise"])
             try:
                 got = self.dev.revise(d["session_id"], d["findings"])

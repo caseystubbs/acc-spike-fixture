@@ -243,14 +243,16 @@ class Developer(unittest.TestCase):
 
     def test_revise_raises_the_provider_cap_then_sends_one_guarded_message(self):
         u = Resp({"status": "idle", "usage": {"list_cost": {"amount": "55", "currency": "USD"}}})
-        op = Opener(u, Resp({"ok": 1}), Resp({"ok": 1}))
+        end = Resp({"data": [{"id": "i0", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}, "processed_at": "t"}]})
+        op = Opener(u, end, Resp({"ok": 1}), Resp({"ok": 1}))
         with eh.permitting():
             dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)
             got = dev.revise("sesn_1", [{"file": "a.py", "line": 3, "category": "correctness", "issue": "bug"}])
         self.assertEqual(got["cost_cents"], 40)        # the enforced increment: an upper bound, never an undercount
         self.assertEqual([(r.get_method(), r.full_url.rsplit(".com", 1)[1]) for r in op.reqs],
-                         [("GET", "/v1/sessions/sesn_1"), ("POST", "/v1/sessions/sesn_1"), ("POST", "/v1/sessions/sesn_1/events")])
-        self.assertEqual(json.loads(op.reqs[1].data), {"budget": {"type": "limit", "max_list_cost": {"amount": "95", "currency": "USD"}}})
+                         [("GET", "/v1/sessions/sesn_1"), ("GET", "/v1/sessions/sesn_1/events"), ("POST", "/v1/sessions/sesn_1"),
+                          ("POST", "/v1/sessions/sesn_1/events")])
+        self.assertEqual(json.loads(op.reqs[2].data), {"budget": {"type": "limit", "max_list_cost": {"amount": "95", "currency": "USD"}}})
         with eh.permitting():
             op = Opener()
             dev = P.ManagedAgentsDeveloper(P.ManagedAgentsHttp(KEY, opener=op), None, agent.build_specs, agent.check_outbound)

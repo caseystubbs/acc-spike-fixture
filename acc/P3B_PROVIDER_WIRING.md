@@ -39,3 +39,12 @@ Base: accepted PR 29 head 87f9353b8076a485fdbc579ec414be7b6c8babef. Nothing here
 
 Known limit, not added here: the runner has no wait loop. Right after `start` the session is still running, so a live job
 stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design question for the supervisor.
+
+### Second revision (supervisor review of 67605aac)
+* Mount: the API `mount_path` is `/source.tar` (`agent.SOURCE_MOUNT`); the provider resolves it under `/mnt/session/uploads`, so
+  the real path the agent reads is `agent.SOURCE_ARCHIVE`. The fake provider models this: it refuses any mount_path starting
+  with `/mnt/` and records the resolved path; a test shows the old full-path mount is refused.
+* Budget: a budget update resumes budget-paused work. `ManagedAgentsDeveloper.revision_blocker` (called by the runner before
+  reserving or sending) and `revise` itself require idle AND latest stop reason `end_turn`; `budget_reached`,
+  `requires_action` or anything else is a fixed stop (`BUDGET_PAUSED`, `GUIDANCE_PENDING`, `NOT_FINISHED`) and no budget
+  change or event is sent. The same check gates `cumulative_cents`, so a budget-paused turn is never collected.

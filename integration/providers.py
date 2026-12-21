@@ -207,16 +207,33 @@ class ManagedAgentsHttp:
               and all(type(e) is dict and e.get("type") in _OPEN_SEND for e in events), "BAD_EVENTS")
         return _json(self._call(self._req("POST", f"/v1/sessions/{sid}/events", {"events": events})))
 
-    def usage_cents(self, sid, require_idle=False):
-        """Bounded actual read: the provider's own cumulative list cost for the session, whole cents. Missing or malformed
-        is an error (never zero). With require_idle, a session still working is NOT_IDLE: its figure is not final."""
+    def finished_usage_cents(self, sid):
+        """Cumulative cost of a turn that has really finished: the session is idle AND its latest stop reason is end_turn.
+        Idle with budget_reached or requires_action is not finished work (and a budget raise would silently resume it)."""
         sess = self.get_session(sid)
-        _need(not require_idle or sess.get("status") == "idle", "NOT_IDLE")
+        _need(sess.get("status") == "idle", "NOT_IDLE")
+        idle = [e for e in self.list_events(sid) if type(e) is dict and e.get("type") == "session.status_idle"]
+        last = max(idle, key=lambda e: str(e.get("processed_at", "")), default=None)
+        stop = ((last or {}).get("stop_reason") or {}).get("type")
+        _need(stop != "budget_reached", "BUDGET_PAUSED")
+        _need(stop != "requires_action", "GUIDANCE_PENDING")
+        _need(stop == "end_turn", "NOT_FINISHED")
+        return self._cost_of(sess)
+
+    @staticmethod
+    def _cost_of(sess):
         u = sess.get("usage")
         lc = u.get("list_cost") if type(u) is dict else None
         _need(type(lc) is dict and lc.get("currency") == "USD" and type(lc.get("amount")) is str
               and re.fullmatch(r"0|[1-9][0-9]{0,8}", lc["amount"]), "NO_USAGE")
         return int(lc["amount"])
+
+    def usage_cents(self, sid, require_idle=False):
+        """Bounded actual read: the provider's own cumulative list cost for the session, whole cents. Missing or malformed
+        is an error (never zero). With require_idle, a session still working is NOT_IDLE: its figure is not final."""
+        sess = self.get_session(sid)
+        _need(not require_idle or sess.get("status") == "idle", "NOT_IDLE")
+        return self._cost_of(sess)
 
     def set_budget(self, sid, cents):
         """Change the session's hard cap (create-time budgets only; the provider requires it to exceed consumed cost)."""
@@ -285,14 +302,23 @@ class ManagedAgentsDeveloper:
 
     def cumulative_cents(self, session_id):
         """Provider cumulative cost after the turn finished. NOT_IDLE while the session still works; malformed is an error."""
-        return self._h.usage_cents(session_id, require_idle=True)
+        return self._h.finished_usage_cents(session_id)
+
+    def revision_blocker(self, session_id):
+        """None if a revision may be sent; otherwise a fixed code. Raising a budget resumes any budget-paused work, so a
+        session that is not cleanly finished (end_turn) is never given one."""
+        try:
+            self._h.finished_usage_cents(session_id)
+        except ProviderError as e:
+            return e.code
+        return None
 
     def revise(self, session_id, findings):
         text = ("Revise the candidate. Fix only these blocking findings, then rewrite candidate.patch, manifest.json and "
                 "test-result.json:\n" + json.dumps(findings, sort_keys=True))
         ev = {"type": "user.message", "content": [{"type": "text", "text": text}]}
         self._check(ev)
-        used = self._h.usage_cents(session_id, require_idle=True)       # a read that fails raises: nothing is sent
+        used = self._h.finished_usage_cents(session_id)                 # not finished or unreadable: raises, nothing is sent
         self._h.set_budget(session_id, used + self._revise_cap)         # admission cap relative to real consumption
         self._h.send_events(session_id, [ev])
         return {"revision": True, "cost_cents": self._revise_cap}
