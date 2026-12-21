@@ -14,7 +14,7 @@ MAX_BYTES = 4_000_000
 _REPO = re.escape(config.REPO)
 ALLOWED = re.compile(
     rf"/(repos/{_REPO}(/[A-Za-z0-9_./-]+)*(\?[A-Za-z0-9_=&.-]*)?|installation/repositories|app/installations/[0-9]+)")
-ACCEPTS = ("application/vnd.github+json", "application/vnd.github.diff")
+ACCEPTS = ("application/vnd.github+json", "application/vnd.github.diff", "application/vnd.github.raw")
 
 
 def _safe_text(v):

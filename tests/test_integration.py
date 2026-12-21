@@ -220,6 +220,34 @@ class Transport(unittest.TestCase):
                             for r in seen))
         self.assertNotIn("SECRETTOKEN", repr(t))
 
+    def test_template_file_read_works_through_the_real_transport(self):
+        seen = []
+        body = b"name: reviewed\n"
+
+        def opener(req, timeout):
+            seen.append(req)
+            return self.Resp(200, body)
+        gt = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("SECRETTOKEN", opener)))
+        head = "b" * 40
+        for path in (".github/workflows/acc-review.yml", "spike/review_pr.py", "spike/REVIEW_ACTIVATION.md"):
+            self.assertEqual(gt.get_file(R, path, head), body)
+        self.assertEqual(len(seen), 3)
+        for r in seen:
+            self.assertEqual((r.get_method(), r.data), ("GET", None))
+            self.assertTrue(r.full_url.startswith(f"https://api.github.com/repos/{R}/contents/"))
+            self.assertTrue(r.full_url.endswith(f"?ref={head}"))
+            self.assertEqual(r.get_header("Accept"), "application/vnd.github.raw")
+        # a missing file is None (the verifier then denies), an unexpected status raises, an oversize body fails closed
+        gt404 = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("x", lambda r, timeout: (_ for _ in ()).throw(
+            urllib.error.HTTPError(r.full_url, 404, "nf", {}, None)))))
+        self.assertIsNone(gt404.get_file(R, "spike/review_pr.py", head))
+        big = shadow.GateTransport(http.GitHubRead(http.HttpGetTransport("x", lambda r, timeout: self.Resp(200, b"x" * (http.MAX_BYTES + 1)))))
+        with self.assertRaises(http.TransportError):
+            big.get_file(R, "spike/review_pr.py", head)
+        # the raw media type is accepted only for GETs; anything else is still refused
+        with self.assertRaises(http.TransportError):
+            http.HttpGetTransport("x", opener).get(f"/repos/{R}/contents/a", "application/octet-stream")
+
     def test_disallowed_paths_never_leave_the_process(self):
         calls = []
         t = http.HttpGetTransport("x", lambda *a, **k: calls.append(a))
