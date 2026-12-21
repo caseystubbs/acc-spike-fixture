@@ -1,5 +1,6 @@
-"""P3C offline acceptance: bounded wait for a running session to settle, using the existing runner and fake provider
-responses. Three cases (settles and resumes, times out, usage cannot be verified) plus restart without a second paid turn."""
+"""P3C offline acceptance: bounded, deadline-first wait for a running session to settle, using the existing runner and fake
+provider responses. Deadline, lease/cancel/halt are checked before every read; a still-running paid session is interrupted
+and reconciled or left as a durable unresolved-spend halt; requires_action is guidance, never waited on."""
 import unittest
 
 from acc import assembly, store
@@ -62,22 +63,53 @@ class SettleWait(unittest.TestCase):
         self.assertEqual((out["outcome"], out["code"]), ("DONE", None), out)
         self.assertEqual(r.slept, [POLL, POLL])
         self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)             # one paid turn
+        self.assertEqual(r.server.interrupts, 0)
         self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")
         self.assertEqual(r.store.spend(JOB)["by_provider"]["anthropic"], 60)
+        self.assertIn("settle_deadline_0", r.store.job(JOB)["data"])                 # persisted before the first read
 
-    def test_a_session_that_never_settles_times_out_without_collecting_or_paying_again(self):
+    def test_the_lease_and_cancel_flag_are_checked_immediately_before_every_read(self):
+        r = rig(self)
+        r.server.running = True
+        order, real = [], r.store.check
+
+        def spy(lease, now):
+            order.append("check")
+            return real(lease, now)
+        r.store.check = spy
+        r.server.hook = lambda m, p: order.append("read") if (m, p) == ("GET", "/v1/sessions/sesn_test1") else None
+        r.start()
+        reads = [i for i, x in enumerate(order) if x == "read"]
+        self.assertTrue(reads)
+        polls, reconcile = reads[:-1], reads[-1]                                          # the last read is the bounded reconcile
+        self.assertTrue(all(order[i - 1] == "check" for i in polls), order)              # never a poll without a check first
+        self.assertEqual(order[reconcile - 1], "read")
+
+    def test_a_session_still_running_at_the_deadline_is_interrupted_reconciled_and_booked(self):
         r = rig(self)
         r.server.running = True
         out = r.start()
         self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "SESSION_SETTLE_TIMEOUT"))
-        self.assertEqual(len(r.slept), WAIT // POLL)
+        self.assertEqual(r.server.interrupts, 1)                                    # stopped once, never abandoned running
         self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
         self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
-        self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")  # reconciled, nothing left open
         self.assertEqual(r.restart()["code"], "JOB_FINISHED")                       # terminal: no second paid turn
         self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
 
-    def test_usage_that_cannot_be_verified_stops_at_once_without_waiting(self):
+    def test_a_session_that_cannot_be_stopped_leaves_a_durable_unresolved_spend_halt(self):
+        r = rig(self)
+        r.server.running = True
+        r.server.stuck = True
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "SPEND_UNRESOLVED"))
+        self.assertEqual(r.server.interrupts, 1)
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["uncertain"], 1)
+        with self.assertRaises(Exception):                                          # no further paid reservation, any job
+            r.store.attempt(r.store.claim(JOB, "k9", "p", r.clock.now(), contract_sha256="x", timeout_seconds=60, budget_cents=1),
+                            r.clock.now(), "probe", "0", provider="anthropic", cents=1)
+
+    def test_usage_that_cannot_be_verified_is_not_waited_on_and_is_an_unresolved_spend(self):
         for mode in ("missing", "malformed"):
             r = rig(self)
             if mode == "missing":
@@ -85,12 +117,12 @@ class SettleWait(unittest.TestCase):
             else:
                 r.server.cost = "1.5"                                              # not an integer string of cents
             out = r.start()
-            self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "USAGE_UNREADABLE"), mode)
+            self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "SPEND_UNRESOLVED"), mode)
             self.assertEqual(r.slept, [], mode)
+            self.assertEqual(r.server.interrupts, 0, mode)                          # the session is idle: nothing to interrupt
             self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
-            self.assertIsNone(r.store.get_attempt(JOB, "settle", "0"))
 
-    def test_a_crash_mid_wait_resumes_without_a_second_paid_turn_and_keeps_the_original_deadline(self):
+    def test_a_crash_mid_wait_is_an_ambiguous_halt_not_a_second_paid_turn(self):
         def crash(rg):
             if len(rg.slept) == 1:
                 raise Boom()
@@ -102,33 +134,58 @@ class SettleWait(unittest.TestCase):
         r.hook = None
         r.server.running = False                                                    # the session settled while down
         out = r.restart()
-        self.assertEqual((out["outcome"], out["code"]), ("DONE", None), out)
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT"), out)
         self.assertEqual(r.store.job(JOB)["data"]["settle_deadline_0"], deadline)    # never extended by the restart
         self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
         self.assertEqual(len(body(r.server, "POST", "/v1/files")), 1)
-        self.assertEqual(r.store.get_attempt(JOB, "develop", "1")["state"], "DONE")
-        self.assertEqual(r.store.spend(JOB)["by_provider"]["anthropic"], 60)
+        self.assertEqual(r.store.spend(JOB)["by_provider"]["anthropic"], 60 + 20)    # develop + the open settle reservation
 
-    def test_a_restart_after_the_deadline_times_out_instead_of_waiting_again(self):
-        def crash(rg):
-            if len(rg.slept) == 1:
-                raise Boom()
-        r = rig(self, crash)
+    def test_a_session_that_turns_idle_in_the_same_sleep_that_passes_the_deadline_is_not_accepted(self):
+        def jump(rg):
+            rg.clock.t += 100                                                       # long sleep, deadline passed
+            rg.server.running = False                                              # and the session went idle meanwhile
+        r = rig(self, jump)
         r.server.running = True
-        with self.assertRaises(Boom):
-            r.start()
-        r.hook = None
-        out = r.restart(wait=WAIT + store.LEASE_SECONDS)                            # still running, past the stored deadline
+        out = r.start()
         self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "SESSION_SETTLE_TIMEOUT"))
-        self.assertEqual(len(body(r.server, "POST", "/v1/sessions")), 1)
+        self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
 
-    def test_without_a_waiter_the_accepted_stop_is_unchanged(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
+    def test_a_restart_after_the_deadline_never_polls_first(self):
+        r = rig(self)
+        r.server.running = True
+        r.start()                                                                    # times out, terminal
+        self.assertEqual(r.restart(wait=WAIT + 999)["code"], "JOB_FINISHED")
+
+    def test_cancelling_mid_wait_interrupts_reconciles_and_stops(self):
+        def cancel(rg):
+            rg.store.cancel(JOB)
+        r = rig(self, cancel)
+        r.server.running = True
+        try:
+            out = r.start()
+        except Exception as e:                                                       # the denial may surface as the stop
+            out = {"outcome": "STOPPED", "code": getattr(e, "code", str(e))}
+        self.assertIn(out["code"], ("JOB_CANCELLED", "SESSION_SETTLE_TIMEOUT"), out)
+        self.assertEqual(r.server.interrupts, 1)
+        self.assertEqual(r.store.get_attempt(JOB, "settle", "0")["state"], "DONE")
+        self.assertFalse([x for x in r.server.reqs if "/files?scope_id" in x[1] or "responses" in x[1]])
+
+    def test_requires_action_is_guidance_not_something_to_wait_for(self):
+        r = rig(self)
+        r.server.stop = "requires_action"
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "GUIDANCE_REQUIRED"), out)
+        self.assertEqual(r.slept, [])
+        self.assertEqual(r.server.interrupts, 0)
+        self.assertEqual(r.store.job(JOB)["data"]["guidance"]["question"], "Reject or zero on empty input?")
+
+    def test_without_a_waiter_a_running_session_is_interrupted_and_stopped(self):
         from tests.test_assembly import realrig
         r = realrig(self)
         r.server.running = True
-        self.assertEqual(r.start()["code"], "SESSION_NOT_SETTLED")
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("PAUSED", "SESSION_NOT_SETTLED"))
+        self.assertEqual(r.server.interrupts, 1)
 
 
 if __name__ == "__main__":

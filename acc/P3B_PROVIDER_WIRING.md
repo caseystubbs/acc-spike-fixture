@@ -49,12 +49,26 @@ stops at `SESSION_NOT_SETTLED`; the wake/poll sequencing is a separate design qu
   `requires_action` or anything else is a fixed stop (`BUDGET_PAUSED`, `GUIDANCE_PENDING`, `NOT_FINISHED`) and no budget
   change or event is sent. The same check gates `cumulative_cents`, so a budget-paused turn is never collected.
 
-## P3C (separate branch): bounded wait for SESSION_NOT_SETTLED
+## P3C (separate branch, revised): deadline-first bounded settle wait
 
-`Runner(..., waiter=fn, settle_wait_seconds=N, settle_poll_seconds=M)`. Inside the existing `_settle`, a `NOT_IDLE` read now
-polls up to N seconds through the injected `waiter` (no sleep in the package; production passes none, which keeps the stop-at-once
-behaviour). The deadline is checkpointed on first wait (a restart cannot extend it), each poll calls `store.check` (renews
-the lease; cancel, job deadline and sticky halt still bind). Outcomes: settled -> books the delta and continues; deadline ->
-terminal `PAUSED SESSION_SETTLE_TIMEOUT`; idle but usage missing or malformed -> `PAUSED USAGE_UNREADABLE` with no wait.
-The develop attempt is already DONE before any wait, so a crash and restart resumes at the settle and never starts a second
-paid turn. Tests: `tests/test_settle_wait.py`.
+- The settle deadline is persisted in the job checkpoint before the first read and never extended by a restart.
+- Before EVERY read (first read after a restart, every read after a sleep) the runner checks: deadline (strictly past
+  means stop), then `store.check` (lease, cancel, expiry, sticky halt). A session found idle after the deadline is not
+  accepted.
+- A session still running when the wait ends, is cancelled, or loses a halt is never abandoned: it is interrupted once
+  through the effect gate (`user.interrupt` only) and reconciled once. If the cumulative cost is proven it is booked and
+  the job pauses (`SESSION_SETTLE_TIMEOUT` / `SESSION_NOT_SETTLED`); otherwise the open `settle` reservation is marked
+  ambiguous, a durable halt for every paid reservation (`NEEDS_HUMAN SPEND_UNRESOLVED`).
+- Unreadable usage on an idle session is not waited on: reconcile once, else the same unresolved-spend halt.
+- `requires_action` is guidance: the question is saved on the job and the job stops `NEEDS_HUMAN GUIDANCE_REQUIRED`;
+  `budget_reached` stays `NEEDS_HUMAN BUDGET_PAUSED`. Neither waits.
+- Design tradeoff (flagged): a crash mid-wait leaves an open `settle` attempt, which `store.acquire` converts to an
+  ambiguous attempt plus the sticky halt. Restart therefore stops at `NEEDS_HUMAN AMBIGUOUS_ATTEMPT` rather than
+  resuming: conservative, never a second paid turn.
+- Not verified live: the real interrupt behaviour of a Managed Agents session and the usage field after an interrupt.
+
+## Runner environment check
+
+`python -m acc.run_runner` (the only other file allowed to read the environment) verifies credential metadata only:
+the two provider names present, well-formed and distinct, no other role's credential present. It prints fixed codes,
+never a value, starts no job, makes no request and builds no runner.

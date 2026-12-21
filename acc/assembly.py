@@ -43,6 +43,25 @@ def keys_from(environ):
     return tuple(got)
 
 
+_SHAPES = {"ANTHROPIC_API_KEY": "sk-an" + "t-", "OPENAI_API_KEY": "sk-"}
+
+
+def credential_metadata(environ):
+    """Presence and shape of the two provider credentials, as booleans only. Values are never returned, logged or
+    printed; the only names that appear are the fixed credential names. `ok` is True only when exactly the two provider
+    keys are present, well-formed and distinct, and no other role's credential is in the environment."""
+    forbidden = sorted(n for n in FORBIDDEN_NAMES if environ.get(n))
+    meta = {}
+    for n in CREDENTIAL_NAMES.values():
+        v = environ.get(n)
+        meta[n] = {"present": type(v) is str and bool(v),
+                   "well_formed": type(v) is str and v.startswith(_SHAPES[n]) and len(v) >= 20 and v.strip() == v}
+    a, o = (environ.get(n) for n in CREDENTIAL_NAMES.values())
+    distinct = not (type(a) is str and a and a == o)
+    return {"credentials": meta, "other_role_credentials_present": forbidden, "distinct": distinct,
+            "ok": not forbidden and distinct and all(m["present"] and m["well_formed"] for m in meta.values())}
+
+
 def build_runner(store, ledger, clock, pol, *, owner, anthropic_key, openai_key, github_get, sandbox, remote, checks,
                  gate_app, poster, anthropic_opener=None, openai_opener=None, **runner_kw):
     """github_get is the read-only `HttpGetTransport.get`. sandbox/remote/checks/poster are the reviewed P1 roles."""

@@ -189,47 +189,90 @@ class Runner:
         return None
 
     def _settle(self, lease, job_id, d):
-        """After a paid turn: read the provider's cumulative cost once the session is idle and durably book any excess over
-        what is already counted for this job (caps only admit work; they do not bound cost). One attempt per turn, never
-        repeated. Returns a stop, or None. A dev without `cumulative_cents` (a test double) has nothing to settle."""
+        """After a paid turn: read the provider's cumulative cost once the turn has really finished and durably book any
+        excess over what is already counted (caps only admit work; they do not bound cost). One `settle` attempt per turn.
+        Before EVERY read (the first one after a restart and every one after a sleep) the persisted deadline, the lease, the
+        cancel flag and the sticky halt are checked. A session found still running is never abandoned: it is interrupted
+        once and reconciled, or the unresolved spend is left as a durable halt. A dev without `cumulative_cents` (a test
+        double) has nothing to settle."""
         read = getattr(self.dev, "cumulative_cents", None)
         if read is None:
             return None
-        key = str(d.get("revisions", 0))
+        key, sid = str(d.get("revisions", 0)), d["session_id"]
+        dk = f"settle_deadline_{key}"
         try:
             if self._existing(job_id, "settle", key) is not None:
                 return None
         except _Unfinished:
-            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
-        used = None
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")        # includes a settle that was open when a process died
+        if dk not in d:
+            self._save(lease, d, **{dk: self.clock.now() + max(0, self.settle_wait)})   # durable before the first read
+        opened, used = False, None
         for _ in range(self.settle_wait // self.settle_poll + 2):          # bounded: never an open-ended loop
+            now = self.clock.now()
+            late = now > d[dk]                                   # strictly past: the deadline instant itself still allows one read
+            stop = None if late else self.store.check(lease, now)           # renews the lease; cancel, expiry, halt still bind
+            if late or stop:
+                if stop in _LOST:
+                    raise AdapterDenied(stop)                              # not our job any more: nothing is ours to settle
+                res = self._abandon(lease, job_id, sid, key, opened, "SESSION_SETTLE_TIMEOUT" if late else None)
+                if stop:
+                    raise AdapterDenied(stop)
+                return res
             try:
-                used = read(d["session_id"])
+                used = read(sid)
                 break
             except Exception as e:  # noqa: BLE001
-                if getattr(e, "code", None) != "NOT_IDLE":
-                    return ("PAUSED", "USAGE_UNREADABLE")                 # idle but unverifiable: cost uncertain, no retry
+                c = getattr(e, "code", None)
+            if c == "GUIDANCE_PENDING":
+                try:
+                    g = agent.poll(self.api, job_id, sid)
+                    if g.get("state") == "GUIDANCE":
+                        self._save(lease, d, guidance=g["request"])        # durable question; the idle session is not spending
+                except Exception:  # noqa: BLE001
+                    pass
+                return ("NEEDS_HUMAN", "GUIDANCE_REQUIRED")
+            if c == "BUDGET_PAUSED":
+                return ("NEEDS_HUMAN", c)
+            if c != "NOT_IDLE":
+                return self._abandon(lease, job_id, sid, key, opened, "USAGE_UNREADABLE", interrupt=False)
             if self.waiter is None or self.settle_wait <= 0:
-                return ("PAUSED", "SESSION_NOT_SETTLED")
-            now = self.clock.now()
-            dk = f"settle_deadline_{key}"
-            if dk not in d:
-                self._save(lease, d, **{dk: now + self.settle_wait})      # durable: a restart cannot extend the wait
-            if now >= d[dk]:
-                return ("PAUSED", "SESSION_SETTLE_TIMEOUT")
-            stop = self.store.check(lease, now)                          # renews the lease; cancel, deadline and halt still bind
-            if stop:
-                raise AdapterDenied(stop)
+                return self._abandon(lease, job_id, sid, key, opened, "SESSION_NOT_SETTLED")
+            if not opened:
+                self.store.attempt(lease, now, "settle", key, provider="anthropic", cents=self.reserves["settle"])
+                opened = True                                              # reserved while we wait, so no exit can lose it
             self.waiter(self.settle_poll)
         if used is None:
-            return ("PAUSED", "SESSION_SETTLE_TIMEOUT")
-        self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
+            return self._abandon(lease, job_id, sid, key, opened, "SESSION_SETTLE_TIMEOUT")
+        if not opened:
+            self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
+        return self._book(lease, job_id, key, used)
+
+    def _book(self, lease, job_id, key, used):
         counted = self.store.spend(job_id)["by_provider"].get("anthropic", 0) - self.reserves["settle"]
         excess = max(0, used - counted)                          # delta against everything already booked: no double count
         fin = self.store.finish_attempt(lease, self.clock.now(), "settle", key,
                                         result={"cumulative_cents": used, "counted_before": counted, "excess_cents": excess},
                                         actual_cents=excess)
         return self._cost_stop(fin)
+
+    def _abandon(self, lease, job_id, sid, key, opened, code, interrupt=True):
+        """The session may still be spending. Interrupt it once (through the effect gate) and reconcile once; if that
+        proves the cumulative cost, book it. Otherwise leave the open reservation as an unresolved, durable spend halt."""
+        if not opened:
+            self.store.attempt(lease, self.clock.now(), "settle", key, provider="anthropic", cents=self.reserves["settle"])
+        used = None
+        try:
+            if interrupt and getattr(self.dev, "interrupt", None) is not None:
+                self.effects.call("provider_developer", self.dev.interrupt, sid)
+            used = self.dev.settled_cents(sid)
+        except Exception:  # noqa: BLE001  unknown whether it stopped or what it cost
+            used = None
+        if used is None:
+            self.store.mark_ambiguous(lease, self.clock.now(), "settle", key)    # durable halt: no paid work, any job, until resolved
+            return ("NEEDS_HUMAN", "SPEND_UNRESOLVED")
+        stop = self._book(lease, job_id, key, used)
+        return stop or ("PAUSED", code)
 
     def _step_collect(self, lease, job, job_id, d):
         stop = self._settle(lease, job_id, d)
