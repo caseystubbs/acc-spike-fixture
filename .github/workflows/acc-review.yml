@@ -17,6 +17,10 @@ on:
         required: false
         default: '15'
         type: string
+      key_expires_on:
+        description: owner-attested expiry date of the reviewer key (YYYY-MM-DD, at most 8 days ahead)
+        required: true
+        type: string
 permissions: {}
 concurrency: acc-review
 jobs:
@@ -43,6 +47,7 @@ jobs:
           REVIEW_PR: ${{ inputs.pr }}
           REVIEW_SHA: ${{ inputs.sha }}
           REVIEW_CAP_CENTS: ${{ inputs.cap_cents }}
+          REVIEW_KEY_EXPIRES_ON: ${{ inputs.key_expires_on }}
         run: python review_pr.py checks
       - name: provider-preflight
         working-directory: spike
@@ -52,6 +57,7 @@ jobs:
           REVIEW_PR: ${{ inputs.pr }}
           REVIEW_SHA: ${{ inputs.sha }}
           REVIEW_CAP_CENTS: ${{ inputs.cap_cents }}
+          REVIEW_KEY_EXPIRES_ON: ${{ inputs.key_expires_on }}
         run: python review_pr.py provider-preflight
       - name: paid-review
         working-directory: spike
@@ -61,6 +67,7 @@ jobs:
           REVIEW_PR: ${{ inputs.pr }}
           REVIEW_SHA: ${{ inputs.sha }}
           REVIEW_CAP_CENTS: ${{ inputs.cap_cents }}
+          REVIEW_KEY_EXPIRES_ON: ${{ inputs.key_expires_on }}
         run: python review_pr.py paid-review
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

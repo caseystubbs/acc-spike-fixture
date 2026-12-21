@@ -15,17 +15,23 @@ outcome: success, failure, cancelled, running) permanently blocks the same PR+SH
 History is read exhaustively (bounded; too long a history refuses), and attempt 2+ of a run is refused. Retrying a billed or
 unknown review needs a reviewed reconciliation, not another dispatch.
 """
-import hashlib, json, math, os, re, sys, urllib.error, urllib.parse, urllib.request
+import datetime, hashlib, json, math, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 MODEL = "gpt-6.2-sol"
 MAX_OUTPUT_TOKENS = 2000                         # includes reasoning tokens; the schema bounds the visible answer well below this
 RATES = (2.0, 0.10, 10.0)                        # USD per million tokens: input, cached input, output (spike measurement)
 CAP_CENTS = 15                                   # per run; the reviewer key's own cap is $0.25 in total and is never raised
 DEFAULT_CAP_CENTS = 15
-MAX_REQUEST_BYTES = 65_000                       # whole serialized request; at 1 token per byte this is <= 15c with the output allowance
+MAX_REQUEST_BYTES = 65_000                       # serialized request PLUS the framing margin; at 1 token per byte <= 15c with the output allowance
+FRAMING_MARGIN_BYTES = 2_000                     # provider-side framing (role/format wrappers, schema handling) the body does not show
+RATES_VERIFIED_ON = datetime.date(2026, 12, 18)   # date the rates were last confirmed against the provider (spike t4); bump only in a reviewed PR
+MAX_RATE_AGE_DAYS = 14
+MAX_KEY_LIFETIME_DAYS = 8                         # the pilot reviewer key lives 7 days; a longer attested expiry is refused
 MAX_DIFF_BYTES = 60_000
 MAX_RUN_PAGES, MAX_MATCHING_RUNS = 30, 20
 _SHA40, _INT = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9]{1,9}")
+_PR, _DATE = re.compile(r"[1-9][0-9]{0,8}"), re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_KEY = re.compile(r"sk-[A-Za-z0-9_-]{20,200}")
 _SECRET = re.compile(r"ghp_[A-Za-z0-9]{20}|github_pa[t]_|sk-[A-Za-z0-9_-]{20}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}")
 OTHER_ROLE = ("ANTHROPIC_API_KEY", "ACC_APP_PRIVATE_KEY", "ACC_APP_B_PRIVATE_KEY", "WORKER_TOKEN", "GATE_TOKEN", "ACC_READONLY_TOKEN")
 
@@ -68,7 +74,7 @@ def request_body(sha, pr, base, diff_sha, text):
 def worst_case_cents(request_bytes):
     """Upper bound: a token is never shorter than one byte, so input tokens <= serialized request bytes; no cache credit;
     the whole output allowance is billed. Rounded up."""
-    micro = request_bytes * RATES[0] + MAX_OUTPUT_TOKENS * RATES[2]          # micro-dollars
+    micro = (request_bytes + FRAMING_MARGIN_BYTES) * RATES[0] + MAX_OUTPUT_TOKENS * RATES[2]   # micro-dollars
     return math.ceil(micro / 1e4 - 1e-9)
 
 
@@ -80,9 +86,20 @@ def cost_usd(usage):
 def _inputs(env):
     pr, sha = env.get("REVIEW_PR", ""), env.get("REVIEW_SHA", "")
     cap = env.get("REVIEW_CAP_CENTS") or str(DEFAULT_CAP_CENTS)
-    _need(_INT.fullmatch(pr) and int(pr) >= 1, "BAD_PR")
+    _need(_PR.fullmatch(pr), "BAD_PR")                                   # canonical decimal only: 032 and 32 must not be two names
     _need(_SHA40.fullmatch(sha), "BAD_SHA")
     _need(_INT.fullmatch(cap) and 1 <= int(cap) <= CAP_CENTS, "BAD_CAP")
+    today = env.get("REVIEW_TODAY") or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    _need(_DATE.fullmatch(today), "BAD_DATE")
+    today = datetime.date.fromisoformat(today)
+    _need(0 <= (today - RATES_VERIFIED_ON).days <= MAX_RATE_AGE_DAYS, "RATES_NOT_RECENTLY_VERIFIED")   # re-verify rates, then bump in a reviewed PR
+    exp = env.get("REVIEW_KEY_EXPIRES_ON", "")
+    _need(_DATE.fullmatch(exp), "KEY_EXPIRY_NOT_ATTESTED")
+    try:
+        exp = datetime.date.fromisoformat(exp)
+    except ValueError:
+        raise Refused("KEY_EXPIRY_NOT_ATTESTED") from None
+    _need(0 <= (exp - today).days <= MAX_KEY_LIFETIME_DAYS, "KEY_EXPIRED_OR_LIFETIME_UNBOUNDED")
     repo = env.get("GITHUB_REPOSITORY", "")
     _need(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "BAD_REPO")
     _need(env.get("GITHUB_REF") == "refs/heads/main", "NOT_MAIN")
@@ -92,29 +109,44 @@ def _inputs(env):
 
 
 def _claimed(gh, repo, run_name, me):
-    """True if a different run with this name ever started its `paid-review` step (outcome irrelevant). Exhaustive, bounded."""
-    matching, page = [], 1
+    """True if a different run with this name ever started its `paid-review` step (outcome irrelevant). Exhaustive and bounded.
+    Anything incomplete, inconsistent or unreadable (pagination metadata, missing jobs or steps) refuses: never a silent pass.
+    This is a claim over RETAINED run history only; see REVIEW_ACTIVATION.md for the retention and key-lifetime bound."""
+    matching, seen, page = [], 0, 1
     while True:
         _need(page <= MAX_RUN_PAGES, "RUN_HISTORY_TOO_LONG")
         st, raw = gh(f"/repos/{repo}/actions/workflows/acc-review.yml/runs?per_page=100&page={page}", "application/vnd.github+json")
         _need(st == 200, "RUNS_UNREADABLE")
         d = json.loads(raw)
-        runs = d.get("workflow_runs")
-        _need(type(runs) is list, "RUNS_UNREADABLE")
+        runs, total = d.get("workflow_runs"), d.get("total_count")
+        _need(type(runs) is list and type(total) is int and total >= 0 and all(type(r) is dict for r in runs), "RUN_HISTORY_INCOMPLETE")
+        seen += len(runs)
         matching += [r for r in runs if r.get("display_title") == run_name and r.get("id") != me]
-        if len(runs) < 100 or page * 100 >= d.get("total_count", 0):
+        if seen >= total:
             break
+        _need(runs, "RUN_HISTORY_INCOMPLETE")                              # an empty page before total_count is reached
         page += 1
+    _need(seen == total, "RUN_HISTORY_INCOMPLETE")
     _need(len(matching) <= MAX_MATCHING_RUNS, "RUN_HISTORY_TOO_LONG")
     for r in matching:
-        if r.get("status") != "completed":
+        _need(type(r.get("id")) is int and type(r.get("status")) is str, "RUN_HISTORY_INCOMPLETE")
+        if r["status"] != "completed":
             return True                                                    # another run is in flight: it may be about to bill
         st, raw = gh(f"/repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100", "application/vnd.github+json")
         _need(st == 200, "RUNS_UNREADABLE")
-        for j in json.loads(raw).get("jobs", []):
-            for s in j.get("steps", []):
-                if s.get("name") == "paid-review" and s.get("conclusion") != "skipped" and s.get("status") != "queued":
-                    return True
+        d = json.loads(raw)
+        jobs = d.get("jobs")
+        _need(type(jobs) is list and jobs and d.get("total_count") == len(jobs), "JOBS_INCOMPLETE")
+        found = False
+        for j in jobs:
+            _need(type(j) is dict and type(j.get("steps")) is list and j["steps"], "JOBS_INCOMPLETE")
+            for s in j["steps"]:
+                _need(type(s) is dict and type(s.get("name")) is str and "status" in s and "conclusion" in s, "JOBS_INCOMPLETE")
+                if s["name"] == "paid-review":
+                    found = True
+                    if s["conclusion"] != "skipped" and s["status"] != "queued":
+                        return True
+        _need(found, "JOBS_INCOMPLETE")                                     # a finished run with no paid-review step is unknown, not clear
     return False
 
 
@@ -126,12 +158,14 @@ def local_checks(env, gh, run_name):
         _need(st == 200, "PR_UNREADABLE")
         return json.loads(raw)
     p = pull()
+    _need(type(p.get("head")) is dict and type(p.get("base")) is dict and _SHA40.fullmatch(str(p["base"].get("sha", ""))), "PR_UNREADABLE")
     _need(p.get("state") == "open" and p["head"]["repo"] and p["head"]["repo"]["full_name"] == repo
           and p["base"]["repo"]["full_name"] == repo, "PR_NOT_OPEN_SAME_REPO")
     _need(p["head"]["sha"] == sha, "HEAD_SHA_MISMATCH")
     st, diff = gh(f"/repos/{repo}/pulls/{pr}", "application/vnd.github.v3.diff")
     _need(st == 200 and 0 < len(diff) <= MAX_DIFF_BYTES, "DIFF_UNAVAILABLE_OR_TOO_LARGE")
-    _need(pull()["head"]["sha"] == sha, "HEAD_MOVED_DURING_FETCH")
+    p2 = pull()
+    _need(p2["head"]["sha"] == sha and p2["base"]["sha"] == p["base"]["sha"], "HEAD_OR_BASE_MOVED_DURING_FETCH")
     try:
         text = diff.decode("utf-8")
     except UnicodeDecodeError:
@@ -143,7 +177,7 @@ def local_checks(env, gh, run_name):
     body = request_body(sha, pr, ctx["base_sha"], ctx["diff_sha256"], text)
     raw = json.dumps(body).encode()
     ctx.update(request_bytes=len(raw), worst_case_cents=worst_case_cents(len(raw)))
-    _need(len(raw) <= MAX_REQUEST_BYTES, "REQUEST_TOO_LARGE")
+    _need(len(raw) + FRAMING_MARGIN_BYTES <= MAX_REQUEST_BYTES, "REQUEST_TOO_LARGE")
     _need(ctx["worst_case_cents"] <= cap, "WORST_CASE_COST_ABOVE_CAP")
     ctx["_raw"] = raw
     return ctx
@@ -166,12 +200,20 @@ def run(env, mode, gh, oa, run_name, state):
     _need(has_key == (mode != "checks"), "KEY_PRESENCE_WRONG_FOR_STEP")        # the checks step never sees the key
     ctx = local_checks(env, gh, run_name)
     raw = ctx.pop("_raw")
-    state.update(ctx)
+    state.update(ctx, claim_scope="retained_run_history_only")
     if mode == "checks":
         return state
     if mode == "provider-preflight":
-        st, _ = oa("GET", f"/v1/models/{MODEL}", None)                       # free; only after every local check passed
+        key = env.get("OPENAI_API_KEY", "")
+        state["credential_metadata"] = {"OPENAI_API_KEY": {"present": True, "well_formed": bool(_KEY.fullmatch(key))},
+                                        "other_role_credentials_present": []}   # names and booleans only, never a value
+        _need(_KEY.fullmatch(key), "KEY_MALFORMED")
+        st, body = oa("GET", f"/v1/models/{MODEL}", None)                    # free; only after every local check passed
         _need(st == 200, "KEY_OR_MODEL_REJECTED:%s" % st)
+        try:
+            _need(json.loads(body).get("id") == MODEL, "MODEL_MISMATCH")
+        except ValueError:
+            raise Refused("MODEL_MISMATCH") from None
         state["key_and_model_ok"] = True
         return state
     state["paid_call_made"] = True                                             # claim first: from here the call may bill whatever happens
@@ -187,7 +229,7 @@ def run(env, mode, gh, oa, run_name, state):
     cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0)
     usage = {"input": u["input_tokens"], "output": u["output_tokens"], "cached": cached if type(cached) is int else 0}
     state["tokens"], state["cost_usd"] = usage, round(cost_usd(usage), 5)
-    _need(usage["input"] <= ctx["request_bytes"] and usage["output"] <= MAX_OUTPUT_TOKENS, "USAGE_EXCEEDS_BOUND")
+    _need(usage["input"] <= ctx["request_bytes"] + FRAMING_MARGIN_BYTES and usage["output"] <= MAX_OUTPUT_TOKENS, "USAGE_EXCEEDS_BOUND")
     _need(math.ceil(cost_usd(usage) * 100 - 1e-9) <= ctx["cap_cents"], "ACTUAL_COST_OVER_CAP")
     _need(resp.get("status") == "completed", "RESPONSE_NOT_COMPLETED")
     rev = json.loads(_output_text(resp))

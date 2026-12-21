@@ -10,14 +10,15 @@ SHA, BASE = "a" * 40, "b" * 40
 DIFF = b"diff --git a/x.py b/x.py\n+print(1)\n"
 NAME = f"acc-review pr=7 sha={SHA}"
 ENV = {"REVIEW_PR": "7", "REVIEW_SHA": SHA, "GITHUB_REPOSITORY": "o/r", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "9",
-       "GITHUB_RUN_ATTEMPT": "1"}
-KEYED = {**ENV, "OPENAI_API_KEY": "k" * 30}
+       "GITHUB_RUN_ATTEMPT": "1",
+       "REVIEW_TODAY": "2026-12-21", "REVIEW_KEY_EXPIRES_ON": "2026-12-25"}
+KEYED = {**ENV, "OPENAI_API_KEY": "sk-proj-" + "k" * 30}
 GOOD = {"decision": "APPROVE", "head_sha": SHA, "blocking_findings": [], "non_blocking_findings": [], "rationale": "ok"}
 
 
-def pr(sha=SHA, state="open", head_repo="o/r"):
+def pr(sha=SHA, state="open", head_repo="o/r", base=BASE):
     return json.dumps({"state": state, "head": {"sha": sha, "repo": {"full_name": head_repo}},
-                       "base": {"sha": BASE, "repo": {"full_name": "o/r"}}}).encode()
+                       "base": {"sha": base, "repo": {"full_name": "o/r"}}}).encode()
 
 
 def run_rec(i, name=NAME, status="completed", conclusion="failure", paid="success"):
@@ -29,32 +30,40 @@ class Net:
     def __init__(self, **kw):
         self.diff, self.runs, self.heads = kw.get("diff", DIFF), kw.get("runs", []), kw.get("heads", [SHA, SHA])
         self.state, self.head_repo, self.calls = kw.get("state", "open"), kw.get("head_repo", "o/r"), []
+        self.bases, self.runs_meta, self.jobs_mode = kw.get("bases", [BASE, BASE]), kw.get("runs_meta"), kw.get("jobs_mode")
 
     def __call__(self, path, accept):
         self.calls.append(path)
         if path.endswith("/pulls/7") and "diff" in accept:
             return 200, self.diff
         if path.endswith("/pulls/7"):
-            return 200, pr(self.heads.pop(0) if self.heads else SHA, self.state, self.head_repo)
+            return 200, pr(self.heads.pop(0) if self.heads else SHA, self.state, self.head_repo, self.bases.pop(0) if self.bases else BASE)
         if "/actions/workflows/acc-review.yml/runs" in path:
             page = int(path.split("&page=")[1])
             chunk = self.runs[(page - 1) * 100: page * 100]
-            return 200, json.dumps({"total_count": len(self.runs),
-                                    "workflow_runs": [{k: v for k, v in r.items() if k != "_paid"} for r in chunk]}).encode()
+            d = {"total_count": len(self.runs), "workflow_runs": [{k: v for k, v in r.items() if k != "_paid"} for r in chunk]}
+            if self.runs_meta == "no_total":
+                del d["total_count"]
+            elif self.runs_meta == "short":
+                d["total_count"] += 5                                  # claims more runs than are ever returned
+            elif self.runs_meta == "no_list":
+                d["workflow_runs"] = None
+            return 200, json.dumps(d).encode()
         if "/jobs" in path:
             rid = int(path.split("/runs/")[1].split("/")[0])
             r = next(x for x in self.runs if x["id"] == rid)
             steps = [{"name": "checks", "status": "completed", "conclusion": "success"},
                      {"name": "paid-review", "status": "completed" if r["_paid"] != "queued" else "queued",
                       "conclusion": None if r["_paid"] == "queued" else r["_paid"]}]
-            return 200, json.dumps({"jobs": [{"steps": steps}]}).encode()
+            jobs = {"none": [], "nosteps": [{"steps": []}], "nopaid": [{"steps": steps[:1]}], "badtotal": [{"steps": steps}]}.get(self.jobs_mode, [{"steps": steps}])
+            return 200, json.dumps({"total_count": len(jobs) + (1 if self.jobs_mode == "badtotal" else 0), "jobs": jobs}).encode()
         return 404, b""
 
 
 class OA:
     """OpenAI over the injected transport: models metadata (GET) and responses (POST)."""
     def __init__(self, review=None, key_ok=True, status="completed", usage=None, boom=None, text=None, http=200):
-        self.calls, self.key_ok, self.boom, self.http = [], key_ok, boom, http
+        self.calls, self.key_ok, self.boom, self.http, self.model_id = [], key_ok, boom, http, "gpt-6.2-sol"
         self.resp = {"status": status, "usage": usage or {"input_tokens": 1000, "output_tokens": 200,
                                                           "input_tokens_details": {"cached_tokens": 0}},
                      "output": [{"type": "message", "content": [{"type": "output_text", "text": text if text is not None else json.dumps(review or GOOD)}]}]}
@@ -62,7 +71,7 @@ class OA:
     def __call__(self, method, path, raw):
         self.calls.append((method, path))
         if method == "GET":
-            return (200 if self.key_ok else 401), b"{}"
+            return (200 if self.key_ok else 401), json.dumps({"id": self.model_id}).encode()
         if self.boom:
             raise self.boom
         self.raw = raw
@@ -102,7 +111,7 @@ class Tests(unittest.TestCase):
                  ("RERUN_REFUSED", dict(env={"GITHUB_RUN_ATTEMPT": "2"})),
                  ("OTHER_ROLE_CREDENTIAL_PRESENT", dict(env={"ANTHROPIC_API_KEY": "x"})),
                  ("HEAD_SHA_MISMATCH", dict(net=Net(heads=["c" * 40]))),
-                 ("HEAD_MOVED_DURING_FETCH", dict(net=Net(heads=[SHA, "c" * 40]))),
+                 ("HEAD_OR_BASE_MOVED_DURING_FETCH", dict(net=Net(heads=[SHA, "c" * 40]))),
                  ("PR_NOT_OPEN_SAME_REPO", dict(net=Net(state="closed"))),
                  ("PR_NOT_OPEN_SAME_REPO", dict(net=Net(head_repo="evil/fork"))),
                  ("DIFF_UNAVAILABLE_OR_TOO_LARGE", dict(net=Net(diff=big))), ("DIFF_UNAVAILABLE_OR_TOO_LARGE", dict(net=Net(diff=b""))),
@@ -117,7 +126,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(oa.calls, [], want)                                # no provider call of any kind, metadata included
 
     def test_checks_step_never_sees_the_key_and_the_preflight_is_a_single_free_get(self):
-        self.assertEqual(go(mode="checks", env={"OPENAI_API_KEY": "k" * 30})[0]["refused"], "KEY_PRESENCE_WRONG_FOR_STEP")
+        self.assertEqual(go(mode="checks", env={"OPENAI_API_KEY": "sk-proj-" + "k" * 30})[0]["refused"], "KEY_PRESENCE_WRONG_FOR_STEP")
         self.assertEqual(go(mode="paid-review", env={"OPENAI_API_KEY": ""})[0]["refused"], "KEY_PRESENCE_WRONG_FOR_STEP")
         st, oa = go(mode="checks")
         self.assertNotIn("refused", st)
@@ -172,7 +181,7 @@ class Tests(unittest.TestCase):
         st, oa = go(net=Net(diff=heavy[:rp.MAX_DIFF_BYTES]))
         self.assertIn(st["refused"], ("REQUEST_TOO_LARGE", "WORST_CASE_COST_ABOVE_CAP", "DIFF_UNAVAILABLE_OR_TOO_LARGE"))
         self.assertEqual(oa.calls, [])
-        self.assertLessEqual(rp.worst_case_cents(rp.MAX_REQUEST_BYTES), rp.CAP_CENTS)
+        self.assertLessEqual(rp.worst_case_cents(rp.MAX_REQUEST_BYTES - rp.FRAMING_MARGIN_BYTES), rp.CAP_CENTS)
         st, oa = go(oa=OA(usage={"input_tokens": 10_000_000, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 0}}))
         self.assertEqual((st["refused"], st["paid_call_made"]), ("USAGE_EXCEEDS_BOUND", True))
 
@@ -192,6 +201,53 @@ class Tests(unittest.TestCase):
         self.assertNotIn("review", st)
         self.assertTrue(st["paid_call_made"])
 
+    def test_noncanonical_pr_and_incomplete_history_metadata_fail_closed(self):
+        for pr_ in ("032", "0", "+7", "7 ", "٧"):
+            self.assertEqual(go(env={"REVIEW_PR": pr_})[0]["refused"], "BAD_PR", pr_)
+        for meta in ("no_total", "short", "no_list"):
+            st, oa = go(net=Net(runs=[run_rec(1, name="o")], runs_meta=meta))
+            self.assertEqual(st["refused"], "RUN_HISTORY_INCOMPLETE", meta)
+            self.assertEqual(oa.calls, [])
+        for mode in ("none", "nosteps", "nopaid", "badtotal"):
+            st, oa = go(net=Net(runs=[run_rec(1, paid="skipped")], jobs_mode=mode))
+            self.assertEqual(st["refused"], "JOBS_INCOMPLETE", mode)
+            self.assertEqual(oa.calls, [])
+
+    def test_the_base_sha_is_rechecked_across_the_diff_fetch(self):
+        st, oa = go(net=Net(bases=[BASE, "c" * 40]))
+        self.assertEqual(st["refused"], "HEAD_OR_BASE_MOVED_DURING_FETCH")
+        self.assertEqual(oa.calls, [])
+
+    def test_framing_margin_is_inside_the_bound(self):
+        edge = rp.MAX_REQUEST_BYTES - rp.FRAMING_MARGIN_BYTES
+        self.assertLessEqual(rp.worst_case_cents(edge), rp.CAP_CENTS)
+        self.assertGreater(rp.worst_case_cents(rp.MAX_REQUEST_BYTES + 5000), rp.CAP_CENTS)
+        st, _ = go(oa=OA(usage={"input_tokens": 63_000, "output_tokens": 10, "input_tokens_details": {"cached_tokens": 0}}))
+        self.assertEqual(st["refused"], "USAGE_EXCEEDS_BOUND")
+
+    def test_rates_and_key_lifetime_must_be_current_and_attested_before_any_call(self):
+        cases = [("RATES_NOT_RECENTLY_VERIFIED", {"REVIEW_TODAY": "2027-02-01"}), ("RATES_NOT_RECENTLY_VERIFIED", {"REVIEW_TODAY": "2026-12-01"}),
+                 ("KEY_EXPIRY_NOT_ATTESTED", {"REVIEW_KEY_EXPIRES_ON": ""}), ("KEY_EXPIRY_NOT_ATTESTED", {"REVIEW_KEY_EXPIRES_ON": "2026-13-45"}),
+                 ("KEY_EXPIRED_OR_LIFETIME_UNBOUNDED", {"REVIEW_KEY_EXPIRES_ON": "2026-12-20"}),
+                 ("KEY_EXPIRED_OR_LIFETIME_UNBOUNDED", {"REVIEW_KEY_EXPIRES_ON": "2027-06-01"}), ("BAD_DATE", {"REVIEW_TODAY": "tomorrow"})]
+        for want, env in cases:
+            st, oa = go(env=env)
+            self.assertEqual(st["refused"], want)
+            self.assertEqual(oa.calls, [])
+
+    def test_key_shape_and_model_identity_are_verified_in_preflight_without_exposing_values(self):
+        st, oa = go(mode="provider-preflight", env={"OPENAI_API_KEY": "bad key"})
+        self.assertEqual(st["refused"], "KEY_MALFORMED")
+        self.assertEqual(oa.calls, [])
+        self.assertNotIn("bad key", json.dumps(st))
+        o = OA()
+        o.model_id = "gpt-other"
+        self.assertEqual(go(mode="provider-preflight", oa=o)[0]["refused"], "MODEL_MISMATCH")
+        st, _ = go(mode="provider-preflight")
+        self.assertEqual(st["credential_metadata"]["OPENAI_API_KEY"], {"present": True, "well_formed": True})
+        self.assertNotIn("sk-proj", json.dumps(st))
+        self.assertEqual(st["claim_scope"], "retained_run_history_only")
+
     def test_installation_is_hash_free_because_nothing_is_installed(self):
         t = (HERE.parent / ".github/workflows/acc-review.yml").read_text()
         for bad in ("pip", "requirements", "npm", "uses: actions/cache", "curl", "wget"):
@@ -210,6 +266,7 @@ class Tests(unittest.TestCase):
         for bad in (": write", "pull_request:", "issue_comment", "ANTHROPIC", "ACC_APP", "pull_request_target"):
             self.assertNotIn(bad, t)
         self.assertEqual(t.count("secrets."), 2)
+        self.assertEqual(t.count("REVIEW_KEY_EXPIRES_ON"), 3)
         self.assertLess(t.index("name: checks"), t.index("name: provider-preflight"))
         self.assertLess(t.index("name: provider-preflight"), t.index("name: paid-review"))
         self.assertLess(t.index("name: checks"), t.index("secrets.OPENAI_API_KEY"))          # no key before the checks step

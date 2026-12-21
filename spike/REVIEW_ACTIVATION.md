@@ -4,7 +4,7 @@
 the run log, step summary and artifact `result-review`. Advisory evidence only: the workflow holds `contents/pull-requests/actions: read`
 and the single `OPENAI_API_KEY`; it writes nothing to GitHub and cannot merge or publish `acc/gate`.
 
-Dispatch (owner or the supervisor's connector, Actions > acc-review > Run workflow on `main`): `pr`, `sha` (40 hex), optional `cap_cents` (1-15, default 15).
+Dispatch inputs: `pr` (canonical decimal, no leading zeros), `sha`, `key_expires_on` (owner-attested YYYY-MM-DD, at most 8 days ahead, not past), optional `cap_cents`. Dispatch via Actions > acc-review > Run workflow on `main` (owner or the supervisor connector).
 
 Steps (one job, in order): `checks` (no key) -> `provider-preflight` (key, one free metadata GET, only after every check passed) ->
 `paid-review` (key, re-runs the checks, then exactly one billed call, no retry). Standard library only: nothing is installed, so no
@@ -24,3 +24,16 @@ Offline tests: `cd spike && python -B -m unittest discover -s . -p "test_review_
 Prerequisites that code cannot establish (owner/supervisor evidence): key not expired (pilot key: 7-day expiry from creation, created about
 2026-12-18, so expires about 2026-12-25 at the latest), key cap $0.25 not exhausted (measured spend so far $0.0028), project allows only
 `gpt-6.2-sol`, environment `acc-trusted` still `main`-only with `OPENAI_API_KEY`. The workflow must reach `main` through the protected process (required check `acc/gate`).
+
+## Scope of the idempotency claim (explicitly bounded)
+
+The no-retry claim is the repository's RETAINED workflow-run history, not a permanent record. It holds only while (a) runs are retained
+(GitHub retention is configurable, 90 days by default) and none were deleted, and (b) the key lifetime is shorter than that retention
+(the pilot key lives 7 days; the script refuses an attested expiry more than 8 days ahead or already past). Activation is therefore
+bound to: verified retained history for at least the key lifetime, no run deletion, and the owner-attested key expiry. It makes no
+claim of permanent idempotency; after the key is rotated or history is lost, a reviewed reconciliation precedes any re-review.
+
+Fail-closed on missing data: absent or inconsistent `total_count`, empty or short pages, matching runs with no jobs, no steps or no
+`paid-review` step, and a jobs `total_count` that differs from the list all refuse the run. Base and head SHA are both rechecked after
+the diff fetch. The cost bound adds a 2,000-byte framing margin. Rates must have been re-verified within 14 days (`RATES_VERIFIED_ON`
+in `review_pr.py`; bump it only in a reviewed PR after checking the provider's current rates and the project/key caps).
