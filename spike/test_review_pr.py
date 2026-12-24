@@ -296,6 +296,20 @@ class Tests(unittest.TestCase):
             self.assertEqual(st["refused"], want)
             self.assertEqual(oa.calls, [])
 
+    def test_a_non_expiring_key_needs_the_exact_attestation_and_keeps_every_other_bound(self):
+        st, oa = go(env={"REVIEW_KEY_EXPIRES_ON": "never"})
+        self.assertNotIn("refused", st)
+        self.assertEqual(len(oa.posts), 1)
+        for bad in ("NEVER", "Never", " never", "never ", "none", "0", "9999-12-31"):
+            st, oa = go(env={"REVIEW_KEY_EXPIRES_ON": bad})
+            self.assertIn("refused", st, bad)
+            self.assertEqual(oa.calls, [], bad)
+        for want, env in (("RATES_NOT_RECENTLY_VERIFIED", {"REVIEW_TODAY": "2027-01-02"}), ("BAD_CAP", {"REVIEW_CAP_CENTS": "16"})):
+            st, oa = go(env=dict(env, REVIEW_KEY_EXPIRES_ON="never"))
+            self.assertEqual(st["refused"], want)
+            self.assertEqual(oa.calls, [])
+        self.assertEqual((rp.CAP_CENTS, rp.KEY_CAP_CENTS, rp.MAX_KEY_LIFETIME_DAYS), (15, 25, 8))
+
     def test_key_shape_and_model_identity_are_verified_in_preflight_without_exposing_values(self):
         st, oa = go(mode="provider-preflight", env={"OPENAI_API_KEY": "bad key"})
         self.assertEqual(st["refused"], "KEY_MALFORMED")
