@@ -149,7 +149,7 @@ class DriverShaped:
                 rows = cur.fetchall()
                 if not c._sum:
                     return rows
-                return [tuple(conv(v) if isinstance(v, int) and not isinstance(v, bool) else v for v in r) for r in rows]
+                return [tuple(conv(v) if isinstance(v, (int, Decimal)) and not isinstance(v, bool) else v for v in r) for r in rows]
         return C()
 
     def close(self):
@@ -168,3 +168,58 @@ def shared():
         if d:
             atexit.register(stop, d)
     return _SHARED[0]
+
+
+# The same suites against the real driver: ACC_PG_DRIVER=psycopg swaps the shim for psycopg over the same disposable unix socket.
+# The wrappers only give psycopg the shim's test surface (patchable execute, psql-style run() text, PgError); results are the driver's.
+def _text(v):
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "t" if v else "f"
+    return json.dumps(v) if isinstance(v, (list, dict)) else str(v)
+
+
+class _RealCursor:
+    def __init__(self, cur):
+        self._c = cur
+
+    def execute(self, sql, args=()):
+        self._c.execute(sql, tuple(args))
+        return self
+
+    def fetchall(self):
+        return [list(r) for r in self._c.fetchall()]
+
+    @property
+    def description(self):
+        return self._c.description
+
+    @property
+    def rowcount(self):
+        return self._c.rowcount
+
+
+if os.environ.get("ACC_PG_DRIVER") == "psycopg":
+    import psycopg  # noqa: E402  test-only; never imported by runtime code
+
+    class Connection:  # noqa: F811
+        autocommit = True
+
+        def __init__(self, sockdir, db="postgres", user="postgres"):
+            self._c = psycopg.connect(host=sockdir, user=user, dbname=db, autocommit=True)
+
+        def cursor(self):
+            return _RealCursor(self._c.cursor())
+
+        def run(self, sql, expect_rows=True):
+            try:
+                cur = self._c.execute(sql)
+                if not (expect_rows and cur.description):
+                    return ""
+                return "\n".join("|".join(_text(v) for v in r) for r in cur.fetchall())
+            except psycopg.Error as e:
+                raise PgError(str(e)) from None
+
+        def close(self):
+            self._c.close()
