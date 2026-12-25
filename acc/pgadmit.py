@@ -35,12 +35,27 @@ def runtime_grants(schema, role):
     )
 
 
+class _KeepOpen:
+    """Lets `read_provenance` check the very connection that will write, without closing it."""
+
+    def __init__(self, raw):
+        self.cursor, self.autocommit = raw.cursor, getattr(raw, "autocommit", False)
+
+    def close(self):
+        pass
+
+
 class AdmissionStore(pgstore.PgStore):
     def __init__(self, connect, limits, *, provenance_digest):
-        found = pgstore.read_provenance(connect)                      # read-only; raises if this is not a coordinator database
-        _need(found["digest"] == provenance_digest, "WRONG_DATABASE")
-        _need(found["limits"] == limits.canonical(), "LIMITS_CHANGED")
-        self._db, self.limits, self._open = pgstore._Conn(connect()), limits, None
+        raw = connect()                                               # one connection: what is verified is what writes
+        try:
+            found = pgstore.read_provenance(lambda: _KeepOpen(raw))   # read-only; raises if this is not a coordinator database
+            _need(found["digest"] == provenance_digest, "WRONG_DATABASE")
+            _need(found["limits"] == limits.canonical(), "LIMITS_CHANGED")
+        except BaseException:
+            raw.close()
+            raise
+        self._db, self.limits, self._open = pgstore._Conn(raw), limits, None
 
     @contextmanager
     def _tx(self):

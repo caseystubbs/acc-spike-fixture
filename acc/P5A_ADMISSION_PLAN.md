@@ -39,11 +39,11 @@ whether the runner may settle, or a separate reconciler does (8071276882 asks to
 ## 3. Real-driver results (psycopg 3.3.11, disposable local PostgreSQL 16)
 - Existing conformance suites: 48/48 with the real driver (`ACC_PG_DRIVER=psycopg`), and 48/48 with the old shim. First real run had
   15 failures, all traced to test-helper differences (output format, fault injection, error type); no adapter change was needed.
-- New `tests/test_pgadmit.py`, 11/11, 15 repeats without failure: one admission; over budget leaves no claim; concurrent processes
+- New `tests/test_pgadmit.py`, 12/12, 10 repeats without failure or warning: one admission; over budget leaves no claim; concurrent processes
   admit one; process death before/after commit; uncertain commit; backend killed at commit; expiry, wrong database, looser limits;
   privilege denials; TLS `verify-full` rejects wrong authority, wrong host name and plaintext.
 - **Known gap, tested on purpose:** after the database is restored from a copy, `AdmissionStore` admits the same job again.
-- Full suite with system Python: 648 run, 1 failure (the existing defect above), 12 skipped (the 11 new tests are UNRUN without psycopg).
+- Full suite with system Python: 649 run, 1 failure (the existing defect above), 13 skipped (the 12 new tests are UNRUN without psycopg).
 - Not tested: Railway, its TLS certificate, a real witness, a real provider, the Runner over `AdmissionStore`.
 
 Lock for review (not added as a dependency file): `psycopg==3.3.11` sha256 `df7bcaeacddfe33dd05bf8d83b1ea575af3a1f79346f6a675f5f78d32eccc94e`,

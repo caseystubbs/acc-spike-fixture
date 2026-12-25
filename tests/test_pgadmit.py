@@ -141,6 +141,23 @@ class Admission(unittest.TestCase):
                                    provenance_digest=self.digest), "LIMITS_CHANGED")
         self.assertEqual(self.state(), "0/0/0")
 
+    def test_the_verified_connection_is_the_writing_one_even_if_the_factory_would_switch_databases(self):
+        other = self.db + "_other"
+        self.admin.run("create database " + other)
+        self.addCleanup(self.admin.run, "drop database if exists %s with (force)" % other)
+        self.migrate(other)                                                                     # a second, different coordinator
+        made = []
+
+        def switching():
+            made.append(1)
+            return pl.Connection(self.sock, self.db if len(made) == 1 else other, "rv")
+        s = pgadmit.AdmissionStore(switching, LIMITS, provenance_digest=self.digest)
+        self.addCleanup(s.close)
+        admit(s)
+        self.assertEqual((len(made), self.state()), (1, "1/1/15"))
+        self.assertEqual(self.code(pgadmit.AdmissionStore, lambda: pl.Connection(self.sock, other, "rv"), LIMITS,
+                                   provenance_digest=self.digest), "WRONG_DATABASE")
+
     def race(self, jobs, fault=None):
         ctx = mp.get_context("fork")
         ready, go, out = ctx.Queue(), ctx.Event(), ctx.Queue()
@@ -187,11 +204,13 @@ class Admission(unittest.TestCase):
         raw = pl.Connection(self.sock, self.db, "rv")
         mode, admin = [None], self.admin
         pid = raw.cursor().execute("select pg_backend_pid()").fetchall()[0][0]
-        raw.kill_me = lambda: admin.run("select pg_terminate_backend(%d, 5000)" % pid)
-        plain = iter([pl.Connection(self.sock, self.db, "rv"), raw])
-        s = pgadmit.AdmissionStore(lambda: Fault(next(plain), mode), LIMITS, provenance_digest=self.digest)
+        killed = []
+        raw.kill_me = lambda: killed.append(admin.run("select pg_terminate_backend(%d, 5000)" % pid))
+        s = pgadmit.AdmissionStore(lambda: Fault(raw, mode), LIMITS, provenance_digest=self.digest)
+        self.addCleanup(s.close)
         mode[0] = "killed"
         self.assertEqual(self.code(admit, s), "COMMIT_UNCERTAIN")
+        self.assertEqual(killed, ["t"])                                                         # the writing backend really was terminated
         self.assertEqual(self.state(), "0/0/0")
 
     def test_runtime_role_cannot_free_budget_change_limits_or_alter_the_schema(self):
