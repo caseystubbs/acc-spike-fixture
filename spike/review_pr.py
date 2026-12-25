@@ -28,6 +28,9 @@ RATES_VERIFIED_ON = datetime.date(2026, 12, 18)   # date the rates were last con
 MAX_RATE_AGE_DAYS = 14
 MAX_KEY_LIFETIME_DAYS = 8                         # an expiring key may attest at most this far ahead
 NON_EXPIRING = "never"                           # exact attestation that the key has no expiry; nothing else means that
+# A key with no expiry gets no standing authority: the RUN is authorized instead, here, in reviewed code. One PR at one head SHA until
+# one date (inclusive, UTC). Any other run needs a new reviewed PR that first reconciles spend. This does not by itself make use durable.
+NEVER_RUN = {"pr": 19, "head_sha": "0f8723778b4cab3e8f4355c0293cf279b04aa496", "not_after": datetime.date(2026, 12, 31)}
 MAX_DIFF_BYTES = 60_000
 MAX_RUN_PAGES, MAX_MATCHING_RUNS = 30, 60
 KEY_CAP_CENTS = 25                               # conservative cumulative software ceiling ($0.25); a higher provider limit is not spend authority
@@ -100,7 +103,10 @@ def _inputs(env):
     today = datetime.date.fromisoformat(today)
     _need(0 <= (today - RATES_VERIFIED_ON).days <= MAX_RATE_AGE_DAYS, "RATES_NOT_RECENTLY_VERIFIED")   # re-verify rates, then bump in a reviewed PR
     exp = env.get("REVIEW_KEY_EXPIRES_ON", "")
-    if exp != NON_EXPIRING:                                              # an expiring key must state its true date
+    if exp == NON_EXPIRING:
+        _need(int(pr) == NEVER_RUN["pr"] and sha == NEVER_RUN["head_sha"], "RUN_NOT_AUTHORIZED_FOR_NON_EXPIRING_KEY")
+        _need(today <= NEVER_RUN["not_after"], "RUN_AUTHORIZATION_EXPIRED")
+    else:                                                                # an expiring key must state its true date
         _need(_DATE.fullmatch(exp), "KEY_EXPIRY_NOT_ATTESTED")
         try:
             exp = datetime.date.fromisoformat(exp)

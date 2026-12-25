@@ -4,7 +4,7 @@
 the run log, step summary and artifact `result-review`. Advisory evidence only: the workflow holds `contents/pull-requests/actions: read`
 and the single `OPENAI_API_KEY`; it writes nothing to GitHub and cannot merge or publish `acc/gate`.
 
-Dispatch inputs: `pr` (canonical decimal, no leading zeros), `sha`, `key_expires_on` (owner-attested: the key's true expiry date YYYY-MM-DD, at most 8 days ahead and not past, or exactly `never` for a key with no expiry), optional `cap_cents`. Dispatch via Actions > acc-review > Run workflow on `main` (owner or the supervisor connector).
+Dispatch inputs: `pr` (canonical decimal, no leading zeros), `sha`, `key_expires_on` (owner-attested: the key's true expiry date YYYY-MM-DD, at most 8 days ahead and not past, or exactly `never` for a key with no expiry), optional `cap_cents`. With `never`, only the run named in `NEVER_RUN` in `review_pr.py` (one PR, one head SHA, until its `not_after` date) is accepted. Dispatch via Actions > acc-review > Run workflow on `main` (owner or the supervisor connector).
 
 Steps (one job, in order): `checks` (no key) -> `provider-preflight` (key, one free metadata GET, only after every check passed) ->
 `paid-review` (key, re-runs the checks, then exactly one billed call, no retry). Standard library only: nothing is installed, so no
@@ -31,9 +31,10 @@ workflow must reach `main` through the protected process (required check `acc/ga
 
 The no-retry claim is the repository's RETAINED workflow-run history, not a permanent record. It holds only while (a) runs are retained
 (GitHub retention is configurable, 90 days by default) and none were deleted, and (b) for an expiring key, its lifetime is shorter than
-that retention. A key attested `never` has no lifetime bound, so the remaining bound is `RATES_VERIFIED_ON`: every run is refused more
-than 14 days after it, and any PR that bumps it must first reconcile the run history (`RECONCILED_THROUGH_RUN_ID`, `PRIOR_SPEND_CENTS`)
-while that history is still retained. It makes no claim of permanent idempotency.
+that retention. A key attested `never` is bounded by the reviewed run authorization (`NEVER_RUN`: one PR, one head SHA,
+`not_after`), which ends well inside run-history retention. A new authorization is a reviewed PR that first reconciles the run history
+(`RECONCILED_THROUGH_RUN_ID`, `PRIOR_SPEND_CENTS`). Run history can be deleted by an administrator, so this is NOT a durable
+consumption record. It makes no claim of permanent idempotency.
 
 Fail-closed on missing data: absent or inconsistent `total_count`, empty or short pages, matching runs with no jobs, no steps or no
 `paid-review` step, and a jobs `total_count` that differs from the list all refuse the run. Base and head SHA are both rechecked after
