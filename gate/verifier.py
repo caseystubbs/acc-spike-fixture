@@ -35,6 +35,15 @@ TEMPLATE_FILES = MappingProxyType({
     "spike/test_review_pr.py": ("added", "6f9f2ba53774b640b9f9217d77a4c873e276ef84bf9100853f95adedb5f79c64"),
 })
 MAX_TEMPLATE_FILE_BYTES = 100_000
+# Second reviewed template (PR #34: non-expiring reviewer key, one named run). Same class, a separate exact set: these three paths,
+# status "modified", these bytes at the head, and ONLY for this base and head. Matching one set never borrows paths from the other.
+MODIFY_BASE = "72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3"
+MODIFY_HEAD = "b86fb558a79f74caccfc9db7020ee5dd4bf2f2d2"
+MODIFY_FILES = MappingProxyType({
+    "spike/REVIEW_ACTIVATION.md": ("modified", "c850e14f5d2f28550c887d62d83371bff57b3125ecb20169d4c434733ec01953"),
+    "spike/review_pr.py": ("modified", "bcac9f75475929557078b52b48901d932048f5b4d84113e2058c7c025084b82a"),
+    "spike/test_review_pr.py": ("modified", "b68e9cb176d88a29de2324c332810ef3eb3076f4ce94c58f86048669b9ff6a9f"),
+})
 PR_KEYS = frozenset({"number", "state", "draft", "merged", "title", "body", "base_ref", "base_sha", "head_sha", "head_repo"})
 FILE_KEYS = frozenset({"filename", "status"})
 BLOCKED_PREREQUISITES = ("independent_receipt_source", "durable_pre_effect_witness", "enforced_current_authorization")
@@ -284,12 +293,15 @@ def derive_class(parsed):
     return "STACK"
 
 
-def template_class(transport, parsed, head):
-    """REVIEWED_TEMPLATE only if the PR touches exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
+def template_class(transport, parsed, base, head):
+    """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) != set(TEMPLATE_FILES) or any(parsed[p] != TEMPLATE_FILES[p][0] for p in TEMPLATE_FILES):
+    files = MODIFY_FILES if set(parsed) == set(MODIFY_FILES) else TEMPLATE_FILES
+    if set(parsed) != set(files) or any(parsed[p] != files[p][0] for p in files):
         raise Deny("TEMPLATE_FILES_MISMATCH")
-    for path, (_, want) in sorted(TEMPLATE_FILES.items()):
+    if files is MODIFY_FILES and (base != MODIFY_BASE or head != MODIFY_HEAD):
+        raise Deny("TEMPLATE_REFS_MISMATCH")
+    for path, (_, want) in sorted(files.items()):
         data = transport.get_file(REPO, path, head)
         if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= MAX_TEMPLATE_FILE_BYTES:
             raise Deny("TEMPLATE_UNREADABLE")
@@ -320,7 +332,8 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    cls = template_class(transport, parsed, head) if any(p in TEMPLATE_FILES for p in parsed) else derive_class(parsed)
+    templated = any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     # Re-read: base, head and state must not move between the reads above.
