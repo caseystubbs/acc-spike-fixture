@@ -1,0 +1,17 @@
+{
+  "version": "p1a-1",
+  "authorized_owner": "caseystubbs",
+  "control_repos": ["caseystubbs/acc-spike-fixture"],
+  "target_repos": ["caseystubbs/acc-spike-fixture"],
+  "allowed_origins": [null, "chatgpt-codex-connector"],
+  "risk_classes": ["low"],
+  "modes": ["economical", "balanced"],
+  "release_policies": ["pr_only"],
+  "developer_models": ["claude-sonnet-5-5"],
+  "reviewer_models": ["gpt-6.2-sol"],
+  "allowed_commands": ["python -m unittest discover -s fixture", "python -m pytest -q fixture"],
+  "max_budget_cents": 300,
+  "max_timeout_minutes": 90,
+  "protected_any_depth": [".git", ".github", ".claude", ".mcp.json", ".gitmodules", ".gitattributes", "claude.md", "agents.md"],
+  "protected_root": ["acc", "spike", "tests"]
+}
