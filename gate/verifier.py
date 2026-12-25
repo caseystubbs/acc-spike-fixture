@@ -35,6 +35,29 @@ TEMPLATE_FILES = MappingProxyType({
     "spike/test_review_pr.py": ("added", "6f9f2ba53774b640b9f9217d77a4c873e276ef84bf9100853f95adedb5f79c64"),
 })
 MAX_TEMPLATE_FILE_BYTES = 100_000
+# Third reviewed template (Increment 1: trusted job intake, the PR #7 files). Same class, its own exact set, added only, and ONLY for
+# this base and head. Only the exact set is routed here; any subset or superset falls through to derive_class.
+INTAKE_WORKFLOW = ".github/workflows/acc-intake.yml"
+INTAKE_BASE = "72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3"
+INTAKE_HEAD = "562f3e608113778a765783dc8abdc166abf1a219"
+INTAKE_FILES = MappingProxyType({
+    ".github/workflows/acc-intake.yml": ("added", "10f83f5e15df55b9cb9c50b98f275065a4fa5d0ebde6c2499788e402dd4a8101"),
+    "acc/README.md": ("added", "8d574f1023e8fc63275af088ffabceec4c299880f7c87f99f35ec5a4ec51aae6"),
+    "acc/__init__.py": ("added", "dc43a3528be8374d507b3bdcea0af29ae780f82310b084c1193895c59f4d70d7"),
+    "acc/contract.py": ("added", "8744d492dea567ff01f5ce7937f4eb726983bc934cf759e026193a1b76896bf4"),
+    "acc/events.py": ("added", "2479d976e909d94890906b96ba7f46ffb3c8d6a8055122c4ee5c15e82c69b3ec"),
+    "acc/github.py": ("added", "e03e9e589c10d708f464d6f155495144da46ce097c8c2c4ac387312d13e9a9ce"),
+    "acc/intake.py": ("added", "b26f8eda3839d97bb0d239c7482114a469875e80f89da8f0a9c4aba3b12100b8"),
+    "acc/policy.json": ("added", "f259f351677e361cc217a2ccd7adac8c6c9180c1b65711c19dc0e008c853cfc9"),
+    "acc/policy.py": ("added", "cf4957720a84e36915b3564a6e38fb85954b4341e9b0f505e513a68acb95a3b2"),
+    "acc/run_intake.py": ("added", "3c0c539bf05dc878fe746baac1965f7fa81947cda9cf3a92e9792726b65ae754"),
+    "tests/__init__.py": ("added", "47c6934b748ce7cd6e6cbd82db5cb8c326220f463adbb3d0a14c818a2c3d3349"),
+    "tests/helpers.py": ("added", "ff7d335ed62b44e965b9821ca6714b079ec016d53ced17ced116eff7a26edd52"),
+    "tests/test_client_and_entrypoint.py": ("added", "30ca33619d45cfa988f643b53dd9c07efdd8680d33a7a236f50c9b70d9ce5c4e"),
+    "tests/test_contract_events.py": ("added", "07d22cd0a43c607e2b64a7e388ac4c2d527417d15381623d88d25de682e9c9f3"),
+    "tests/test_intake.py": ("added", "27b40cd76decbe1cc93eb8d091824a5b76cd31c7e8a88e6a7ba5bd2ead3307b3"),
+    "tests/test_static_security.py": ("added", "769116cb9fe36727a95ca453d78925fd5d5f1f6d6a107028260cabab7847ed81"),
+})
 # Second reviewed template (PR #34: non-expiring reviewer key, one named run). Same class, a separate exact set: these three paths,
 # status "modified", these bytes at the head, and ONLY for this base and head. Matching one set never borrows paths from the other.
 MODIFY_BASE = "72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3"
@@ -296,10 +319,15 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    files = MODIFY_FILES if set(parsed) == set(MODIFY_FILES) else TEMPLATE_FILES
+    if set(parsed) == set(INTAKE_FILES):
+        files, refs = INTAKE_FILES, (INTAKE_BASE, INTAKE_HEAD)
+    elif set(parsed) == set(MODIFY_FILES):
+        files, refs = MODIFY_FILES, (MODIFY_BASE, MODIFY_HEAD)
+    else:
+        files, refs = TEMPLATE_FILES, None
     if set(parsed) != set(files) or any(parsed[p] != files[p][0] for p in files):
         raise Deny("TEMPLATE_FILES_MISMATCH")
-    if files is MODIFY_FILES and (base != MODIFY_BASE or head != MODIFY_HEAD):
+    if refs is not None and (base, head) != refs:
         raise Deny("TEMPLATE_REFS_MISMATCH")
     for path, (_, want) in sorted(files.items()):
         data = transport.get_file(REPO, path, head)
@@ -332,7 +360,7 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) == set(INTAKE_FILES) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
