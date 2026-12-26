@@ -364,6 +364,26 @@ DASHBOARD_FILES = MappingProxyType({
 })
 
 
+# Eighth reviewed template (dashboard project discovery, PR #62). Exactly these modified and added files, this base and head only,
+# and the exact raw diff. No path under dashboard/ or tests/ is allowed by prefix.
+DISCOVERY_BASE = "4947623cb2f1dd4b13c6d1e5fea46e9af8534995"
+DISCOVERY_HEAD = "b75325e9c8ba839b989a136f35aae242f7ef7680"
+DISCOVERY_DIFF_SHA256 = "1e12f33d09f1a478099d074e7c1de80afd9eb1d9a6897fcba2c13e655527913b"
+DISCOVERY_FILES = MappingProxyType({
+    "dashboard/README.md": ("modified", "7946b09de604ec82e7b054676b8cfb114144cf088f9723fc3edd8517073eed0d"),
+    "dashboard/discover.py": ("added", "333c5dc25c6681d8358ccd2c2d448dde3504b04c2b7170f27baa4389ac47ca44"),
+    "dashboard/fixtures/discovery.json": ("added", "e22ba3042e34e66237ca1847e5e75bd122679090fb0206bfae98f05c07c272f5"),
+    "dashboard/github.py": ("modified", "4db7dae60d5292d80877d719061243063cc0aa8ecbc7088000fadb1201fdee92"),
+    "dashboard/server.py": ("modified", "5ebc874016f2d6f45e6d234914b21fdc606b64ffd12d18970cd8145d48f89628"),
+    "dashboard/static/app.js": ("modified", "85830d41df26e89e5adb2de46ab96df00064dbb3a2b3d0bcc24e5c4c8520f117"),
+    "dashboard/static/index.html": ("modified", "00238ac86623f0f55f7a5a7fd8fcab69c31020850245636c41e3b3fe4eebef5b"),
+    "dashboard/static/style.css": ("modified", "6bb217e0e5fbe601435f7ed7675f088f8d53e1e9c348f727b4b85c0ea5c579a8"),
+    "dashboard/status.py": ("modified", "41eba81dce479ddd0c59783914017df40362d2e96f6bd6ea7fc61181d63439fc"),
+    "tests/test_dashboard.py": ("modified", "74f9bcbcd1ac2d42675139cf29f693b9b868008c8f4b2a69aafd3c7c666f6db8"),
+    "tests/test_dashboard_discovery.py": ("added", "82a605baa90c36415c1c32171571873fcf63104bb92dc8655cc75e1b51199102"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -388,7 +408,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(DASHBOARD_FILES):
+    if set(parsed) == set(DISCOVERY_FILES):
+        files, refs = DISCOVERY_FILES, (DISCOVERY_BASE, DISCOVERY_HEAD)
+    elif set(parsed) == set(DASHBOARD_FILES):
         files, refs = DASHBOARD_FILES, (DASHBOARD_BASE, DASHBOARD_HEAD)
     elif set(parsed) == set(SOURCE_FILES):
         files, refs = SOURCE_FILES, (SOURCE_BASE, SOURCE_HEAD)
@@ -437,13 +459,15 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(DISCOVERY_FILES), set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
     if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(DISCOVERY_FILES) and hashlib.sha256(raw).hexdigest() != DISCOVERY_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")
     if set(parsed) == set(DASHBOARD_FILES) and hashlib.sha256(raw).hexdigest() != DASHBOARD_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")

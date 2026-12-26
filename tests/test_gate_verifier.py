@@ -488,6 +488,23 @@ class DashboardTemplate(WitnessTemplate):
         self.denied("UNEXPECTED_FILES", rows=[("dashboard/extra.py", "added")])   # no path is allowed by prefix
 
 
+class DiscoveryTemplate(WitnessTemplate):
+    """The project-discovery template: seven modified and four added files. Bodies and refs are stand-ins."""
+    PREFIX, NUMBER = "DISCOVERY", 62
+    ROWS = [("dashboard/README.md", "modified"),
+            ("dashboard/discover.py", "added"),
+            ("dashboard/fixtures/discovery.json", "added"),
+            ("dashboard/github.py", "modified"),
+            ("dashboard/server.py", "modified"),
+            ("dashboard/static/app.js", "modified"),
+            ("dashboard/static/index.html", "modified"),
+            ("dashboard/static/style.css", "modified"),
+            ("dashboard/status.py", "modified"),
+            ("tests/test_dashboard.py", "modified"),
+            ("tests/test_dashboard_discovery.py", "added")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)
