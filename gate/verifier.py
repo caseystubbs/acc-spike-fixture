@@ -298,11 +298,11 @@ def _check_files(api_files, parsed):
 # Fourth reviewed template (Increment 2, first of four: the parts the STACK class cannot carry). Exact set, added only, this base
 # and head only. The other three merges add files under acc/ and tests/ and use the unchanged STACK class.
 INC2A_BASE = "800bd4cb961a247249c7656b01a86b66a4daa9a1"
-INC2A_HEAD = "e2cb7a3a752b897d955c4e5c4124d563dad48266"
+INC2A_HEAD = "d42389ad11315fbfb250e66270028b73d799fbb9"
 INC2A_FILES = MappingProxyType({
     "deploy/Dockerfile.coordinator": ("added", "0a9211787081cb48cc62f2d02226d3f64fd257d26d5c622e804b39847604c48f"),
     "deploy/__init__.py": ("added", "95c094e28a85437dd311e1405b612f9fb0bb4135a475858db3a28dd60810e747"),
-    "deploy/coordinator.py": ("added", "319602b870d3bab34500d97e93e3e747bcf4285ca024e01baee2fc6f0c6da60a"),
+    "deploy/coordinator.py": ("added", "6da9e09f7316774e4a87ead22f410e97c797016c726549306da57fd0113f54f8"),
     "deploy/requirements-coordinator.txt": ("added", "ea44d3489ee9643ce144929fa3ffed742fa6258f84a535c8eab54149849a7b11"),
     "integration/__init__.py": ("added", "8597f474cd91288808e00a1eef7dcaaead29042c65165432cb745efab7b73710"),
     "integration/activation.py": ("added", "7108b3310429e5b0d1369fceb1b15691b9891068a4dde546d2030b95040ad66b"),
