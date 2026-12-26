@@ -223,6 +223,23 @@ class Coordinator(unittest.TestCase):
         self.sql("update coord.meta set value='[999]' where key <> 'clock'", "acc_runtime")
         self.assertEqual(self.sql("select value from coord.meta where key='limits'"), before)
 
+    def test_the_verified_connection_is_the_writing_one_even_if_the_factory_would_switch_databases(self):
+        other = self.db + "_other"
+        self.sql("create database %s template %s" % (other, self.db), db="postgres")
+        self.addCleanup(self.sql, "drop database if exists %s with (force)" % other, db="postgres")
+        self.sql("update coord.meta set value = 'other' where key = 'provenance_id'", db=other)
+        made = []
+
+        def switching():
+            made.append(1)
+            return self.connect("acc_runtime", self.db if len(made) == 1 else other)()
+        s, halt = coordinator.open_store(switching, self.anchor, self.digest)
+        self.addCleanup(s.close)
+        self.assertEqual((len(made), halt), (1, None))
+        with self.assertRaises(AdapterDenied) as cm:
+            coordinator.open_store(self.connect("acc_runtime", other), self.anchor, self.digest)
+        self.assertEqual(cm.exception.code, "WRONG_DATABASE")
+
     def test_the_entry_point_prints_no_connection_string(self):
         import contextlib, io
         out = io.StringIO()
