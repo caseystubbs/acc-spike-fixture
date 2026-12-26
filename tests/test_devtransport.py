@@ -671,8 +671,11 @@ class Strictness(World):
                     ("not a bool", lambda: box["configs"][0].__setitem__("enabled", 0)),
                     ("extra field", lambda: box["configs"][0].__setitem__("override", True)),
                     ("toolset field", lambda: box.__setitem__("extra_configs", on)),
-                    ("custom field", lambda: tools[1].__setitem__("configs", on))]
-        count = len(edits([{"configs": [{}]}, {}]))
+                    ("custom field", lambda: tools[1].__setitem__("configs", on)),
+                    ("web on", lambda: box["configs"][0].__setitem__("enabled", True)),
+                    ("web unstated", lambda: box["configs"].pop()),
+                    ("other not a bool", lambda: box["configs"].append({"name": "bash", "enabled": "no"}))]
+        count = len(edits([{"configs": [{}]}, {}]))                 # the edits run only when called
         for path, pick in (("/v1/agents/agent_1", lambda o: o["tools"]), (f"/v1/sessions/{SID}", lambda o: o["agent"]["tools"])):
             for i in range(count):
                 self.server.override, self.server.ran = {}, False
