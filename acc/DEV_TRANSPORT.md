@@ -27,9 +27,11 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
 | Revision | Not supported: a requested revision ends for a person |
 
 ## Must be closed before wiring
-- **`prepare_source` is outside the runner's effect gate.** With the production gate this adapter would still upload the
-  approved files (the start is denied). `tests/test_devtransport.py` records it. Fix in a separate change to `runner.py`,
-  with stop, cancel and lease checks before every external effect.
+- **The upload is now gated in `runner.py`.** It is reserved, recorded once and never retried; the lease, cancel, halt,
+  deadline, reservation and (on the witnessed store) the durable halt and witness agreement are read before the upload and
+  the paid start, and the adapter asks `may_send` before each change. Still open: a run permit is single use and is not read
+  again between the changes inside one start; `revise` keeps only its reservation check; a stop that lands after the last
+  read is not seen. A crash after the reservation leaves it counted and halts further paid work until a person resolves it.
 - **No approver exists yet.** Who produces and authenticates the manifest has to be decided. The secret and path checks are
   patterns: they can miss a secret and can refuse harmless code. They do not prove the files are safe to disclose.
 - **The journal is a local file.** Restoring it to an earlier moment forgets a send. It needs durable storage, or must move
