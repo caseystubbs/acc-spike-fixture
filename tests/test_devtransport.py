@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from acc import agent, devtransport as dt, runner, store
+from integration import config, http as http_
 from acc.agent import AdapterDenied
 from tests import effect_harness as eh
 from tests.helpers import POL
@@ -485,6 +486,12 @@ class Disclosure(World):
             self.denied(code, self.admit)
             self.assertEqual(self.github.source_reads(), [], code)
         self.assertEqual(self.server.log, [])
+
+    def test_every_check_run_is_asked_for_not_only_the_latest(self):
+        self.admit()
+        self.assertEqual([p for p in self.github.paths if "/check-runs" in p],
+                         [f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all&per_page=100"])
+        self.assertTrue(http_.ALLOWED.fullmatch(f"/repos/{config.REPO}/commits/{HEAD}/check-runs?filter=all&per_page=100"))
 
     def test_the_adapter_takes_only_an_admission_for_this_job_and_workspace(self):
         good = self.admit()

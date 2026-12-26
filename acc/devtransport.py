@@ -339,7 +339,7 @@ def authenticate(github, job, job_id, workspace_id):
         _need(len(parents) == 2 and all(type(p) is str and _SHA1.fullmatch(p) for p in parents), "UNAPPROVED_BASE")
         parent, head = parents
         _need(_commit(github, repo, head)[0] == tree, "UNAPPROVED_BASE")
-        got = _get(github, repo, f"commits/{head}/check-runs?per_page=100")
+        got = _get(github, repo, f"commits/{head}/check-runs?filter=all&per_page=100")   # not only the latest
         runs = got["check_runs"]
         _need(type(runs) is list and got["total_count"] == len(runs) <= 100, "GATE_UNKNOWN")
         ours = [r for r in runs if r["app"]["id"] == GATE_APP_ID and r["name"] == GATE_CHECK]
