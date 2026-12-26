@@ -436,10 +436,11 @@ class WitnessTemplate(unittest.TestCase):
 
 
 class SourceGateTemplate(WitnessTemplate):
-    """The source-gate template (six paths), same conditions as the witness one."""
+    """The source-gate template (seven paths), same conditions as the witness one."""
     PREFIX, NUMBER = "SOURCE", 52
     ROWS = [("acc/DEV_TRANSPORT.md", "modified"), ("acc/devtransport.py", "modified"), ("acc/pgwitness.py", "modified"),
-            ("acc/runner.py", "modified"), ("tests/test_devtransport.py", "modified"), ("tests/test_source_gate.py", "added")]
+            ("acc/runner.py", "modified"), ("acc/store.py", "modified"), ("tests/test_devtransport.py", "modified"),
+            ("tests/test_source_gate.py", "added")]
     BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
 
 

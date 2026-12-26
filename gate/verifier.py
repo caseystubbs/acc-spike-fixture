@@ -329,15 +329,16 @@ WITNESS_FILES = MappingProxyType({
 # Sixth reviewed template (the source upload goes behind the runner's effect gate, PR #52). Exact set, this base and head only,
 # and the exact raw diff.
 SOURCE_BASE = "cecae3839b61448dc7effbf8db1da04315b018a8"
-SOURCE_HEAD = "f365d477bd11d57fd13c55a36f606af481c231ec"
-SOURCE_DIFF_SHA256 = "bb667e2f83f640d4f6d70614b57b158a465147980566f94914ce4ff98b5fccd2"
+SOURCE_HEAD = "39035716fcda0c8d161af1f4d526804e32e3167b"
+SOURCE_DIFF_SHA256 = "57b1eed77b2c23bae017f17af82b26e67a0b43f5165fb6147f45b91e003397a7"
 SOURCE_FILES = MappingProxyType({
-    "acc/DEV_TRANSPORT.md": ("modified", "194101264e5b4bb64bba9dfd0a8681c1b89631cc8d7d92bd6553b153f062f6ba"),
-    "acc/devtransport.py": ("modified", "882f160eccdc2b95a3530617584a555c6cf7c9fc475bf691af63d96ffcd8d7fd"),
-    "acc/pgwitness.py": ("modified", "b9130f640f82247cdd33efe2c7ecb5ad74c35473720775e42a996e07fdc0d0ed"),
-    "acc/runner.py": ("modified", "14014068a1e2f1dbba12695318ca28f9ab3ca2c41c53685aca668c233f540b6f"),
-    "tests/test_devtransport.py": ("modified", "46e15b616d01231ea1accbbcd330121e1f684420f763ee34d67dbe57ee691015"),
-    "tests/test_source_gate.py": ("added", "b00ff609ee7df5608aa762bc8fcf74685034b627cf30753ec6faa0b48f84da64"),
+    "acc/DEV_TRANSPORT.md": ("modified", "1d73368e69f402991170f8581bf766e8b279abb1b488d9d3c1cd156216e9c1b4"),
+    "acc/devtransport.py": ("modified", "d5cf679c7091db870a6abd050394f0c9bfbd368bb4d9af65ee4488e06ba98e6a"),
+    "acc/pgwitness.py": ("modified", "50176e0c06d3612a21e6ba7d26ebcd8b2b7d5a07653b9b68a0166f20a84831e0"),
+    "acc/runner.py": ("modified", "2b24f488025fb9c8e2233b810a7953bfbeb77c6a180012f515fd73f352c7db19"),
+    "acc/store.py": ("modified", "1b35c62a28ab08e3d4988fc86a2aee5c332b91b3365bc6628e09b7eec0e31524"),
+    "tests/test_devtransport.py": ("modified", "12ba7ab90fa7f83b322a4e08ec1ce7805339186c67078a8f3726c181ed6f26ad"),
+    "tests/test_source_gate.py": ("added", "93f9094c376700bfd6cd5a0e426de099685bc22ef9a5c69f0865620763d580a8"),
 })
 
 
