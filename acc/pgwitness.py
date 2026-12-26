@@ -253,6 +253,15 @@ class WitnessedPgStore(pgstore.PgStore):
         r = self._db.execute("select code from whalt").fetchone()
         return r["code"] if r else None
 
+    def verify_admissible(self):
+        """Read-only, for the moment before an external change: raises if the store is not started, a halt is recorded (flag
+        or row) or the database and the witness disagree. `check` looks at the job only and does not see these."""
+        def read():
+            with self._gating():
+                with self._tx():
+                    pass
+        self._guarded(read)
+
     # -- the witnessed pre-effect operations --------------------------------------------------------------------------
 
     def claim(self, job_id, idem_key, owner, now, **kw):
