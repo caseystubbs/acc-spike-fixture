@@ -345,15 +345,15 @@ SOURCE_FILES = MappingProxyType({
 # Seventh reviewed template (authenticated source manifest and write journal, PR #54). Exact set, this base and head only, and
 # the exact raw diff.
 JOURNAL_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
-JOURNAL_HEAD = "402476a8237007fba443aeab6cf501ba5d8d8540"
-JOURNAL_DIFF_SHA256 = "42fee1e3e47c544c0504ccdb6b7709d3bbb99e814d059c4d5f3b0bb26be45474"
+JOURNAL_HEAD = "37e2dd294c506b49d92f8f83bc2e13005e4d9793"
+JOURNAL_DIFF_SHA256 = "540eb5170109ff50d7f93f60e8d9125e64a814a9a6218e8124960a49ebd7e8dc"
 JOURNAL_FILES = MappingProxyType({
     "acc/DEV_TRANSPORT.md": ("modified", "238c342a87ecfbb4ed64db61d7544cb46231858bb312d756e820ec405185bfd1"),
-    "acc/devtransport.py": ("modified", "55c777c61b34446ac8196d7ac6e0d21233eeaaab263b0795e587e770d4004d4c"),
+    "acc/devtransport.py": ("modified", "b7659ecf1888ca7a18a8ae6599a6f2265e4f10385328e061df33c2957426ff28"),
     "acc/pgwitness.py": ("modified", "48270d02efd79a5f2392f94701dfd8c999ba7406b64260f043d3e316457b7a54"),
     "acc/runner.py": ("modified", "f222336f3f4e85a0ffa07705465c0c8b6ec9d107d80785949fd570d1514e7bb9"),
     "acc/store.py": ("modified", "3635f65c915da57e6f05cb589c98c3b91b5a8064a2fe5b12689556429f1a4c45"),
-    "tests/test_devtransport.py": ("modified", "85172f90b4438504e14efa27dba3283203f7dcb9e61b9f8ddd24338601b67840"),
+    "tests/test_devtransport.py": ("modified", "30bd36db59ea97125a1e876c819502a5296f73b40115c4655e29a85338e5760d"),
     "tests/test_send_journal.py": ("added", "a20d004295f20242c2f12f1de5d649316eafc50a3f9183db6ae56adb96d2872d"),
 })
 
