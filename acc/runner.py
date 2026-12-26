@@ -2,7 +2,8 @@
 
 One job moves through DEVELOP -> COLLECT -> REVIEW (-> REVISE -> COLLECT -> REVIEW ...) -> AUTHORIZE -> WRITE -> GATE -> REPORT.
 After every step the checkpoint is saved to the durable store, so a restarted process resumes from the last checkpoint.
-Every external, possibly paid action is preceded by one atomic store record that also reserves its cost; an attempt that
+Every external, possibly paid action is preceded by one atomic store record that also reserves its cost (the free source
+upload has its own single-use record, made after the paid turn is reserved); an attempt that
 was in flight when a process died is AMBIGUOUS and is never repeated: the job stops for a human, or, for the git write and
 the gate check, is reconciled by READING the remote exactly once. The clock is injected (trusted); stop conditions
 (cancellation, job deadline, lease, budget, revisions) are checked at every boundary and no new action starts after one.
@@ -27,6 +28,7 @@ _STATE = {"DONE": "COMPLETED", "FAILED": "FAILED", "CANCELLED": "CANCELLED", "NE
 _STOPS = {"JOB_CANCELLED": "CANCELLED", "JOB_EXPIRED": "EXPIRED", "BUDGET_EXHAUSTED": "PAUSED", "UNKNOWN_COST": "PAUSED",
           "BAD_COST": "PAUSED", "COST_UNKNOWN": "PAUSED", "COST_OVER_RESERVE": "PAUSED",
           "COST_UNCERTAIN": "PAUSED", "AMBIGUOUS_ATTEMPT": "NEEDS_HUMAN"}
+_BROKEN = frozenset({"ADMISSION_NOT_CURRENT", "ADMISSION_NOT_WITNESSED", "SOURCE_RECEIPT_MISMATCH"})   # records disagree
 _LOST = frozenset({"LEASE_LOST", "LEASE_EXPIRED", "JOB_FINISHED", "CLOCK_REGRESSED", "BAD_CLOCK"})
 
 
@@ -36,6 +38,35 @@ class _Lost(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+class _Stopped(activation.EffectDenied):
+    """A lease, cancellation, stop or reservation check refused at the moment of sending: nothing was issued."""
+
+
+class _Fenced:
+    """The developer port behind the gate: the effects listed here run only if the runner admits them immediately before, and
+    only while one runs does `may_send` admit its individual changes."""
+
+    def __init__(self, inner, runner):
+        self._inner, self._runner = inner, runner
+
+    def __getattr__(self, name):
+        attr = getattr(self._inner, name)                  # an absent optional operation stays absent
+        if name not in ("prepare_source", "start"):
+            return attr
+        phase, run = ("upload" if name == "prepare_source" else "start"), self._runner
+
+        def send(*a, **k):
+            run._sending = (phase, k.get("source"))
+            try:
+                code = run._moment(*run._sending)
+                if code is not None:
+                    raise _Stopped(code)
+                return attr(*a, **k)
+            finally:
+                run._sending = None
+        return send
 
 
 def _cand_to_j(c):
@@ -71,7 +102,8 @@ class Runner:
         fx = activation.new_gate()              # production: every effect is denied; see integration.activation
         self.effects = fx
         # every provider, write, check and comment effect goes through the one gate; reads and pure logic do not
-        self.dev = fx.wrap(dev, ("start", "revise"), "provider_developer")
+        self._lease, self._job, self._sending = None, None, None
+        self.dev = fx.wrap(_Fenced(dev, self), ("prepare_source", "start", "revise"), "provider_developer")
         self.sandbox = fx.wrap(sandbox, ("evaluate",), "provider_sandbox")
         self.reviewer = fx.wrap_callable(reviewer, "provider_reviewer")
         self.poster = fx.wrap(poster, ("post",), "comment_post")
@@ -107,9 +139,42 @@ class Runner:
     def cancel(self, job_id):
         self.store.cancel(job_id)
 
+    def may_send(self):
+        """For a developer adapter that makes several provider changes in one operation: None only if the effect gate and
+        `_moment` admit one now, otherwise a fixed code. Ask it immediately before the bytes of each change are written."""
+        if self._sending is None:
+            return "NOT_ADMITTED"
+        try:
+            return self.effects.call("provider_developer", self._moment, *self._sending)
+        except activation.EffectDenied as x:
+            return x.code
+
+    def _moment(self, phase, source):
+        """One durable admission (`Store.admit`) for this phase: the upload needs its own open record, the paid start needs the
+        exact recorded receipt, and both need the open paid reservations. Anything unreadable raises, which denies."""
+        lease = self._lease
+        if lease is None:
+            return "NOT_CLAIMED"
+        open_, done = [("develop", "1")], []
+        if getattr(self.dev, "cumulative_cents", None) is not None:
+            open_.append(("settle", "0"))
+        try:
+            if phase == "upload":
+                open_.append(("source", "1"))
+            elif getattr(self.dev, "prepare_source", None) is not None:
+                _need(source is not None, "SOURCE_RECEIPT_MISMATCH")
+                review.source_digest(source)
+                _need(source["base_sha"] == self._job.base_sha, "SOURCE_RECEIPT_MISMATCH")
+                done.append(("source", "1", source))
+            self.store.admit(lease, self.clock, open_, done)
+        except AdapterDenied as d:
+            return d.code
+        return None
+
     # -- the loop ------------------------------------------------------------------------------------------------------
 
     def _drive(self, lease, job, job_id):
+        self._lease, self._job = lease, job
         self.ledger.bind(lease, self.clock)  # every ledger change from here on is fenced by this lease and the trusted clock
         try:
             for _ in range(MAX_STEPS):
@@ -180,15 +245,6 @@ class Runner:
         except _Unfinished:
             return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
         if prior is None:
-            prep = getattr(self.dev, "prepare_source", None)
-            if prep is not None and "source" not in d:
-                try:
-                    src = prep(job_id, job)                      # a free upload of the exact base tree, before any paid effect
-                    review.source_digest(src)
-                    _need(src["base_sha"] == job.base_sha, "SOURCE_BASE_MISMATCH")
-                except Exception:  # noqa: BLE001
-                    return ("NEEDS_HUMAN", "SOURCE_SNAPSHOT_FAILED")
-                self._save(lease, d, source=src)                 # durable before the paid attempt can start
             held = self._reserve_settle(lease, "0")
             try:
                 self.store.attempt(lease, self.clock.now(), "develop", "1", provider="anthropic", cents=self.reserves["develop"])
@@ -196,16 +252,18 @@ class Runner:
                 if held:
                     self._release_settle(lease, "0")             # nothing was started: give the reservation back
                 raise
+            prep = getattr(self.dev, "prepare_source", None)
+            if prep is not None:
+                res = self._upload_source(lease, job, job_id, d, prep, held)
+                if res:
+                    return res
             try:
                 got = self.dev.start(job_id, job, source=d["source"]) if "source" in d else self.dev.start(job_id, job)
                 sid = got.get("session_id")
                 if not (type(sid) is str and _SESSION.fullmatch(sid)):
                     raise ValueError("session")
             except activation.EffectDenied as x:                 # the gate guarantees nothing was issued: close both at zero cost
-                self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"not_started": True}, actual_cents=0)
-                if held:
-                    self._release_settle(lease, "0")
-                return ("PAUSED", x.code)
+                return self._not_issued(lease, held, x)
             except Exception:  # noqa: BLE001
                 self.store.mark_ambiguous(lease, self.clock.now(), "develop", "1")
                 return ("NEEDS_HUMAN", "DEVELOP_AMBIGUOUS")
@@ -215,6 +273,51 @@ class Runner:
             return self._cost_stop(fin)
         self._save(lease, d, step="COLLECT", session_id=prior["session_id"])
         return None
+
+    def _upload_source(self, lease, job, job_id, d, prep, held):
+        """At most once per job: the single-use record is made before the upload, and an outcome that is not a valid receipt is
+        left ambiguous for a person, never retried. The paid turn was not attempted, so its reservation is closed at zero."""
+        try:
+            self.store.attempt(lease, self.clock.now(), "source", "1", provider="none", cents=0)
+        except AdapterDenied:
+            self._close_unsent(lease, held)
+            raise
+        try:
+            src = prep(job_id, job)                              # a free upload, only through the gate and the checks behind it
+            review.source_digest(src)
+            _need(src["base_sha"] == job.base_sha, "SOURCE_BASE_MISMATCH")
+        except activation.EffectDenied as x:                     # refused before it was invoked
+            if x.code not in _BROKEN and self._still_open(job_id, "source") and self._still_open(job_id, "develop"):
+                self.store.finish_attempt(lease, self.clock.now(), "source", "1", result={"not_started": True}, actual_cents=0)
+            return self._not_issued(lease, held, x)
+        except Exception:  # noqa: BLE001  it may or may not have been uploaded
+            self.store.mark_ambiguous(lease, self.clock.now(), "source", "1")
+            self._close_unsent(lease, held)
+            return ("NEEDS_HUMAN", "SOURCE_SNAPSHOT_FAILED")
+        self.store.finish_attempt(lease, self.clock.now(), "source", "1", result=src, actual_cents=0)
+        self._save(lease, d, source=src)                         # durable before the paid turn can start
+        return None
+
+    def _close_unsent(self, lease, held):
+        self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"not_started": True}, actual_cents=0)
+        if held:
+            self._release_settle(lease, "0")
+
+    def _still_open(self, job_id, kind):
+        a = self.store.get_attempt(job_id, kind, "1")
+        return a is not None and a["state"] == "STARTED"
+
+    def _not_issued(self, lease, held, x):
+        if x.code in _BROKEN or not self._still_open(lease.job_id, "develop"):
+            # the records are not what this process wrote: close nothing, free nothing
+            for kind, key in (("source", "1"), ("develop", "1"), ("settle", "0")):
+                if self.store.get_attempt(lease.job_id, kind, key) is not None:
+                    self.store.mark_ambiguous(lease, self.clock.now(), kind, key)      # touches open records only
+            return ("NEEDS_HUMAN", x.code)
+        self._close_unsent(lease, held)
+        if isinstance(x, _Stopped):
+            raise AdapterDenied(x.code)                          # cancelled, expired, fenced out: end as that stop does
+        return ("PAUSED", x.code)
 
     @staticmethod
     def _cost_stop(fin):

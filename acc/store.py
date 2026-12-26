@@ -132,6 +132,33 @@ class Store:
         db.execute("update jobs set lease_until=? where job_id=?", (now + LEASE_SECONDS, lease.job_id))
         return r
 
+    # -- admission of an external change --------------------------------------------------------------------------------
+
+    def admit(self, lease, clock, open_, done=()):
+        """One transaction under the writer lock, immediately before an external change: the trusted clock is read only after
+        the lock (and, on the witnessed store, the witness) has been waited for; then the lease and its fence, the halt,
+        cancellation and deadline; then exactly these records. `open_` is (kind, key) of attempts STARTED in this epoch;
+        `done` is (kind, key, result) of attempts finished in this epoch with exactly that result, also in the checkpoint."""
+        with self._tx() as db:
+            self._admit_rows(db, lease, clock, open_, done)
+
+    def _admit_rows(self, db, lease, clock, open_, done):
+        now = clock.now()
+        self._tick(db, now)
+        job = self._fence(db, lease, now)
+
+        def row(kind, key):
+            return db.execute("select state, epoch, result from attempts where job_id=? and kind=? and akey=?",
+                              (lease.job_id, kind, key)).fetchone()
+        for kind, key in open_:
+            a = row(kind, key)
+            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch, "ADMISSION_NOT_CURRENT")
+        for kind, key, result in done:
+            a = row(kind, key)
+            _need(a is not None and a["state"] == "DONE" and a["epoch"] == lease.epoch and a["result"] is not None
+                  and json.loads(a["result"]) == result and json.loads(job["data"]).get(kind) == result,
+                  "SOURCE_RECEIPT_MISMATCH")
+
     # -- jobs ----------------------------------------------------------------------------------------------------------
 
     def claim(self, job_id, idem_key, owner, now, *, contract_sha256, timeout_seconds, budget_cents) -> Lease:

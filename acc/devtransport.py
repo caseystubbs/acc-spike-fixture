@@ -122,7 +122,10 @@ class Http:
     def __init__(self, credential, connect, clock, deadline_seconds=DEADLINE_SECONDS):
         self.cred, self._connect, self._clock, self._deadline = credential, connect, clock, deadline_seconds
 
-    def request(self, method, path, *, body=None, content_type=None, beta=False, limit=MAX_JSON):
+    def request(self, method, path, *, body=None, content_type=None, beta=False, limit=MAX_JSON, admit=None):
+        """A request that is not a GET must name its last check: `admit()` runs after the connection is up and immediately
+        before the request is written, and raises to refuse it. Nothing can stop bytes already being written."""
+        _need(method == "GET" or callable(admit), "NO_SEND_CHECK")
         headers = {"Authorization": self.cred.header(self._clock()), "anthropic-version": VERSION,
                    "anthropic-workspace-id": self.cred.workspace_id,      # named BEFORE the server does anything
                    "Accept-Encoding": "identity", "Connection": "close", "User-Agent": "acc-developer"}
@@ -137,6 +140,8 @@ class Http:
             conn.connect()                                  # bounded by the connection's own timeout
             sock = conn.sock
             conn.sock = bounded = _Deadline(sock, self._deadline)
+            if admit is not None:
+                admit()                                      # nothing slow comes between this and the write
             conn.request(method, path, body=body, headers=headers)
             r = conn.getresponse()
             _need(not 300 <= r.status < 400, "REDIRECT_REFUSED")
@@ -352,11 +357,13 @@ class Journal:
 # --- the adapter ---------------------------------------------------------------------------------------------------
 
 class DeveloperAdapter:
-    def __init__(self, http_, github, job, job_id, clock, *, journal, manifest, session_cap_cents, waiter):
+    def __init__(self, http_, github, job, job_id, clock, *, journal, manifest, session_cap_cents, waiter, may_send):
         _need(_is_id(job_id), "BAD_JOB_ID")
         _need(type(session_cap_cents) is int and session_cap_cents > 0, "BAD_SESSION_CAP")
         self.http, self.github, self.job, self.job_id, self.clock, self.waiter = http_, github, job, job_id, clock, waiter
         self.journal, self.approved = journal, approved_manifest(manifest, job)
+        _need(callable(may_send), "NO_SEND_CHECK")
+        self.may_send = may_send                               # the runner's `may_send`: None means this change may be sent
         self.cap = min(job.budget_cents, session_cap_cents)    # pass the runner's develop reservation as the session cap
         self._outputs = {}
         self.binding = {"acc_job": job_id, "acc_repo": job.repository.lower(), "acc_base": job.base_sha,
@@ -384,6 +391,14 @@ class DeveloperAdapter:
     def _keep(self, step, value):
         self.journal.put(self.job_id, step, {"scope": self._scope, "value": value})
 
+    def _before_send(self):
+        """Run by the transport immediately before writing any request that creates or starts something (never the interrupt)."""
+        try:
+            ok = self.may_send() is None
+        except Exception:  # noqa: BLE001  a check that cannot be completed is a refusal
+            ok = False
+        _need(ok, "SEND_DENIED")
+
     def _preflight(self):
         """A read before any write: the server must answer for the named workspace."""
         self.http.json("GET", "/v1/files?limit=1", beta=False)
@@ -409,7 +424,7 @@ class DeveloperAdapter:
                 f"Content-Type: application/x-tar\r\n\r\n").encode() + data + f"\r\n--{mark}--\r\n".encode()
         self._preflight()
         self._intend("source")
-        got = _strict_object(self.http.request("POST", "/v1/files", body=body,
+        got = _strict_object(self.http.request("POST", "/v1/files", body=body, admit=self._before_send,
                                                content_type=f"multipart/form-data; boundary={mark}"))
         _need(_is_id(got.get("id")) and got.get("size_bytes") == len(data), "BAD_RESPONSE")
         receipt = {"base_sha": job.base_sha, "archive_sha256": hashlib.sha256(data).hexdigest(), "file_id": got["id"],
@@ -440,7 +455,7 @@ class DeveloperAdapter:
 
         def create(step, path, body):
             self._intend(step)
-            got = self.http.json("POST", path, body)
+            got = self.http.json("POST", path, body, admit=self._before_send)
             _need(_is_id(got.get("id")), "BAD_RESPONSE")
             self._keep(step, got["id"])
             return got["id"]
@@ -464,7 +479,7 @@ class DeveloperAdapter:
         _need(self._cents(s) == 1, "SESSION_NOT_INERT")        # a reported list cost of exactly zero, plus the margin
         self._keep("verified", sid)
         self._intend("message")
-        self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": first})
+        self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": first}, admit=self._before_send)
         return {"session_id": sid, "cost_cents": self.cap}
 
     def _check_environment(self, env, eid, wanted):
@@ -539,7 +554,7 @@ class DeveloperAdapter:
         except AdapterDenied:
             return None
 
-    def interrupt(self, sid):
+    def interrupt(self, sid):               # a stop action: not subject to `may_send`
         self.send_events(sid, [{"type": "user.interrupt"}])
 
     def revision_blocker(self, sid):
@@ -571,7 +586,7 @@ class DeveloperAdapter:
         """Only a single interrupt. Every other event would start or resume paid work, which `start` alone may do."""
         _need(events == [{"type": "user.interrupt"}], "SEND_NOT_SUPPORTED")
         self._session(sid)
-        self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": events})
+        self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": events}, admit=lambda: None)   # a stop action
 
     def list_files(self, scope_id):
         """The session's output files. Mounted inputs are listed too, marked not downloadable, and are left out."""
