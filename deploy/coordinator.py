@@ -1,6 +1,7 @@
 """Private coordinator process. `init` (once, migration role) creates the schema, the restricted runtime role and the anchor;
 `serve` polls GitHub read-only and dispatches queued jobs. Prints fixed codes and job ids only, never a URL or a secret."""
 import os
+import re
 import sys
 import time
 
@@ -63,20 +64,28 @@ def build_runner(s, pol):
                          reviewer=off, remote=off, checks=off, gate_app=config.WORKER_APP_ID, poster=off)
 
 
-def cycle(r, read, pol):
-    for job_id, outcome, code in dispatch.dispatch(r, dispatch.queued(read, pol, config.REPO)):
+def issue_list(text):
+    """The only issues this process may dispatch. There is no "all": a job outside the list is left untouched."""
+    if not re.fullmatch(r"[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){0,9}", text):
+        raise AdapterDenied("BAD_ISSUE_LIST")
+    return tuple(sorted({int(n) for n in text.split(",")}))
+
+
+def cycle(r, read, pol, issues):
+    for job_id, outcome, code in dispatch.dispatch(r, dispatch.queued(read, pol, config.REPO, issues)):
         print(f"acc-coordinator: {job_id} {outcome} {code}", flush=True)
 
 
 def serve(env):
     pol = load_policy()
+    issues = issue_list(env["ACC_DISPATCH_ISSUES"])                # checked before anything is opened
     s, halt = open_store(_connector(env["ACC_DATABASE_URL"]), env["ACC_ANCHOR_PATH"], env["ACC_PROVENANCE_SHA256"])
-    print(f"acc-coordinator: started halt={halt or 'none'} effects=denied", flush=True)
+    print(f"acc-coordinator: started halt={halt or 'none'} effects=denied issues={",".join(map(str, issues))}", flush=True)
     read = http.GitHubRead(http.HttpGetTransport(env["ACC_READONLY_TOKEN"]))
     r = build_runner(s, pol)
     while True:
         try:
-            cycle(r, read, pol)
+            cycle(r, read, pol, issues)
         except http.TransportError as e:
             print(f"acc-coordinator: read failed {e}", flush=True)
         except AdapterDenied as e:

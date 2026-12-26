@@ -2,6 +2,7 @@
 import dataclasses
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -123,7 +124,8 @@ class GitSandbox:
             changed = sorted(k for k in after if before.get(k) != after[k])
             r = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "fixture"], cwd=d,
                                capture_output=True, text=True, timeout=60)
-            log = r.stderr
+            # two runs of the same tree must give the same log: elapsed time and the throwaway folder name are not evidence
+            log = re.sub(r" in [0-9]+\.[0-9]+s", " in Ns", r.stderr.replace(os.path.realpath(d), "<root>").replace(d, "<root>"))
             ran = int((re.search(r"Ran (\d+) test", log) or [0, 0])[1])
             bad = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", log))
             tree = hashlib.sha256(json.dumps(sorted((k, hashlib.sha256(v).hexdigest()) for k, v in after.items())).encode()).hexdigest()
