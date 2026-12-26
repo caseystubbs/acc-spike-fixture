@@ -345,16 +345,16 @@ SOURCE_FILES = MappingProxyType({
 # Seventh reviewed template (authenticated source manifest and write journal, PR #54). Exact set, this base and head only, and
 # the exact raw diff.
 JOURNAL_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
-JOURNAL_HEAD = "85f18c202e1a8bd839fd77e39c832775f157c277"
-JOURNAL_DIFF_SHA256 = "a2a743a8cb5e8ae760a23f752c2f20f6c044fa3bd7acd6cecc8c323458827607"
+JOURNAL_HEAD = "9237081efa421f304a9dff69f86e2a1f07993371"
+JOURNAL_DIFF_SHA256 = "f2d0908eb3e81083068a0b959aa2483788dd267b0d50d5c52c0eed1a1ef921e3"
 JOURNAL_FILES = MappingProxyType({
-    "acc/DEV_TRANSPORT.md": ("modified", "7e4a691df867db0f41002390cb70949e66d9dc8d0763f2053e11946a6e1bfd61"),
-    "acc/devtransport.py": ("modified", "374167808b9297ae21f33f82aa0f1faac25550a56d5b64c68129f5f63d5f8697"),
-    "acc/pgwitness.py": ("modified", "1700463173cc788e0229f1f21e84949c6716db18035ad3d0a07f109b14ed911b"),
-    "acc/runner.py": ("modified", "dfd1d064a4100dcf61d919e72f21c5548174461e91a8deec2074f4b4731a7a0d"),
-    "acc/store.py": ("modified", "83949fd7a58da9aeaad87f7712b24d0bf4ca69c213eecb01e7211ce4dd8b9333"),
-    "tests/test_devtransport.py": ("modified", "fd00b200f30d416524033d7f5f4e6b5f6faa0ce579324866ae799f607c41c359"),
-    "tests/test_send_journal.py": ("added", "9a56b6f8dcb5ed2f793c83d293863889198bbbcbd81ab7e230a17245fbf589b9"),
+    "acc/DEV_TRANSPORT.md": ("modified", "06ea4c5da16e899825d2bed4ec80d8d231d0c265f001834df9590ae217f8dead"),
+    "acc/devtransport.py": ("modified", "6af3cebcedec0e7c13ed384bc0c3b058246fe6f7043707fe987389b789a182de"),
+    "acc/pgwitness.py": ("modified", "e59455402037544005c80a867dc9c5f4c8d8df2a86db04dcc4a69f3a18f4dd7b"),
+    "acc/runner.py": ("modified", "d34185b78154b91860e5b03b9c729dbdb4a57ea4f0a3033e8c5c17860dbd2bef"),
+    "acc/store.py": ("modified", "4faaeea46586f9dc14cbe47c195eef610ac02767fe5f9bfce917e4da798ab2e4"),
+    "tests/test_devtransport.py": ("modified", "f2a4367de627d1c8929c0628c51d6ecbcbba9d37099f6c94a6dbc8a2fc013a29"),
+    "tests/test_send_journal.py": ("added", "7e3f395a2b2c8f691c7bd6251d066865cd544ab5ea5ef6c4a31926696f7e443e"),
 })
 
 
