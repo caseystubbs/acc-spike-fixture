@@ -38,17 +38,22 @@ class World:
         self.queue = [("request_guidance", {"question": "Negative format?", "recommendation": "minus"}),
                       *[("submit_candidate", {"module": m, "tests": TESTS}) for m in submissions]]
         self.decisions, self.writes, self.session, self.budget, self.main_sha = list(decisions), [], None, None, BASE
-        self.comments, self.status = [], "idle"
+        self.comments, self.status, self.reverse, self.clock = [], "idle", False, 0
+
+    def stamp(self, event):
+        self.clock += 1
+        self.events.append({**event, "processed_at": f"{self.clock:06d}"})
 
     def agent_turn(self):
         self.calls += 1
-        if not self.queue:
-            self.events.append({"type": "session.status_idle", "stop_reason": {"type": "end_turn"}})
+        if not self.queue or self.queue[0] is None:
+            del self.queue[:1]
+            self.stamp({"type": "session.status_idle", "stop_reason": {"type": "end_turn"}})
             return
         name, payload = self.queue.pop(0)
         use = f"sevt_{self.calls}"
-        self.events.append({"type": "agent.custom_tool_use", "id": use, "name": name, "input": payload})
-        self.events.append({"type": "session.status_idle", "stop_reason": {"type": "requires_action", "event_ids": [use]}})
+        self.stamp({"type": "agent.custom_tool_use", "id": use, "name": name, "input": payload})
+        self.stamp({"type": "session.status_idle", "stop_reason": {"type": "requires_action", "event_ids": [use]}})
 
     def __call__(self, method, url, headers, body=None):
         host, path = re.fullmatch(r"https://([^/]+)(/[^?]*)(?:\?.*)?", url).groups()
@@ -81,6 +86,8 @@ class World:
                 return {"config": {"networking": {"type": "limited", "allowed_hosts": [], "allow_package_managers": False}}}
             if path.startswith("/v1/agents"):
                 return {"id": "agent_1", "version": 1}
+            if path == "/v1/sessions" and method == "GET":
+                return {"data": [{"id": "sesn_1", "title": "acc-p1f-77"}]}
             if path == "/v1/sessions":
                 self.budget = body["budget"]
                 return {"id": "sesn_1"}
@@ -89,9 +96,9 @@ class World:
                         "usage": {"list_cost": {"amount": "12", "currency": "USD"}}}
             if path == "/v1/sessions/sesn_1/events":
                 if method == "GET":
-                    return {"data": list(self.events)}
+                    return {"data": self.events[::-1] if self.reverse else list(self.events)}
                 for event in body["events"]:
-                    self.events.append(event)
+                    self.stamp(event)
                     if event["type"] == "user.interrupt":
                         self.status = "idle"
                     elif event["type"] != "user.tool_confirmation":
@@ -253,6 +260,25 @@ class Job(unittest.TestCase):
         self.assertEqual(self.phase("start"), 0)
         self.assertEqual(self.read()["candidate"]["module"], PARTIAL)
 
+    def test_event_order_from_the_service_does_not_matter(self):
+        self.world.reverse = True
+        self.assertIsNone(self.run_all())
+
+    def test_a_prose_reply_gets_one_reminder_and_a_repeated_question_costs_no_review_call(self):
+        self.world.queue.insert(0, None)
+        self.world.queue.insert(2, ("request_guidance", {"question": "Again?", "recommendation": "minus"}))
+        self.assertIsNone(self.run_all())
+        self.assertEqual(self.read()["calls"], 4)
+        self.world, self.state = World(), None
+        self.world.queue = [None, None]
+        self.assertEqual(self.phase("start"), 1)
+        self.assertEqual(self.read()["stop"], "start:NO_SUBMISSION")
+
+    def test_the_report_finds_and_stops_a_session_whose_id_was_lost(self):
+        self.world.status = "running"
+        self.assertEqual(self.phase("report", PHASE_RESULTS=json.dumps({"start": "cancelled"})), 0)
+        self.assertIn(("POST", "/v1/sessions/sesn_1/events"), [(m, p) for m, _, p, _, _ in self.world.log])
+
     def test_reviewer_spend_is_bounded_before_each_call(self):
         ctx = c.context({**ENV, "GITHUB_OUTPUT": str(self.output)}, {"calls": c.MAX_CALLS, "reviewer_cents": 0}, self.world)
         with self.assertRaises(c.Stop):
@@ -266,7 +292,7 @@ class Job(unittest.TestCase):
     def test_preflight_sends_no_message_and_removes_what_it_made(self):
         self.assertEqual(self.phase("preflight"), 0)
         made = [(m, p) for m, h, p, _, _ in self.world.log if h != "api.github.com"]
-        self.assertNotIn("events", str(made))
+        self.assertFalse([p for m, p in made if m == "POST" and p.endswith("/events")])
         self.assertNotIn("/v1/responses", str(made))
         self.assertIn(("DELETE", "/v1/sessions/sesn_1"), made)
 

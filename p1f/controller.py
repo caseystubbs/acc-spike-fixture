@@ -126,11 +126,11 @@ def _obj(props):
     return {"type": "object", "additionalProperties": False, "required": list(props), "properties": props}
 
 
-PLAN_SCHEMA = _obj({"plan": {"type": "string", "maxLength": 1200}})
-ANSWER_SCHEMA = _obj({"choice": {"type": "string", "enum": list(STYLES)}, "note": {"type": "string", "maxLength": 300}})
+PLAN_SCHEMA = _obj({"plan": {"type": "string"}})                # lengths are cut in code, not asked of the schema
+ANSWER_SCHEMA = _obj({"choice": {"type": "string", "enum": list(STYLES)}, "note": {"type": "string"}})
 REVIEW_SCHEMA = _obj({"decision": {"type": "string", "enum": ["APPROVE", "REVISE", "ESCALATE"]},
-                      "blocking_findings": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 300}},
-                      "rationale": {"type": "string", "maxLength": 500}})
+                      "blocking_findings": {"type": "array", "items": {"type": "string"}},
+                      "rationale": {"type": "string"}})
 
 
 def ask(ctx, name, instructions, payload, schema):
@@ -229,7 +229,8 @@ def tool_result(ctx, use_id, text):
 
 
 def next_call(ctx):
-    """Wait for the session to stop on a tool call that has no result yet."""
+    """Wait for the session to stop on a tool call that has no result yet. Events are ordered here by the time they were
+    processed (still-queued ones last), so nothing depends on the order the service lists them in."""
     sid, dev = ctx["state"]["session"], ctx["dev"]
     deadline = ctx["clock"]() + WAIT_SECONDS
     while ctx["clock"]() < deadline:
@@ -241,20 +242,28 @@ def next_call(ctx):
             if not page:
                 break
         need(not page, "TOO_MANY_EVENTS")
-        sent = max((i for i, e in enumerate(events) if str(e.get("type", "")).startswith("user.")), default=-1)
-        idle = [e for e in events[sent + 1:] if e.get("type") == "session.status_idle"]
-        why = (idle[-1].get("stop_reason") or {}) if idle else {}
+        events.sort(key=lambda e: (e.get("processed_at") is None, str(e.get("processed_at") or "")))
         answered = {e.get("custom_tool_use_id") for e in events if e.get("type") == "user.custom_tool_result"}
-        if why.get("type") == "requires_action":
-            for e in events:
-                if e.get("type") == "agent.custom_tool_use" and e.get("id") not in answered:
-                    need(e.get("name") in ("request_guidance", "submit_candidate") and type(e.get("input")) is dict,
-                         "UNEXPECTED_TOOL_CALL")
-                    if e.get("evaluated_permission") == "ask":
-                        send_events(ctx, [{"type": "user.tool_confirmation", "tool_use_id": e["id"], "result": "allow"}])
-                    return e
-        need(why.get("type") not in ("budget_reached", "retries_exhausted"), "DEVELOPER_" + str(why.get("type")).upper())
-        need(why.get("type") != "end_turn", "NO_SUBMISSION")
+        pending = [e for e in events if e.get("type") == "agent.custom_tool_use" and e.get("id") not in answered]
+        status = dev.call("GET", f"/v1/sessions/{sid}").get("status")
+        need(status != "terminated", "DEVELOPER_TERMINATED")
+        sent = max((i for i, e in enumerate(events) if str(e.get("type", "")).startswith("user.")), default=-1)
+        idle = [e for e in events[sent + 1:] if e.get("type") in ("session.status_idle", "status_idle")]
+        why = (idle[-1].get("stop_reason") or {}).get("type") if idle else None
+        if pending and status == "idle":
+            e = pending[0]
+            need(e.get("name") in ("request_guidance", "submit_candidate") and type(e.get("input")) is dict,
+                 "UNEXPECTED_TOOL_CALL")
+            if e.get("evaluated_permission") == "ask":
+                send_events(ctx, [{"type": "user.tool_confirmation", "tool_use_id": e["id"], "result": "allow"}])
+            return e
+        need(why not in ("budget_reached", "retries_exhausted"), "DEVELOPER_" + str(why).upper())
+        if why == "end_turn" and status == "idle" and not pending:     # answered in prose: one reminder, then give up
+            need(not ctx["state"].get("reminded"), "NO_SUBMISSION")
+            ctx["state"]["reminded"] = True
+            ctx["save"]()
+            send_events(ctx, [{"type": "user.message", "content": [{"type": "text", "text":
+                               "Nothing was received. Deliver through the request_guidance or submit_candidate tool."}]}])
         ctx["sleep"](POLL_SECONDS)
     raise Stop("DEVELOPER_TIMEOUT")
 
@@ -278,7 +287,7 @@ def take_candidate(ctx, call):
 def start(ctx):
     state = ctx["state"]
     plan = ask(ctx, "plan", "You supervise a developer. Give a short concrete plan for the task. No code.",
-               {"task": task_text("(yours)")}, PLAN_SCHEMA)["plan"]
+               {"task": task_text("(yours)")}, PLAN_SCHEMA)["plan"][:1200]
 
     def save(key, value):
         state[key] = value
@@ -288,12 +297,14 @@ def start(ctx):
     send_events(ctx, [{"type": "user.message", "content": [{"type": "text", "text": task_text(plan)}]}])
     for _ in range(4):
         call = next_call(ctx)
-        if call["name"] == "request_guidance":
-            need("style" not in state, "GUIDANCE_REPEATED")
+        if call["name"] == "request_guidance" and "style" in state:
+            tool_result(ctx, call["id"], f"Already answered: use the {state['style']} format for negative amounts.")
+        elif call["name"] == "request_guidance":
             answer = ask(ctx, "guidance", "You supervise a developer. Answer their question with one of the two formats.",
                          {"question": str(call["input"].get("question"))[:600],
                           "recommendation": str(call["input"].get("recommendation"))[:20]}, ANSWER_SCHEMA)
-            need(answer["choice"] in STYLES and not contains_secret(str(answer["note"])), "REVIEWER_MALFORMED")
+            answer["note"] = str(answer["note"])[:300]
+            need(answer["choice"] in STYLES and not contains_secret(answer["note"]), "REVIEWER_MALFORMED")
             state.update(style=answer["choice"], question=str(call["input"].get("question"))[:600], answer=answer)
             ctx["save"]()
             tool_result(ctx, call["id"], f"Use the {answer['choice']} format for negative amounts. {answer['note']}")
@@ -318,6 +329,10 @@ def judge(ctx, evidence):
                  {"requirements": task_text("(omitted)").split("This job also tests rejection")[0],
                   "negative_format": state["style"], "module": c["module"], "tests": c["tests"],
                   "harness": {k: evidence[k] for k in ("passed", "failures", "own_tests_exit")}}, REVIEW_SCHEMA)
+    need(type(review["blocking_findings"]) is list and review["decision"] in ("APPROVE", "REVISE", "ESCALATE"),
+         "REVIEWER_MALFORMED")
+    review["blocking_findings"] = [str(f)[:300] for f in review["blocking_findings"][:5]]
+    review["rationale"] = str(review["rationale"])[:500]
     passed = evidence.get("passed") is True and evidence.get("own_tests_exit") == 0
     approved = passed and review["decision"] == "APPROVE" and not review["blocking_findings"]
     state.setdefault("reviews", []).append({"round": state["round"], "sha": c["sha"], "harness_passed": passed,
@@ -443,6 +458,16 @@ def stop_session(dev, sid):
         return "UNKNOWN", None
 
 
+def find_session(dev, run_id):
+    try:
+        for s in dev.call("GET", "/v1/sessions?limit=50").get("data") or []:
+            if s.get("title") == f"acc-p1f-{run_id}":
+                return s.get("id")
+    except Exception:  # noqa: BLE001
+        print("p1f report: session list unavailable")
+    return None
+
+
 def report_text(state, results, dev_status, dev_cents, minutes, run_url):
     ok = state.get("pr") and all(r == "success" for r in results.values())
     rejected = any(r["round"] == 1 and r["decision"] == "REVISE" for r in state.get("reviews", []))
@@ -487,11 +512,16 @@ def preflight(env, send=http):
     """Free: proves both keys and models answer and that an inert closed session can be made, then removes it."""
     need(env.get("ANTHROPIC_API_KEY") and env.get("OPENAI_API_KEY"), "KEY_MISSING")
     dev, oa = anthropic_api(env["ANTHROPIC_API_KEY"], send), openai_api(env["OPENAI_API_KEY"], send)
-    need(oa.call("GET", f"/v1/models/{REVIEW_MODEL}").get("id") == REVIEW_MODEL, "REVIEW_MODEL_UNAVAILABLE")
+    status, _ = send("GET", f"https://api.openai.com/v1/models/{REVIEW_MODEL}", oa.headers, None)
+    need(status in (200, 403), f"REVIEWER_HTTP_{status}")
+    if status == 403:
+        print("preflight: reviewer key may not read models; model access is NOT verified")
     dev.call("GET", f"/v1/models/{DEV_MODEL}")
     made = {}
     try:
-        open_session(dev, "preflight-" + env.get("GITHUB_RUN_ID", ""), made.__setitem__)
+        sid = open_session(dev, "preflight-" + env.get("GITHUB_RUN_ID", ""), made.__setitem__)
+        need(type(dev.call("GET", f"/v1/sessions/{sid}/events").get("data")) is list, "EVENTS_UNREADABLE")
+        need(type(dev.call("GET", "/v1/sessions?limit=50").get("data")) is list, "SESSIONS_UNREADABLE")
     finally:
         for key, method, path in (("session", "DELETE", "/v1/sessions/{}"), ("env", "DELETE", "/v1/environments/{}"),
                                   ("agent", "POST", "/v1/agents/{}/archive")):
@@ -514,7 +544,8 @@ def main(argv, env, send=http):
             print(json.dumps({k: evidence[k] for k in ("sha", "passed", "failed", "own_tests_exit")}))
         elif phase == "report":
             ctx = context(env, state, send)
-            status, cents = stop_session(ctx["dev"], state["session"]) if state.get("session") else ("none", 0)
+            sid = state.get("session") or find_session(ctx["dev"], env.get("GITHUB_RUN_ID", ""))
+            status, cents = stop_session(ctx["dev"], sid) if sid else ("none", 0)
             results = json.loads(env.get("PHASE_RESULTS", "{}"))
             url = f"https://github.com/{REPO}/actions/runs/{env.get('GITHUB_RUN_ID', '')}"
             text = report_text(state, results, status, cents, round((time.time() - state["t0"]) / 60, 1), url)

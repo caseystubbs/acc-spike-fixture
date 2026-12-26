@@ -10,6 +10,7 @@ session, and the approved bytes become one pull request.
 
 ## Run it (after this is on `main`)
 1. Actions > `acc-p1f-preflight` > Run workflow on `main`. Free. It must pass; repeat as needed.
+Any dispatch of `acc-p1f` uses up the one run, even a mistyped one. Dispatch it once, on `main`.
 2. Open an issue for the report. Actions > `acc-p1f` > Run workflow on `main`: that issue number, `yes` for the caps.
 3. An independent reviewer checks the resulting pull request and posts the gate receipt (class `STACK`).
 
@@ -32,7 +33,7 @@ limit cannot be read by the job: typing `yes` attests them.
 - **Not** a general durable ledger: it covers one job per reviewed pin. An owner who deletes the workflow through a reviewed
   change and adds it again gets a new counter.
 - **Stop** is GitHub's run cancellation plus the control issue, read before each billable request. The `report` job runs even
-  after a cancel and interrupts the session. If GitHub cannot run it, only the session budget bounds the developer.
+  after a cancel, finds the session (by title if the id was lost) and interrupts it. If GitHub cannot run it, only the session budget bounds the developer.
 
 ## Candidate isolation
 The candidate runs only in `test1`/`test2`: jobs with no secret and no environment, inside a container with no network, a
