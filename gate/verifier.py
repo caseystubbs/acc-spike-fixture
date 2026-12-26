@@ -35,6 +35,38 @@ TEMPLATE_FILES = MappingProxyType({
     "spike/test_review_pr.py": ("added", "6f9f2ba53774b640b9f9217d77a4c873e276ef84bf9100853f95adedb5f79c64"),
 })
 MAX_TEMPLATE_FILE_BYTES = 100_000
+# Third reviewed template (Increment 1: trusted job intake, the PR #7 files). Same class, its own exact set, added only, and ONLY for
+# this base and head. Only the exact set is routed here; any subset or superset falls through to derive_class.
+INTAKE_WORKFLOW = ".github/workflows/acc-intake.yml"
+INTAKE_BASE = "72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3"
+INTAKE_HEAD = "562f3e608113778a765783dc8abdc166abf1a219"
+INTAKE_FILES = MappingProxyType({
+    ".github/workflows/acc-intake.yml": ("added", "10f83f5e15df55b9cb9c50b98f275065a4fa5d0ebde6c2499788e402dd4a8101"),
+    "acc/README.md": ("added", "8d574f1023e8fc63275af088ffabceec4c299880f7c87f99f35ec5a4ec51aae6"),
+    "acc/__init__.py": ("added", "dc43a3528be8374d507b3bdcea0af29ae780f82310b084c1193895c59f4d70d7"),
+    "acc/contract.py": ("added", "8744d492dea567ff01f5ce7937f4eb726983bc934cf759e026193a1b76896bf4"),
+    "acc/events.py": ("added", "2479d976e909d94890906b96ba7f46ffb3c8d6a8055122c4ee5c15e82c69b3ec"),
+    "acc/github.py": ("added", "e03e9e589c10d708f464d6f155495144da46ce097c8c2c4ac387312d13e9a9ce"),
+    "acc/intake.py": ("added", "b26f8eda3839d97bb0d239c7482114a469875e80f89da8f0a9c4aba3b12100b8"),
+    "acc/policy.json": ("added", "f259f351677e361cc217a2ccd7adac8c6c9180c1b65711c19dc0e008c853cfc9"),
+    "acc/policy.py": ("added", "cf4957720a84e36915b3564a6e38fb85954b4341e9b0f505e513a68acb95a3b2"),
+    "acc/run_intake.py": ("added", "3c0c539bf05dc878fe746baac1965f7fa81947cda9cf3a92e9792726b65ae754"),
+    "tests/__init__.py": ("added", "47c6934b748ce7cd6e6cbd82db5cb8c326220f463adbb3d0a14c818a2c3d3349"),
+    "tests/helpers.py": ("added", "ff7d335ed62b44e965b9821ca6714b079ec016d53ced17ced116eff7a26edd52"),
+    "tests/test_client_and_entrypoint.py": ("added", "30ca33619d45cfa988f643b53dd9c07efdd8680d33a7a236f50c9b70d9ce5c4e"),
+    "tests/test_contract_events.py": ("added", "07d22cd0a43c607e2b64a7e388ac4c2d527417d15381623d88d25de682e9c9f3"),
+    "tests/test_intake.py": ("added", "27b40cd76decbe1cc93eb8d091824a5b76cd31c7e8a88e6a7ba5bd2ead3307b3"),
+    "tests/test_static_security.py": ("added", "769116cb9fe36727a95ca453d78925fd5d5f1f6d6a107028260cabab7847ed81"),
+})
+# Second reviewed template (PR #34: non-expiring reviewer key, one named run). Same class, a separate exact set: these three paths,
+# status "modified", these bytes at the head, and ONLY for this base and head. Matching one set never borrows paths from the other.
+MODIFY_BASE = "72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3"
+MODIFY_HEAD = "b86fb558a79f74caccfc9db7020ee5dd4bf2f2d2"
+MODIFY_FILES = MappingProxyType({
+    "spike/REVIEW_ACTIVATION.md": ("modified", "c850e14f5d2f28550c887d62d83371bff57b3125ecb20169d4c434733ec01953"),
+    "spike/review_pr.py": ("modified", "bcac9f75475929557078b52b48901d932048f5b4d84113e2058c7c025084b82a"),
+    "spike/test_review_pr.py": ("modified", "b68e9cb176d88a29de2324c332810ef3eb3076f4ce94c58f86048669b9ff6a9f"),
+})
 PR_KEYS = frozenset({"number", "state", "draft", "merged", "title", "body", "base_ref", "base_sha", "head_sha", "head_repo"})
 FILE_KEYS = frozenset({"filename", "status"})
 BLOCKED_PREREQUISITES = ("independent_receipt_source", "durable_pre_effect_witness", "enforced_current_authorization")
@@ -263,6 +295,26 @@ def _check_files(api_files, parsed):
     return tuple(sorted(listed))
 
 
+# Fourth reviewed template (Increment 2, first of four: the parts the STACK class cannot carry). Exact set, added only, this base
+# and head only. The other three merges add files under acc/ and tests/ and use the unchanged STACK class.
+INC2A_BASE = "800bd4cb961a247249c7656b01a86b66a4daa9a1"
+INC2A_HEAD = "d42389ad11315fbfb250e66270028b73d799fbb9"
+INC2A_FILES = MappingProxyType({
+    "deploy/Dockerfile.coordinator": ("added", "0a9211787081cb48cc62f2d02226d3f64fd257d26d5c622e804b39847604c48f"),
+    "deploy/__init__.py": ("added", "95c094e28a85437dd311e1405b612f9fb0bb4135a475858db3a28dd60810e747"),
+    "deploy/coordinator.py": ("added", "6da9e09f7316774e4a87ead22f410e97c797016c726549306da57fd0113f54f8"),
+    "deploy/requirements-coordinator.txt": ("added", "ea44d3489ee9643ce144929fa3ffed742fa6258f84a535c8eab54149849a7b11"),
+    "integration/__init__.py": ("added", "8597f474cd91288808e00a1eef7dcaaead29042c65165432cb745efab7b73710"),
+    "integration/activation.py": ("added", "7108b3310429e5b0d1369fceb1b15691b9891068a4dde546d2030b95040ad66b"),
+    "integration/config.py": ("added", "8437e3c4579e652f37f08499e4940b8b887e40890d6199be3e210494e03e360a"),
+    "integration/http.py": ("added", "4700db4a8e0ed9957311f71298fcc20ce2f8543d7976c4bd9f5a5731100c05bb"),
+    "tests/test_integration_static.py": ("added", "264ba167e727b997134a788450928cd09c93d6d7ef1c2d75865acad1485c41f5"),
+    "tests/test_witness_protocol.py": ("added", "7ba822e623ae9462063f2b44bb6f4be89bd5e74b831d972d161c309641909d85"),
+    "witness/__init__.py": ("added", "61cd8b01d907b266d9c56d289f8dfe8a6805814b08b357bd54f1acba459725fc"),
+    "witness/protocol.py": ("added", "beba896a6e4e45510dec1c982b94467032953505ad04d66ea374ce4503c3d906"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -284,12 +336,22 @@ def derive_class(parsed):
     return "STACK"
 
 
-def template_class(transport, parsed, head):
-    """REVIEWED_TEMPLATE only if the PR touches exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
+def template_class(transport, parsed, base, head):
+    """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) != set(TEMPLATE_FILES) or any(parsed[p] != TEMPLATE_FILES[p][0] for p in TEMPLATE_FILES):
+    if set(parsed) == set(INC2A_FILES):
+        files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
+    elif set(parsed) == set(INTAKE_FILES):
+        files, refs = INTAKE_FILES, (INTAKE_BASE, INTAKE_HEAD)
+    elif set(parsed) == set(MODIFY_FILES):
+        files, refs = MODIFY_FILES, (MODIFY_BASE, MODIFY_HEAD)
+    else:
+        files, refs = TEMPLATE_FILES, None
+    if set(parsed) != set(files) or any(parsed[p] != files[p][0] for p in files):
         raise Deny("TEMPLATE_FILES_MISMATCH")
-    for path, (_, want) in sorted(TEMPLATE_FILES.items()):
+    if refs is not None and (base, head) != refs:
+        raise Deny("TEMPLATE_REFS_MISMATCH")
+    for path, (_, want) in sorted(files.items()):
         data = transport.get_file(REPO, path, head)
         if not isinstance(data, (bytes, bytearray)) or not 0 < len(data) <= MAX_TEMPLATE_FILE_BYTES:
             raise Deny("TEMPLATE_UNREADABLE")
@@ -320,7 +382,8 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    cls = template_class(transport, parsed, head) if any(p in TEMPLATE_FILES for p in parsed) else derive_class(parsed)
+    templated = set(parsed) in (set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     # Re-read: base, head and state must not move between the reads above.

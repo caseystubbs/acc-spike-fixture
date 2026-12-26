@@ -245,6 +245,119 @@ class ReviewedTemplate(unittest.TestCase):
                 real["x"] = ("added", "0" * 64)
 
 
+MOD_BODIES = {"spike/REVIEW_ACTIVATION.md": b"# doc 2\n", "spike/review_pr.py": b"print(2)\n", "spike/test_review_pr.py": b"x = 3\n"}
+MOD_PATCH = MappingProxyType({p: ("modified", hashlib.sha256(b).hexdigest()) for p, b in MOD_BODIES.items()})
+
+
+def mod_setup(paths=None, bodies=None, receipt_over=None, **kw):
+    paths = list(paths or MOD_BODIES)
+    diff = "".join(mod_file(p) for p in paths).encode()
+    files = [{"filename": p, "status": "modified"} for p in paths]
+    kw.setdefault("number", 34)
+    t = MockTransport(diff, files, **kw)
+    t.blobs = dict(MOD_BODIES if bodies is None else bodies)
+    row = make_receipt(34, "REVIEWED_TEMPLATE", diff, [(p, "modified") for p in paths], **(receipt_over or {}))
+    return t, receipts(row)
+
+
+class ModificationConstants(unittest.TestCase):
+    def test_real_constants_are_pinned_and_immutable(self):
+        self.assertEqual(set(v.MODIFY_FILES), {"spike/REVIEW_ACTIVATION.md", "spike/review_pr.py", "spike/test_review_pr.py"})
+        self.assertEqual((v.MODIFY_BASE, v.MODIFY_HEAD), ("72ea715f62c8da9d9dea3e6a73eb4c309bfa7ad3",
+                                                          "b86fb558a79f74caccfc9db7020ee5dd4bf2f2d2"))
+        self.assertTrue(all(st == "modified" and len(h) == 64 for st, h in v.MODIFY_FILES.values()))
+        with self.assertRaises(TypeError):
+            v.MODIFY_FILES["x"] = ("modified", "0" * 64)
+
+
+class ModificationTemplate(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("MODIFY_FILES", MOD_PATCH), ("MODIFY_BASE", BASE), ("MODIFY_HEAD", HEAD), ("TEMPLATE_FILES", TPL_PATCH)):
+            p = mock.patch.object(v, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def decide(self, **kw):
+        t, r = mod_setup(**kw)
+        return v.verify_bootstrap(t, r, 34)
+
+    def test_exact_modification_is_allowed(self):
+        d = self.decide()
+        self.assertEqual((d.allowed, d.cls), (True, "REVIEWED_TEMPLATE"))
+
+    def test_altered_bytes_denied_for_every_file(self):
+        for path in MOD_BODIES:
+            b = dict(MOD_BODIES)
+            b[path] += b" "
+            self.assertEqual(self.decide(bodies=b).code, "TEMPLATE_BYTES_MISMATCH", path)
+
+    def test_extra_missing_and_mixed_sets_denied(self):
+        for paths in (list(MOD_BODIES) + ["acc/x.py"], list(MOD_BODIES)[:2], list(MOD_BODIES) + [TPL_WF]):
+            self.assertFalse(self.decide(paths=paths).allowed, paths)
+
+    def test_wrong_base_or_head_is_denied_even_with_a_matching_receipt(self):
+        for name in ("MODIFY_BASE", "MODIFY_HEAD"):
+            with mock.patch.object(v, name, OTHER):
+                self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH", name)
+
+    def test_stale_or_wrong_receipt_denied(self):
+        for over in ({"base": OTHER}, {"head": OTHER}, {"diff_sha256": "0" * 64}):
+            self.assertFalse(self.decide(receipt_over=over).allowed, over)
+        self.assertFalse(self.decide(main=OTHER).allowed)
+
+
+class IntakeTemplate(unittest.TestCase):
+    BODIES = {v.INTAKE_WORKFLOW: b"on: issue_comment\n", "acc/intake.py": b"x = 1\n"}
+
+    def setUp(self):
+        files = {p: ("added", hashlib.sha256(b).hexdigest()) for p, b in self.BODIES.items()}
+        for name, value in (("INTAKE_FILES", files), ("INTAKE_BASE", BASE), ("INTAKE_HEAD", HEAD)):
+            p = mock.patch.object(v, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def decide(self, bodies=None, paths=None):
+        bodies = bodies or self.BODIES
+        paths = paths or list(self.BODIES)
+        diff = "".join("diff --git a/%s b/%s\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n"
+                       % (p, p, p) for p in paths).encode()
+        rows = [(p, "added") for p in paths]
+        t = MockTransport(diff, [{"filename": p, "status": s} for p, s in rows], number=40)
+        t.blobs = dict(bodies)
+        return v.verify_bootstrap(t, receipts(make_receipt(40, "REVIEWED_TEMPLATE", diff, rows)), 40)
+
+    def test_exact_increment_is_allowed(self):
+        d = self.decide()
+        self.assertEqual((d.allowed, d.cls), (True, "REVIEWED_TEMPLATE"), d.code)
+
+    def test_altered_missing_extra_or_wrong_head_is_denied(self):
+        for p in self.BODIES:
+            self.assertEqual(self.decide({**self.BODIES, p: self.BODIES[p] + b" "}).code, "TEMPLATE_BYTES_MISMATCH", p)
+        for paths in ([v.INTAKE_WORKFLOW], list(self.BODIES) + ["acc/other.py"], [v.INTAKE_WORKFLOW, "acc/other.py"]):
+            self.assertEqual(self.decide(paths=paths).code, "WORKFLOW_PROHIBITED", paths)
+        with mock.patch.object(v, "INTAKE_HEAD", OTHER):
+            self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH")
+
+
+class Inc2aTemplate(IntakeTemplate):
+    BODIES = {"deploy/coordinator.py": b"x = 1\n", "integration/activation.py": b"y = 2\n"}
+
+    def setUp(self):
+        files = {p: ("added", hashlib.sha256(b).hexdigest()) for p, b in self.BODIES.items()}
+        for name, value in (("INC2A_FILES", files), ("INC2A_BASE", BASE), ("INC2A_HEAD", HEAD)):
+            p = mock.patch.object(v, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_altered_missing_extra_or_wrong_head_is_denied(self):
+        for p in self.BODIES:
+            self.assertEqual(self.decide({**self.BODIES, p: self.BODIES[p] + b" "}).code, "TEMPLATE_BYTES_MISMATCH", p)
+        for paths in (["deploy/coordinator.py"], list(self.BODIES) + ["acc/other.py"]):
+            self.assertFalse(self.decide(paths=paths).allowed, paths)
+        with mock.patch.object(v, "INC2A_HEAD", OTHER):
+            self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH")
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)
