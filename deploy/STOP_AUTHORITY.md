@@ -2,6 +2,10 @@
 
 Status: offline code and tests only. Nothing is wired, activated or run against GitHub or Railway. Effects stay denied.
 
+**Owner decision (relayed in chat, 2026-12-26): Casey chose A, run permits, typed only by Casey.** This accepts a bounded-pilot
+risk model. It is not full acceptance: independent review 6514318885 holds that permits do not provide the durable independent
+stop the master specification asks for. No agent may post a permit, including through Casey's browser.
+
 ## The invariant cannot be met by recording stops
 A stop asked for while GitHub or the witness is unreachable may reach nothing at all. No store can keep what it never received.
 So the direction is reversed: **the stop is the default**, and what must be recorded is the permission to run.
@@ -18,8 +22,15 @@ The `acc-state` chain (#45) is durable, but only the witness can write it, so th
 
 ## Built: run permits (`acc/permit.py`, existing GitHub authority, no new secret or service)
 Each process draws a random nonce, kept in memory only. An effect is admitted only if, **read live just before it**, the job's
-issue is open, carries no `HOLD-V1`, and carries exactly one unedited comment typed by the owner (no GitHub App) naming that
-nonce, the job's contract hash, a call limit (≤ 20), a cost limit and a lifetime (≤ 900 s).
+issue and a fixed control issue are open and carry no owner `HOLD-V1`, and the job's issue carries exactly one unedited comment
+typed by the owner (no GitHub App) naming that nonce, the job's contract hash, a call limit (≤ 20), a cost limit and a
+lifetime (≤ 900 s).
+
+**Stop everything:** close the control issue, or comment `HOLD-V1` on it. The wiring names it; it must be set aside for this,
+since past 1000 comments every job is denied.
+
+One lock per process covers the read, the check and the effect, so nothing is sent after the process has seen a stop. The price
+is one effect at a time.
 
 | Requirement | Result (tests in `tests/test_permit.py`) |
 |---|---|
@@ -28,7 +39,8 @@ nonce, the job's contract hash, a call limit (≤ 20), a cost limit and a lifeti
 | Stale or replayed permit | Refused: other nonce, expired, edited, deleted, used up, or two at once |
 | Process death mid-call, unknown outcome | Nothing to resume; the reservation is never returned |
 | Concurrent attempts | Reservation under one lock; the bound holds |
-| Uncertain stop state | Denied (`STOP_STATE_UNKNOWN`) |
+| Uncertain or malformed record | Denied and the permit voided for good |
+| Stop seen while another effect waits to send | Cannot happen: reading and sending never interleave in one process |
 
 Spend exposure after any restore is bounded by the sum of the permits the owner typed, not by the restorable ledger. A restored
 ledger can still forget that a step ran, so a new permit could repeat it.
@@ -36,7 +48,8 @@ ledger can still forget that a step ran, so a new permit could repeat it.
 **Not met, and why it matters**
 1. A stop the owner could not post, during an outage this process never saw (including one only on the owner's side), waits for
    expiry: up to 900 s. A one-call permit narrows this to one effect.
-2. A call already sent to a provider is not recalled. A stop posted between the read and the send loses that race.
+2. A call already sent to a provider is not recalled. A stop posted between the read and the send, or during the call, is seen
+   only at the next admission. Separate processes do not share the lock.
 3. "No GitHub App" is not proof it was Casey. Anyone holding Casey's browser session or a personal token with write can type a
    permit. Code cannot detect this.
 4. Autonomy: **one owner comment per process start and per permit used up.** The job runs by itself between them.

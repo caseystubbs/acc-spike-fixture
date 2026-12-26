@@ -23,6 +23,9 @@ def stamp(t):
 class GitHub:
     def __init__(self):
         self.down, self.state, self.comments, self.reads, self.next = False, "open", [], 0, 100
+        self.control_comments = []
+
+    control = "open"
 
     def json(self, path):
         self.reads += 1
@@ -30,8 +33,10 @@ class GitHub:
             raise http.TransportError("NETWORK")
         if "/comments?" in path:
             page = int(path.rsplit("page=", 1)[1])
-            return [dict(c) for c in self.comments[(page - 1) * 100:page * 100]]
-        return {"number": 9, "state": self.state}
+            rows = self.control_comments if "/issues/6/" in path else self.comments
+            return [dict(c) if type(c) is dict else c for c in rows[(page - 1) * 100:page * 100]]
+        number = int(path.rsplit("/", 1)[1])
+        return {"number": number, "state": self.control if number == 6 else self.state}
 
     def post(self, body, at, login="caseystubbs", kind="User", app=None):
         self.next += 1
@@ -48,7 +53,7 @@ class Case(unittest.TestCase):
 
     def process(self):
         """A new process: what every restart, redeploy, rollback or restore produces."""
-        return pm.RunPermit(self.gh, Owner(), REPO, 9, SHA, clock=lambda: self.now, monotonic=lambda: self.mono)
+        return pm.RunPermit(self.gh, Owner(), REPO, 9, SHA, control_issue=6, clock=lambda: self.now, monotonic=lambda: self.mono)
 
     def grant(self, p=None, calls=3, cents=100, ttl=600, at=None, **kw):
         p = p or self.p
@@ -63,7 +68,7 @@ class Case(unittest.TestCase):
         class Run:
             def call(_, kind, fn, *a):
                 return fn(*a)
-        return pm.PermitGate(self.p, inner or Run(), health)
+        return pm.PermitGate(self.p, inner or Run(), health or (lambda: None))
 
     def effect(self, gate, cents=10, fn=None):
         return gate.call("provider_developer", cents, fn or (lambda: self.ran.append(cents)))
@@ -91,7 +96,6 @@ class DefaultStopped(Case):
         line = f"PERMIT-V1 job-9 {SHA} {self.p.nonce} 1 10 600"
         for app in ({"slug": "claude", "id": 1236702}, {"slug": "chatgpt-codex-connector", "id": 1144995}, {}):
             self.gh.post(line, T0, app=app)
-        del self.gh.post(line, T0)["performed_via_github_app"]           # origin not stated is not "a person"
         self.gh.post(line, T0, login="someone")
         self.gh.post(line, T0, kind="Bot")
         self.gh.post(line, T0)["updated_at"] = stamp(T0 + 1)
@@ -195,10 +199,55 @@ class Stops(Case):
 
     def test_unreadable_or_unbounded_history_is_unknown(self):
         self.grant()
-        self.gh.comments += [{"id": i, "body": "x"} for i in range(1000)]
-        self.deny("STOP_STATE_UNKNOWN")
-        self.gh.comments = ["junk"]
-        self.deny("STOP_STATE_UNKNOWN")
+        for i in range(1000):
+            self.gh.post("x", T0)
+        self.deny("TOO_MANY_PAGES")
+
+    def test_any_malformed_record_voids_the_permit_for_good(self):
+        def broken(**change):
+            c = self.gh.post("x", T0)
+            c.update(change)
+            return c
+        bad = [lambda: self.gh.comments.append("junk"), lambda: broken(user="someone"), lambda: broken(user=None),
+               lambda: broken(user={"login": 7, "type": "User"}), lambda: broken(body=None), lambda: broken(id="1"),
+               lambda: broken(id=True), lambda: broken(created_at=None), lambda: broken(created_at="yesterday"),
+               lambda: broken(performed_via_github_app="claude"), lambda: broken().pop("performed_via_github_app"),
+               lambda: self.gh.comments.append(dict(self.gh.comments[0]))]      # the same id twice
+        for make in bad:
+            self.gh.comments = []
+            permit = self.grant()
+            self.p.admit(1)
+            nonce = self.p.nonce
+            make()
+            self.deny("STOP_STATE_UNKNOWN")
+            self.assertNotEqual(self.p.nonce, nonce)
+            self.gh.comments = [permit]                                   # the history reads cleanly again
+            self.deny("PERMIT_ABSENT")
+
+    def test_an_issue_answer_for_another_number_or_state_is_unknown(self):
+        real = self.gh.json
+        for answer in ({"number": 8, "state": "open"}, {"number": 9, "state": "weird"}, None, []):
+            self.grant()
+            self.gh.json = lambda path: real(path) if "/comments?" in path or path.endswith("/6") else answer
+            self.deny("STOP_STATE_UNKNOWN")
+            self.gh.json, self.gh.comments = real, []
+
+    def test_the_control_issue_stops_every_job(self):
+        for stop, code, undo in (
+                (lambda: setattr(self.gh, "control", "closed"), "GLOBAL_STOP", lambda: setattr(self.gh, "control", "open")),
+                (lambda: self.gh.control_comments.append(self.gh.comments.pop()), "OWNER_HOLD",
+                 lambda: self.gh.control_comments.clear())):
+            self.p = self.process()
+            self.gh.comments = []
+            self.grant()
+            self.p.admit(1)
+            if code == "OWNER_HOLD":
+                self.gh.post("HOLD-V1 everything", T0)
+            stop()
+            self.deny(code)
+            undo()
+            with self.assertRaises(AdapterDenied):                        # lifting it revives nothing
+                self.p.admit(0)
 
 
 class Restarts(Case):
@@ -241,6 +290,69 @@ class Restarts(Case):
 
 
 class Effects(Case):
+    def test_nothing_is_sent_after_the_process_has_seen_a_stop(self):
+        """The reviewed race: an admitted effect paused before sending while another thread reads a new hold."""
+        self.grant(calls=5)
+        paused, resume, order = threading.Event(), threading.Event(), []
+
+        class Slow:
+            def call(_, kind, fn, *a):
+                paused.set()
+                resume.wait(5)
+                return fn(*a)
+
+        def observe():
+            try:
+                self.p.admit(1)
+            except AdapterDenied as e:
+                order.append(e.code)
+        sender = threading.Thread(target=self.effect, args=(self.gate(inner=Slow()),), kwargs={"fn": lambda: order.append("sent")})
+        sender.start()
+        self.assertTrue(paused.wait(5))
+        self.gh.post("HOLD-V1", T0)
+        watcher = threading.Thread(target=observe)
+        watcher.start()
+        watcher.join(0.2)
+        self.assertEqual(order, [])                                       # it cannot see the stop while a send is pending
+        resume.set()
+        sender.join(5)
+        watcher.join(5)
+        self.assertEqual(order, ["sent", "OWNER_HOLD"])
+        with self.assertRaises(AdapterDenied):
+            self.effect(self.gate())
+
+    def test_one_jobs_send_holds_back_another_jobs_reading(self):
+        other, order = self.process(), []
+        self.grant()
+        resume, paused = threading.Event(), threading.Event()
+
+        def send():
+            paused.set()
+            resume.wait(5)
+            order.append("sent")
+
+        def observe():
+            try:
+                other.admit(1)
+            except AdapterDenied:
+                order.append("read")
+        sender = threading.Thread(target=self.effect, args=(self.gate(),), kwargs={"fn": send})
+        sender.start()
+        self.assertTrue(paused.wait(5))
+        watcher = threading.Thread(target=observe)
+        watcher.start()
+        watcher.join(0.2)
+        resume.set()
+        sender.join(5)
+        watcher.join(5)
+        self.assertEqual(order, ["sent", "read"])
+
+    def test_the_health_check_cannot_be_left_out(self):
+        with self.assertRaises(TypeError):
+            pm.PermitGate(self.p, activation.new_gate())
+        with self.assertRaises(TypeError):
+            pm.PermitGate(self.p, activation.new_gate(), None)
+
     def test_concurrent_attempts_never_pass_the_bound(self):
         self.grant(calls=5, cents=50)
         got, go = [], threading.Barrier(20)
