@@ -1,24 +1,26 @@
-"""The developer connection: a real client for the provider's Managed Agents and Files endpoints, and the trusted source
-snapshot it uploads. NOT WIRED: nothing imports this module, and the runner still reaches a developer only through its
-denying effect gate.
+"""The developer connection: a client for the provider's Managed Agents and Files endpoints, and the source snapshot it
+uploads. NOT WIRED: nothing imports this module, and the runner still reaches a developer only through its denying gate.
 
-It never reads an environment variable or a file and never writes a log. The key is handed in as a `Credential`, the
-connection as a factory, GitHub as the existing read-only reader. Every failure is a fixed code. Nothing is retried: the
-provider offers no idempotency key, so a request whose outcome is unknown may have happened.
+It never reads an environment variable and never writes a log. The key is handed in as a `Credential`, the connection as a
+factory, GitHub as the existing read-only reader, the approved file list as a manifest, and the durable record as a
+`Journal`. Every failure is a fixed code. Every step that changes something at the provider is recorded before it is sent
+and never sent twice: an intent without a result stays unresolved for a person.
 
 One adapter serves one job. It is both the runner's developer port (`prepare_source`, `start`, `cumulative_cents`,
 `settled_cents`, `interrupt`, `revision_blocker`) and the artifact port `acc.agent` reads (`get_session` ...).
 
-Endpoints and fields follow platform.claude.com/docs: api/beta/{environments,agents,sessions,sessions/events,files} and
-managed-agents/{budgets,files}. See DEV_TRANSPORT.md beside this file for what is and is not proven."""
+Endpoints and fields follow platform.claude.com/docs: api/beta/{environments,agents,sessions,sessions/events,files},
+managed-agents/{budgets,files} and manage-claude/api-keys. See DEV_TRANSPORT.md for what is and is not proven."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import io
 import json
 import re
 import socket
+import sqlite3
 import ssl
 import tarfile
 import time
@@ -32,7 +34,7 @@ VERSION = "2026-10-21"
 AGENTS_BETA = "managed-agents-2026-04-01"
 BRANCH = "main"
 MAX_JSON, MAX_REQUEST = 2_000_000, 4_000_000
-MAX_SOURCE_FILES, MAX_SOURCE_BYTES = 400, 3_000_000
+MAX_SOURCE_FILES, MAX_SOURCE_BYTES, MAX_FILE_BYTES, MAX_TREE_ENTRIES = 100, 1_000_000, 200_000, 2_000
 MAX_EVENT_PAGES, TIMEOUT_SECONDS, DEADLINE_SECONDS = 10, 20, 60
 LISTINGS, LISTING_WAIT_SECONDS = 3, 2                     # output files can appear a few seconds after the session is idle
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
@@ -41,6 +43,9 @@ _CENTS = re.compile(r"0|[1-9][0-9]{0,8}")
 _KEY = re.compile(r"[A-Za-z0-9_-]{20,300}")
 _WORKSPACE = re.compile(r"wrkspc_[A-Za-z0-9]{8,60}")
 _PLAIN = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+_SENSITIVE = re.compile(r"(?i)(^\.|secret|credential|passw|private|token|id_[rd]sa|id_ed25519|"
+                        r"\.(pem|key|p12|pfx|jks|keystore|der|crt|env|zip|gz|tgz|tar|bz2|xz|7z|bin|exe|so|pyc|db|sqlite3?)$)")
+MAX_LINE = 2_000
 
 
 def _need(ok, code):
@@ -118,6 +123,7 @@ class Http:
 
     def request(self, method, path, *, body=None, content_type=None, beta=False, limit=MAX_JSON):
         headers = {"Authorization": self.cred.header(self._clock()), "anthropic-version": VERSION,
+                   "anthropic-workspace-id": self.cred.workspace_id,      # named BEFORE the server does anything
                    "Accept-Encoding": "identity", "Connection": "close", "User-Agent": "acc-developer"}
         if beta:
             headers["anthropic-beta"] = AGENTS_BETA
@@ -209,10 +215,35 @@ def _tree_id(entries):
     return build(root)
 
 
-def read_source(github, repo, base_sha):
-    """The exact files of `base_sha`, which must be the tip of `main`: {path: (mode, bytes)}. `github` is the read-only
-    reader of integration.http. Every blob and the whole tree are re-hashed here."""
-    import base64
+def approved_manifest(manifest, job):
+    """The files a person or an independent reviewer approved to leave the repository for this exact job and base:
+    {"contract_sha256", "base_sha", "files": {path: git blob sha}}. This module never derives or widens it."""
+    _need(type(manifest) is dict and set(manifest) == {"contract_sha256", "base_sha", "files"}
+          and manifest["contract_sha256"] == job.sha256() and manifest["base_sha"] == job.base_sha, "BAD_MANIFEST_BINDING")
+    files = manifest["files"]
+    _need(type(files) is dict and 0 < len(files) <= MAX_SOURCE_FILES, "BAD_SOURCE_MANIFEST")
+    for path, sha in files.items():
+        _need(type(path) is str and _PLAIN.fullmatch(path) and len(path) <= 200 and type(sha) is str
+              and _SHA1.fullmatch(sha), "BAD_SOURCE_MANIFEST")
+        _need(not any(_SENSITIVE.search(part) for part in path.split("/")), "SENSITIVE_PATH")
+    return dict(files)
+
+
+def _screen(data):
+    """Refuse what cannot be read and what looks like a secret. A pattern scan proves nothing: the approval does."""
+    _need(b"\x00" not in data, "OPAQUE_SOURCE")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AdapterDenied("OPAQUE_SOURCE") from None
+    _need(all(len(line) <= MAX_LINE for line in text.split("\n")), "OPAQUE_SOURCE")
+    _need(not agent.contains_secret(text), "SECRET_IN_SOURCE")
+
+
+def read_source(github, repo, base_sha, approved):
+    """The approved files of `base_sha`, which must be the tip of `main`: {path: (mode, bytes)}. The whole tree is
+    re-hashed, so each approved path is proven to be that blob; only approved blobs are fetched. `github` is the read-only
+    reader of integration.http. Sizes are measured on the decoded bytes, never taken from the listing."""
     _need(type(base_sha) is str and _SHA1.fullmatch(base_sha), "BAD_SOURCE_TREE")
 
     def get(path):
@@ -226,25 +257,31 @@ def read_source(github, repo, base_sha):
         _need(commit["sha"] == base_sha and type(tree_sha) is str and _SHA1.fullmatch(tree_sha), "SOURCE_READ_FAILED")
         tree = get(f"git/trees/{tree_sha}?recursive=1")
         _need(tree["truncated"] is False, "SOURCE_TOO_LARGE")
-        entries, total = {}, 0
+        entries, sizes = {}, {}
         for e in tree["tree"]:
             if e["type"] == "tree":
                 continue
-            path, mode, sha, size = e["path"], e["mode"], e["sha"], e["size"]
+            path, mode, sha = e["path"], e["mode"], e["sha"]
             _need(e["type"] == "blob" and mode in ("100644", "100755"), "SOURCE_SPECIAL_FILE")   # no link, no submodule
             _need(type(path) is str and _PLAIN.fullmatch(path) and not {".", "..", ".git"} & set(path.split("/"))
                   and len(path) <= 200 and path not in entries, "SOURCE_BAD_PATH")
-            _need(type(sha) is str and _SHA1.fullmatch(sha) and type(size) is int and size >= 0, "SOURCE_READ_FAILED")
-            total += size
-            entries[path] = (mode, sha)
-            _need(len(entries) <= MAX_SOURCE_FILES and total <= MAX_SOURCE_BYTES, "SOURCE_TOO_LARGE")
+            _need(type(sha) is str and _SHA1.fullmatch(sha), "SOURCE_READ_FAILED")
+            entries[path], sizes[path] = (mode, sha), e["size"]
+            _need(len(entries) <= MAX_TREE_ENTRIES, "SOURCE_TOO_LARGE")
         _need(entries and _tree_id(entries) == tree_sha, "SOURCE_TREE_MISMATCH")
-        files = {}
-        for path, (mode, sha) in entries.items():
+        _need(all(entries.get(p, ("", ""))[1] == sha for p, sha in approved.items()), "MANIFEST_MISMATCH")
+        files, total = {}, 0
+        for path in sorted(approved):
+            mode, sha = entries[path]
             blob = get(f"git/blobs/{sha}")
-            _need(blob["encoding"] == "base64", "SOURCE_READ_FAILED")
+            _need(blob["encoding"] == "base64" and type(blob["content"]) is str
+                  and len(blob["content"]) <= 2 * MAX_FILE_BYTES, "SOURCE_TOO_LARGE")
             data = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
+            total += len(data)
+            _need(len(data) <= MAX_FILE_BYTES and total <= MAX_SOURCE_BYTES, "SOURCE_TOO_LARGE")
             _need(_git_id(b"blob", data) == sha, "SOURCE_BLOB_MISMATCH")
+            _need(type(sizes[path]) is int and sizes[path] == len(data), "SOURCE_SIZE_MISMATCH")
+            _screen(data)
             files[path] = (mode, data)
         return files
     except AdapterDenied:
@@ -268,17 +305,63 @@ def archive(files):
     return out.getvalue()
 
 
+# --- durable record -------------------------------------------------------------------------------------------------
+
+class Journal:
+    """Create-only records, one per (job, step), flushed before the caller goes on. It is created once and never on open:
+    a missing file stops everything. NOT covered: restoring the file to an earlier moment."""
+
+    def __init__(self, path):
+        self._uri = "file:" + urllib.parse.quote(str(path)) + "?mode=rw"
+        self._run("select count(*) from receipts")
+
+    @classmethod
+    def initialise(cls, path):
+        db = sqlite3.connect(str(path))
+        try:
+            with db:
+                db.execute("create table receipts(job text, step text, body text not null, primary key(job, step))")
+        except sqlite3.Error:
+            raise AdapterDenied("JOURNAL_UNAVAILABLE") from None
+        finally:
+            db.close()
+        return cls(path)
+
+    def _run(self, sql, args=()):
+        try:
+            db = sqlite3.connect(self._uri, uri=True, timeout=5, isolation_level=None)
+            try:
+                db.execute("pragma synchronous=full")
+                return db.execute(sql, args).fetchone()
+            finally:
+                db.close()
+        except sqlite3.IntegrityError:
+            raise AdapterDenied("ALREADY_RECORDED") from None
+        except sqlite3.Error:
+            raise AdapterDenied("JOURNAL_UNAVAILABLE") from None
+
+    def get(self, job, step):
+        row = self._run("select body from receipts where job=? and step=?", (job, step))
+        return None if row is None else _strict_object(row[0].encode())
+
+    def put(self, job, step, body):
+        self._run("insert into receipts values (?,?,?)", (job, step, json.dumps(body, sort_keys=True)))
+
+
 # --- the adapter ---------------------------------------------------------------------------------------------------
 
 class DeveloperAdapter:
-    def __init__(self, http_, github, job, job_id, clock, *, session_cap_cents, waiter):
+    def __init__(self, http_, github, job, job_id, clock, *, journal, manifest, session_cap_cents, waiter):
         _need(_is_id(job_id), "BAD_JOB_ID")
         _need(type(session_cap_cents) is int and session_cap_cents > 0, "BAD_SESSION_CAP")
         self.http, self.github, self.job, self.job_id, self.clock, self.waiter = http_, github, job, job_id, clock, waiter
+        self.journal, self.approved = journal, approved_manifest(manifest, job)
         self.cap = min(job.budget_cents, session_cap_cents)    # pass the runner's develop reservation as the session cap
-        self._source, self._started, self._outputs = None, False, {}
+        self._outputs = {}
         self.binding = {"acc_job": job_id, "acc_repo": job.repository.lower(), "acc_base": job.base_sha,
                         "acc_contract": job.sha256()}
+        self._scope = {"contract": job.sha256(), "workspace": http_.cred.workspace_id,
+                       "manifest": hashlib.sha256(json.dumps(self.approved, sort_keys=True).encode()).hexdigest()}
 
     def _job(self, job_id, job):
         _need(job_id == self.job_id and job.sha256() == self.binding["acc_contract"], "WRONG_JOB")
@@ -286,74 +369,123 @@ class DeveloperAdapter:
         _need(self.cap <= cred.cap_cents, "OVER_CREDENTIAL_CAP")
         _need(self.clock() + job.timeout_minutes * 60 < cred.expires_at, "CREDENTIAL_EXPIRES_TOO_SOON")
 
+    def _record(self, step):
+        """A stored receipt, only if it was written for this contract, workspace and manifest."""
+        got = self.journal.get(self.job_id, step)
+        if got is None:
+            return None
+        _need(got.get("scope") == self._scope, "RECEIPT_MISMATCH")
+        return got.get("value")
+
+    def _intend(self, step):
+        self.journal.put(self.job_id, "intent:" + step, {"scope": self._scope, "value": True})
+
+    def _keep(self, step, value):
+        self.journal.put(self.job_id, step, {"scope": self._scope, "value": value})
+
+    def _preflight(self):
+        """A read before any write: the server must answer for the named workspace."""
+        self.http.json("GET", "/v1/files?limit=1", beta=False)
+
     # -- developer port -------------------------------------------------------------------------------------------
 
     def prepare_source(self, job_id, job):
+        """Upload the approved files once. A second call returns the recorded receipt; an upload whose outcome is unknown
+        stays unresolved."""
         self._job(job_id, job)
-        files = read_source(self.github, job.repository.lower(), job.base_sha)
+        done = self._record("source")
+        if done is not None:
+            return dict(done)
+        _need(self._record("intent:source") is None, "UNRESOLVED_SOURCE")
+        files = read_source(self.github, job.repository.lower(), job.base_sha, self.approved)
         data = archive(files)
-        probe = next((p for p in sorted(files) if _PLAIN.fullmatch(p)), None)
+        probe = sorted(files)[0]
         keep = max(3600, job.timeout_minutes * 60 + 3600)       # the provider removes the upload by itself
         mark = "acc" + hashlib.sha256(data).hexdigest()
         _need(mark.encode() not in data, "SOURCE_BAD_PATH")
         body = (f"--{mark}\r\nContent-Disposition: form-data; name=\"expires_in_seconds\"\r\n\r\n{keep}\r\n"
                 f"--{mark}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.tar\"\r\n"
                 f"Content-Type: application/x-tar\r\n\r\n").encode() + data + f"\r\n--{mark}--\r\n".encode()
+        self._preflight()
+        self._intend("source")
         got = _strict_object(self.http.request("POST", "/v1/files", body=body,
                                                content_type=f"multipart/form-data; boundary={mark}"))
         _need(_is_id(got.get("id")) and got.get("size_bytes") == len(data), "BAD_RESPONSE")
-        self._source = {"base_sha": job.base_sha, "archive_sha256": hashlib.sha256(data).hexdigest(), "file_id": got["id"],
-                        "probe_path": probe, "probe_sha256": hashlib.sha256(files[probe][1]).hexdigest(),
-                        "files": len(files)}
-        return dict(self._source)
+        receipt = {"base_sha": job.base_sha, "archive_sha256": hashlib.sha256(data).hexdigest(), "file_id": got["id"],
+                   "probe_path": probe, "probe_sha256": hashlib.sha256(files[probe][1]).hexdigest(), "files": len(files)}
+        self._keep("source", receipt)
+        return dict(receipt)
 
     def start(self, job_id, job, source=None):
-        """Environment, agent, then the one paid call. Once only, whatever happens. The returned cost is the whole session
-        cap, not a measurement: a new session's spend is not yet known, so the worst case stays counted."""
+        """Create an inert session (no message, so nothing is spent), read environment, agent and session back and check
+        them exactly, and only then send the one message that starts paid work. The returned cost is the whole session cap:
+        spend is not yet known, so the worst case stays counted."""
         self._job(job_id, job)
-        _need(not self._started, "ALREADY_STARTED")
-        self._started = True
-        _need(type(source) is dict and source.get("base_sha") == job.base_sha and _is_id(source.get("file_id")),
-              "BAD_SOURCE")
-        spec = agent.build_specs(job, job_id, source["file_id"],
-                                 {"path": source["probe_path"], "sha256": source["probe_sha256"]})
+        receipt = self._record("source")
+        _need(receipt is not None and type(source) is dict and source == receipt
+              and type(source.get("files")) is int, "SOURCE_RECEIPT_MISMATCH")
+        _need(self._record("intent:environment") is None, "ALREADY_STARTED")
+        spec = agent.build_specs(job, job_id, receipt["file_id"],
+                                 {"path": receipt["probe_path"], "sha256": receipt["probe_sha256"]})
+        spec["environment"]["networking"]["allow_mcp_servers"] = False
         spec["session"]["budget"]["max_list_cost"]["amount"] = str(self.cap)
-        env = self.http.json("POST", "/v1/environments", {"name": f"acc-{job_id}", "config": spec["environment"]})
-        self._check_environment(env)
-        made = self.http.json("POST", "/v1/agents", spec["agent"])
-        self._check_agent(made, spec["agent"])
-        session = self.http.json("POST", "/v1/sessions", {
-            **spec["session"], "environment_id": env["id"], "metadata": dict(self.binding),
-            "agent": {"type": "agent", "id": made["id"], "version": made["version"]}})
-        _need(_is_id(session.get("id")), "BAD_RESPONSE")
-        try:
-            self._check_session(session, session["id"])
-            _need(session["environment_id"] == env["id"] and session["agent"]["id"] == made["id"]
-                  and session["budget"]["max_list_cost"] == {"amount": str(self.cap), "currency": "USD"}
-                  and [(r["type"], r["file_id"]) for r in session["resources"]] == [("file", source["file_id"])],
-                  "SESSION_MISMATCH")
-        except Exception:  # noqa: BLE001  it may already be running: one interrupt, then report
-            self._try_interrupt(session["id"])
-            raise AdapterDenied("SESSION_MISMATCH") from None
-        return {"session_id": session["id"], "cost_cents": self.cap}
+        first = spec["session"].pop("initial_events")          # held back until everything below has been checked
+        self._preflight()
+        held = self.http.json("GET", f"/v1/files/{receipt['file_id']}", beta=False)
+        _need(held.get("id") == receipt["file_id"] and type(held.get("size_bytes")) is int and held["size_bytes"] > 0,
+              "SOURCE_RECEIPT_MISMATCH")
 
-    def _check_environment(self, env):
+        def create(step, path, body):
+            self._intend(step)
+            got = self.http.json("POST", path, body)
+            _need(_is_id(got.get("id")), "BAD_RESPONSE")
+            self._keep(step, got["id"])
+            return got["id"]
+        env = create("environment", "/v1/environments", {"name": f"acc-{job_id}", "config": spec["environment"]})
+        self._check_environment(self.http.json("GET", f"/v1/environments/{env}"), env, spec["environment"])
+        made = create("agent", "/v1/agents", spec["agent"])
+        read = self.http.json("GET", f"/v1/agents/{made}")
+        version = read.get("version")
+        self._check_agent(read, made, version, spec["agent"])
+        sid = create("session", "/v1/sessions", {**spec["session"], "environment_id": env, "metadata": dict(self.binding),
+                                                 "agent": {"type": "agent", "id": made, "version": version}})
+        s = self.http.json("GET", f"/v1/sessions/{sid}")
+        self._check_session(s, sid)
+        self._check_agent(s.get("agent"), made, version, spec["agent"])
+        mounts = s.get("resources")
+        _need(s["status"] == "idle" and s.get("environment_id") == env and not s.get("vault_ids")
+              and s.get("budget") == {"type": "limit", "max_list_cost": {"amount": str(self.cap), "currency": "USD"}}
+              and type(mounts) is list and len(mounts) == 1 and type(mounts[0]) is dict
+              and mounts[0].get("type") == "file" and mounts[0].get("file_id") == receipt["file_id"]
+              and mounts[0].get("mount_path") in (agent.SOURCE_MOUNT, agent.SOURCE_ARCHIVE), "SESSION_MISMATCH")
+        _need(self._cents(s) == 1, "SESSION_NOT_INERT")        # a reported list cost of exactly zero, plus the margin
+        self._keep("verified", sid)
+        self._intend("message")
+        self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": first})
+        return {"session_id": sid, "cost_cents": self.cap}
+
+    def _check_environment(self, env, eid, wanted):
         config = env.get("config")
-        net = config.get("networking") if type(config) is dict else None
-        _need(_is_id(env.get("id")) and type(net) is dict and config.get("type") == "cloud" and net.get("type") == "limited"
-              and net.get("allowed_hosts") == [] and net.get("allow_package_managers") is False
-              and net.get("allow_mcp_servers") is False, "ENVIRONMENT_MISMATCH")
+        _need(env.get("id") == eid and type(config) is dict and config.get("type") == "cloud"
+              and config.get("networking") == wanted["networking"]
+              and not any((config.get("packages") or {}).get(k) for k in ("apt", "cargo", "gem", "go", "npm", "pip")),
+              "ENVIRONMENT_MISMATCH")
 
-    def _check_agent(self, made, wanted):
-        model, tools = made.get("model"), made.get("tools")
-        model = model.get("id") if type(model) is dict else model
-        _need(_is_id(made.get("id")) and type(made.get("version")) is int and model == wanted["model"]
-              and type(tools) is list and all(type(t) is dict for t in tools) and not made.get("mcp_servers")
-              and not made.get("skills") and not made.get("multiagent"), "AGENT_MISMATCH")
-        _need(sorted(str(t.get("type")) for t in tools) == ["agent_toolset_20260401", "custom"], "AGENT_MISMATCH")
+    def _check_agent(self, got, aid, version, wanted):
+        _need(type(got) is dict and got.get("id") == aid and type(version) is int and got.get("version") == version,
+              "AGENT_MISMATCH")
+        model, tools = got.get("model"), got.get("tools")
+        if type(model) is dict:
+            _need(model.get("speed") in (None, "standard"), "AGENT_MISMATCH")
+            model = model.get("id")
+        _need(model == wanted["model"] and got.get("system") == wanted["system"] and not got.get("mcp_servers")
+              and not got.get("skills") and not got.get("multiagent") and type(tools) is list
+              and all(type(t) is dict for t in tools)
+              and sorted(str(t.get("type")) for t in tools) == ["agent_toolset_20260401", "custom"], "AGENT_MISMATCH")
         for t in tools:
             if t["type"] == "custom":
-                _need(t.get("name") == agent.TOOL_NAME, "AGENT_MISMATCH")
+                _need({k: t.get(k) for k in ("type", "name", "description", "input_schema")} == agent.GUIDANCE_TOOL,
+                      "AGENT_MISMATCH")
             else:
                 off = {c.get("name") for c in t.get("configs") or [] if type(c) is dict and c.get("enabled") is False}
                 _need({"web_fetch", "web_search"} <= off, "AGENT_MISMATCH")
@@ -363,7 +495,10 @@ class DeveloperAdapter:
         _need(s.get("status") in ("idle", "running", "rescheduling", "terminated"), "BAD_RESPONSE")
 
     def _session(self, sid):
+        """The one gate to a session: it must be the session this job's journal recorded as verified, checked before any
+        request names it, and the provider must still describe it as this job's."""
         _need(_is_id(sid), "BAD_SESSION_ID")
+        _need(self._record("verified") == sid, "FOREIGN_SESSION")
         s = self.http.json("GET", f"/v1/sessions/{sid}")
         self._check_session(s, sid)
         return s
@@ -398,12 +533,6 @@ class DeveloperAdapter:
     def interrupt(self, sid):
         self.send_events(sid, [{"type": "user.interrupt"}])
 
-    def _try_interrupt(self, sid):
-        try:
-            self.interrupt(sid)
-        except AdapterDenied:
-            pass
-
     def revision_blocker(self, sid):
         return "REVISE_NOT_SUPPORTED"                          # this increment starts one turn and collects it
 
@@ -416,7 +545,7 @@ class DeveloperAdapter:
         return {"status": self._session(sid)["status"]}
 
     def list_events(self, sid):
-        _need(_is_id(sid), "BAD_SESSION_ID")
+        self._session(sid)
         events, page = [], None
         for _ in range(MAX_EVENT_PAGES):
             query = {"limit": "100", "order": "asc", **({"page": page} if page else {})}
@@ -430,14 +559,14 @@ class DeveloperAdapter:
         raise AdapterDenied("TOO_MANY_EVENTS")
 
     def send_events(self, sid, events):
-        _need(_is_id(sid) and type(events) is list and 1 <= len(events) <= 2, "SEND_SHAPE")
-        for e in events:
-            agent.check_outbound(e)
+        """Only a single interrupt. Every other event would start or resume paid work, which `start` alone may do."""
+        _need(events == [{"type": "user.interrupt"}], "SEND_NOT_SUPPORTED")
+        self._session(sid)
         self.http.json("POST", f"/v1/sessions/{sid}/events", {"events": events})
 
     def list_files(self, scope_id):
         """The session's output files. Mounted inputs are listed too, marked not downloadable, and are left out."""
-        self._session(scope_id)                                # only this job's session
+        self._session(scope_id)
         for attempt in range(LISTINGS):
             got = self.http.json("GET", "/v1/files?" + urllib.parse.urlencode({"scope_id": scope_id, "limit": "100"}))
             data = got.get("data")
@@ -449,10 +578,15 @@ class DeveloperAdapter:
             self.waiter(LISTING_WAIT_SECONDS)
         for f in outputs:
             _need(f.get("scope") == {"type": "session", "id": scope_id} and _is_id(f.get("id")), "WRONG_FILE_SCOPE")
-        self._outputs = {f["id"]: f.get("size_bytes") for f in outputs}
+        self._outputs = {f["id"]: (scope_id, f.get("size_bytes")) for f in outputs}
         return [{"id": f["id"], "filename": f.get("filename"), "size_bytes": f.get("size_bytes")} for f in outputs]
 
     def download_file(self, file_id, max_bytes):
         _need(file_id in self._outputs, "UNLISTED_FILE")       # only what this session's own listing named
         _need(type(max_bytes) is int and 0 < max_bytes <= MAX_JSON, "BAD_LIMIT")
+        sid, size = self._outputs[file_id]
+        self._session(sid)
+        meta = self.http.json("GET", f"/v1/files/{file_id}", beta=False)
+        _need(meta.get("id") == file_id and meta.get("scope") == {"type": "session", "id": sid}
+              and meta.get("size_bytes") == size, "WRONG_FILE_SCOPE")
         return self.http.request("GET", f"/v1/files/{file_id}/content", limit=max_bytes)

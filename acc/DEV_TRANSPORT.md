@@ -4,28 +4,38 @@ Nothing imports it. No key exists for it here, no provider or GitHub call has be
 effects stay denied. Endpoint shapes come from the provider's public documentation and a fake server, **not from a real call**.
 
 ## What one job does
-1. Reads the exact tree of `main` through the existing read-only GitHub reader, re-hashes every file and the tree, builds a
-   deterministic tar and uploads it (`POST /v1/files`, removed by the provider after the job timeout plus an hour).
-2. Creates an environment (no network), an agent (no web tools, the one guidance tool) and a budgeted session bound to the
-   job by metadata. The echoes must match or nothing further is created; a mismatched session gets one interrupt.
-3. Reads status, events, list cost and the output files scoped to that session. `acc.agent` then checks the patch.
+1. Takes an **approved manifest** (contract hash, base commit, exact path to git blob) from its caller. It never builds or
+   widens one. Re-hashes the whole tree of `main`, fetches only the approved blobs, measures their real size, and refuses
+   sensitive paths, binary or very long-lined content and secret-shaped text before anything is sent.
+2. Read-only preflight in the named workspace, then one upload (removed by the provider after the job timeout plus an hour).
+   The receipt (file, archive and probe hashes) is written to the journal.
+3. `start` accepts only that exact receipt. It creates an environment, an agent and a budgeted session **with no message**,
+   reads all three back and compares network rules, agent version, tools, mount, metadata, budget and zero cost. Only then
+   is the one message sent. Nothing unverified is ever interrupted.
+4. Every read, download and interrupt requires the session the journal recorded as verified, checked before any request
+   names it, and the provider's metadata must still be this job's. The only event that can be sent later is one interrupt.
 
 | Rule | Behaviour |
 |---|---|
-| Destination | `api.anthropic.com` over verified TLS. No redirect is followed, no proxy setting is read |
-| Bounds | 20 s per socket operation, 60 s per call, 2 MB per response, 400 files and 3 MB of source. Name lookup is not covered by the 60 s |
-| Retries | None. No idempotency key exists, so an unclear create is left counted and the runner halts it |
-| Credential | Handed in, never read from anywhere. Needs an expiry beyond the job timeout, a limit at least the session cap, and a workspace that every response must name. Expiry and limit are attestations |
-| Cost | A start counts the whole session cap (at most the runner's 60-cent develop reservation), never less. Later, only any excess of the reported list cost plus one cent is added. Unreadable cost is unknown, not zero |
+| Destination | `api.anthropic.com` over verified TLS. Every request names the workspace; the echo must match. No redirect or proxy setting |
+| Bounds | 60 s per call, 20 s per socket operation (name lookup not covered), 2 MB per response; 100 files, 200 kB each, 1 MB together |
+| Journal | One create-only SQLite file, flushed before each change at the provider. An intent without a result is never sent again. A missing or damaged file stops everything |
+| Credential | Handed in, never read from anywhere. Needs an expiry beyond the job timeout, a limit at least the session cap, and a workspace. Expiry, limit and scope are attestations |
+| Cost | A start counts the whole session cap (at most the runner's 60-cent develop reservation), never less. Unreadable cost is unknown, not zero |
 | Revision | Not supported: a requested revision ends for a person |
 
 ## Must be closed before wiring
 - **`prepare_source` is outside the runner's effect gate.** With the production gate this adapter would still upload the
-  source (and only that: the start is denied). `runner.py` must gate it; `tests/test_devtransport.py` records today's behaviour.
-- The environment and agent created per job are never deleted. A failure between them leaves them behind.
-- The whole tree goes to the provider and is not scanned for secrets. Sessions are not eligible for zero data retention.
-- Response shapes, the workspace header on these endpoints and whether file download redirects are unproven. Each fails closed.
-- A provider session budget stops new model requests only; the one in flight completes and can pass the cap.
+  approved files (the start is denied). `tests/test_devtransport.py` records it. Fix in a separate change to `runner.py`,
+  with stop, cancel and lease checks before every external effect.
+- **No approver exists yet.** Who produces and authenticates the manifest has to be decided. The secret and path checks are
+  patterns: they can miss a secret and can refuse harmless code. They do not prove the files are safe to disclose.
+- **The journal is a local file.** Restoring it to an earlier moment forgets a send. It needs durable storage, or must move
+  into the coordinator's database. The environment and agent ids are kept there but nothing deletes them yet.
+- Unproven without a real call: response shapes, the workspace header on these endpoints, a zero list cost on a new
+  session, and whether file download redirects. Each fails closed. The adapter refuses anything it did not expect.
+- A provider session budget stops new model requests only; the one in flight completes and can pass the cap. Sessions are
+  not eligible for zero data retention.
 
 ## Next
 **Trusted test execution (design first).** The candidate is untrusted code: it must run where there is no credential, no

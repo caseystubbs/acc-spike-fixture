@@ -66,6 +66,7 @@ class Provider(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.log, self.override, self.workspace, self.status, self.cost = [], {}, WS, "idle", "20"
         self.stop_reason, self.session, self.outputs, self.lag, self.upload = "end_turn", None, artifacts(), 0, b""
+        self.environment, self.agent, self.ran = None, None, False
 
     def posts(self, path=None):
         return [p for m, p, _, _ in self.log if m == "POST" and (path is None or p == path)]
@@ -74,28 +75,42 @@ class Provider(ThreadingHTTPServer):
         if method == "POST" and path == "/v1/files":
             self.upload = body.split(b"application/x-tar\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
             return {"id": FID, "size_bytes": len(self.upload), "filename": "source.tar"}
+        if path == f"/v1/files/{FID}":
+            return {"id": FID, "size_bytes": len(self.upload), "filename": "source.tar"}
         if method == "POST" and path == "/v1/environments":
-            c = json.loads(body)["config"]
-            c["networking"]["allow_mcp_servers"] = False
-            return {"id": "env_1", "config": c}
+            self.environment = {"id": "env_1", "config": json.loads(body)["config"]}
+            return self.environment
+        if path == "/v1/environments/env_1":
+            return self.environment
         if method == "POST" and path == "/v1/agents":
             a = json.loads(body)
-            return {**a, "id": "agent_1", "version": 1, "model": {"id": a["model"]}, "mcp_servers": [], "skills": [],
-                    "multiagent": None}
+            self.agent = {**a, "id": "agent_1", "version": 1, "model": {"id": a["model"]}, "mcp_servers": [], "skills": [],
+                          "multiagent": None}
+            return self.agent
+        if path == "/v1/agents/agent_1":
+            return self.agent
         if method == "POST" and path == "/v1/sessions":
             s = json.loads(body)
-            self.session = {"id": SID, "environment_id": s["environment_id"], "agent": s["agent"], "budget": s["budget"],
-                            "metadata": s["metadata"],
-                            "resources": [{"type": "file", "file_id": r["file_id"]} for r in s["resources"]]}
+            self.session = {"id": SID, "environment_id": s["environment_id"], "agent": self.agent, "budget": s["budget"],
+                            "metadata": s["metadata"], "vault_ids": [],
+                            "resources": [{"type": "file", "file_id": r["file_id"], "mount_path": r["mount_path"]}
+                                          for r in s["resources"]]}
             return self.current()
         if path == f"/v1/sessions/{SID}":
             return self.current()
         if path == f"/v1/sessions/{SID}/events":
             if method == "POST":
+                self.ran = self.ran or b"user.message" in body
                 return {"data": []}
             why = {"type": self.stop_reason} if self.stop_reason else None
             return {"data": [{"type": "session.status_idle", "processed_at": "2026-12-26T00:00:00Z", "stop_reason": why}],
                     "next_page": None}
+        if path == "/v1/files" and "scope_id" not in query:
+            return {"data": [], "next_page": None}
+        if path.startswith("/v1/files/file_") and not path.endswith("/content"):
+            name, data = sorted(self.outputs.items())[int(path.rsplit("_", 1)[1])]
+            return {"id": path.rsplit("/", 1)[1], "filename": name, "size_bytes": len(data),
+                    "scope": {"type": "session", "id": SID}}
         if path == "/v1/files":
             mounted = {"id": FID, "filename": "source.tar", "size_bytes": 1, "downloadable": False,
                        "scope": {"type": "session", "id": SID}}
@@ -109,7 +124,8 @@ class Provider(ThreadingHTTPServer):
         raise KeyError(path)
 
     def current(self):
-        usage = {} if self.cost is None else {"list_cost": {"amount": self.cost, "currency": "USD"}}
+        cost = self.cost if self.ran else "0"
+        usage = {} if cost is None else {"list_cost": {"amount": cost, "currency": "USD"}}
         return {**(self.session or {"id": SID, "metadata": {}}), "status": self.status, "usage": usage}
 
 
@@ -128,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         s.log.append((method, url.path, dict(self.headers), body))
+        if self.headers.get("anthropic-workspace-id") != s.workspace:     # as documented: a wrong workspace does nothing
+            return self.send(400, b"{}")
         raw = s.override.get((method, url.path))
         if raw is not None:
             return raw(self)
@@ -146,6 +164,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def manifest(github, job=JC, paths=None):
+    """What an approver would supply: exact blobs of exact files, for one contract and base."""
+    return {"contract_sha256": job.sha256(), "base_sha": job.base_sha,
+            "files": {p: github.entries[p][1] for p in (paths or github.files)}}
+
+
 class World(unittest.TestCase):
     def setUp(self):
         self.server = Provider()
@@ -154,6 +178,9 @@ class World(unittest.TestCase):
         t.start()
         self.addCleanup(self.server.shutdown)
         self.now, self.waits, self.github = NOW, [], FakeGitHub()
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir, self.journals = Path(d.name), 0
 
     def connect(self):
         return http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
@@ -162,9 +189,15 @@ class World(unittest.TestCase):
         args = {"expires_at": NOW + 86_400, "cap_cents": 100, "workspace_id": WS, **kw}
         return dt.Credential(KEY, **args)
 
-    def adapter(self, job=JC, cred=None, cap=60, deadline=5):
+    def journal(self):
+        self.journals += 1
+        self.path = self.dir / f"j{self.journals}.db"
+        return dt.Journal.initialise(self.path)
+
+    def adapter(self, job=JC, cred=None, cap=60, deadline=5, journal=None, approved=None):
         h = dt.Http(cred or self.cred(), self.connect, lambda: self.now, deadline_seconds=deadline)
-        return dt.DeveloperAdapter(h, self.github, job, JOB, lambda: self.now, session_cap_cents=cap,
+        return dt.DeveloperAdapter(h, self.github, job, JOB, lambda: self.now, journal=journal or self.journal(),
+                                   manifest=approved or manifest(self.github, job), session_cap_cents=cap,
                                    waiter=self.waits.append)
 
     def started(self, **kw):
@@ -187,15 +220,27 @@ class Success(World):
         src = a.prepare_source(JOB, JC)
         got = a.start(JOB, JC, source=src)
         self.assertEqual(got, {"session_id": SID, "cost_cents": 60})
-        self.assertEqual(self.server.posts(), ["/v1/files", "/v1/environments", "/v1/agents", "/v1/sessions"])
+        calls = [(m, p) for m, p, _, _ in self.server.log]
+        self.assertEqual(calls, [
+            ("GET", "/v1/files"), ("POST", "/v1/files"),                                     # preflight, upload
+            ("GET", "/v1/files"), ("GET", f"/v1/files/{FID}"),
+            ("POST", "/v1/environments"), ("GET", "/v1/environments/env_1"),
+            ("POST", "/v1/agents"), ("GET", "/v1/agents/agent_1"),
+            ("POST", "/v1/sessions"), ("GET", f"/v1/sessions/{SID}"),
+            ("POST", f"/v1/sessions/{SID}/events")])                                         # the only paid step, last
         for method, path, headers, _ in self.server.log:
-            self.assertEqual((headers["Authorization"], headers["anthropic-version"]), ("Bearer " + KEY, dt.VERSION))
+            self.assertEqual((headers["Authorization"], headers["anthropic-version"], headers["anthropic-workspace-id"]),
+                             ("Bearer " + KEY, dt.VERSION, WS))
             self.assertEqual(headers.get("anthropic-beta"), None if path.startswith("/v1/files") else dt.AGENTS_BETA)
-        sent = json.loads(self.server.log[-1][3])
+        env, sent, message = (json.loads(self.server.log[i][3]) for i in (4, 8, 10))
+        self.assertEqual(env["config"]["networking"], {"type": "limited", "allowed_hosts": [],
+                                                       "allow_package_managers": False, "allow_mcp_servers": False})
+        self.assertNotIn("initial_events", sent)
+        self.assertEqual([e["type"] for e in message["events"]], ["user.message"])
         self.assertEqual(sent["budget"]["max_list_cost"], {"amount": "60", "currency": "USD"})
         self.assertEqual(sent["metadata"], {"acc_job": JOB, "acc_repo": REPO, "acc_base": JC.base_sha,
                                             "acc_contract": JC.sha256()})
-        self.assertNotIn(KEY.encode(), b"".join(b for *_, b in self.server.log))
+        self.assertNotIn(KEY.encode(), b"".join(b for *_, b in self.server.log) + self.path.read_bytes())
         with tarfile.open(fileobj=io.BytesIO(self.server.upload)) as tar:
             self.assertEqual({m.name: (m.mode, tar.extractfile(m).read()) for m in tar},
                              {p: (int(m[-3:], 8), d) for p, (m, d) in SOURCE.items()})
@@ -255,28 +300,184 @@ class Source(World):
                 g.tree[0] = {**g.tree[0], "path": p}
             return change
 
-        def huge(g):
-            g.tree[0] = {**g.tree[0], "size": dt.MAX_SOURCE_BYTES + 1}
+        def lied(g):
+            g.tree[0] = {**g.tree[0], "size": 1}
 
         def field(g):
             del g.tree[0]["sha"]
         cases = [(moved, "SOURCE_BASE_MISMATCH"), (truncated, "SOURCE_TOO_LARGE"), (missing, "SOURCE_TREE_MISMATCH"),
                  (link, "SOURCE_SPECIAL_FILE"), (submodule, "SOURCE_SPECIAL_FILE"), (blob, "SOURCE_BLOB_MISMATCH"),
-                 (huge, "SOURCE_TOO_LARGE"), (field, "SOURCE_READ_FAILED")]
+                 (lied, "SOURCE_SIZE_MISMATCH"), (field, "SOURCE_READ_FAILED")]
         cases += [(path(p), "SOURCE_BAD_PATH") for p in ("../x", "/etc/passwd", "a/../b", ".git/config", "a//b", "a b", "a\\b")]
         for change, code in cases:
             self.github = FakeGitHub()
+            approved = manifest(self.github)
             change(self.github)
-            self.denied(code, self.adapter().prepare_source, JOB, JC)
+            self.denied(code, self.adapter(approved=approved).prepare_source, JOB, JC)
         self.assertEqual(self.server.log, [])
+
+
+class Disclosure(World):
+    def refused(self, code, files, approved=None):
+        self.github = FakeGitHub(files)
+        with self.assertRaises(AdapterDenied) as c:
+            self.adapter(approved=approved and approved(self.github)).prepare_source(JOB, JC)
+        self.assertEqual(c.exception.args, (code,))                          # a code only: no path, no content
+        self.assertEqual(self.server.log, [])                                # nothing left this process
+
+    def test_understated_sizes_cannot_pass_the_byte_limits(self):
+        big = {f"{n}.txt": ("100644", (b"x" * 99 + b"\n") * 16_000) for n in "ab"}             # 1.6 MB each
+        self.github = FakeGitHub(big)
+        for row in self.github.tree:
+            row["size"] = 1
+        self.denied("SOURCE_TOO_LARGE", self.adapter().prepare_source, JOB, JC)
+        over = {"a.txt": ("100644", (b"x" * 99 + b"\n") * 2_001)}                              # just over per file
+        self.refused("SOURCE_TOO_LARGE", over)
+        many = {f"f{i}.txt": ("100644", (b"%d\n" % i) + (b"x" * 99 + b"\n") * 1_900) for i in range(6)}
+        self.refused("SOURCE_TOO_LARGE", many)                                                  # together over 1 MB
+        self.assertEqual(self.server.log, [])
+
+    def test_secret_shaped_and_opaque_content_is_refused(self):
+        shaped = [b"sk-an" + b"t-" + b"a" * 30, b"gh" + b"p_" + b"a" * 36, b"-----BEGIN RSA PRIVATE" + b" KEY-----",
+                  b"password" + b" = hunter2hunter2"]
+        for i, value in enumerate(shaped):
+            self.refused("SECRET_IN_SOURCE", {"a.py": ("100644", b"x = 1\n" + value + b"\n")})
+        for data in (b"\x00\x01", b"\xff\xfe", b"y" * (dt.MAX_LINE + 1)):
+            self.refused("OPAQUE_SOURCE", {"a.py": ("100644", data)})
+
+    def test_sensitive_and_opaque_paths_are_refused_even_when_approved(self):
+        for path in (".env", "a/.npmrc", ".github/workflows/x.yml", "conf/secrets.json", "key.pem", "id_rsa",
+                     "api_token.txt", "dist/app.zip", "data.sqlite", "x/credentials"):
+            self.refused("SENSITIVE_PATH", {path: ("100644", b"a\n"), "ok.py": ("100644", b"a\n")})
+
+    def test_only_the_approved_files_leave(self):
+        files = {**SOURCE, "other/notes.txt": ("100644", b"not for the agent\n"), ".env": ("100644", b"A=1\n")}
+        self.github = FakeGitHub(files)
+        a = self.adapter(approved=manifest(self.github, paths=["fixture/a.py"]))
+        self.assertEqual(a.prepare_source(JOB, JC)["files"], 1)
+        with tarfile.open(fileobj=io.BytesIO(self.server.upload)) as tar:
+            self.assertEqual(tar.getnames(), ["fixture/a.py"])
+        self.assertNotIn(self.github.entries[".env"][1], "".join(self.github.paths))             # never even fetched
+
+    def test_the_manifest_must_fit_this_job_and_tree(self):
+        good = manifest(self.github)
+        for change in ({"contract_sha256": "0" * 64}, {"base_sha": "0" * 40}, {"files": {}}, {"files": None},
+                       {"files": {"../x": "0" * 40}}, {"extra": 1}):
+            with self.assertRaises(AdapterDenied):
+                self.adapter(approved={**good, **change})
+        for files in ({"fixture/a.py": "0" * 40}, {"absent.py": good["files"]["README.md"]}):
+            self.denied("MANIFEST_MISMATCH", self.adapter(approved={**good, "files": files}).prepare_source, JOB, JC)
+        self.assertEqual(self.server.log, [])
+
+
+class Receipts(World):
+    def test_start_takes_only_the_recorded_upload(self):
+        a = self.adapter()
+        src = a.prepare_source(JOB, JC)
+        self.server.log.clear()
+        bad = [None, {}, {**src, "file_id": "foreign_file"}, {**src, "archive_sha256": "0" * 64},
+               {**src, "probe_sha256": "0" * 64}, {**src, "base_sha": "0" * 40}, {**src, "files": True}, {**src, "x": 1}]
+        for source in bad:
+            self.denied("SOURCE_RECEIPT_MISMATCH", a.start, JOB, JC, source=source)
+        self.denied("SOURCE_RECEIPT_MISMATCH", self.adapter().start, JOB, JC, source=src)     # never uploaded here
+        self.assertEqual(self.server.log, [])
+
+    def test_a_restart_reuses_receipts_and_repeats_nothing(self):
+        j = self.journal()
+        src = self.adapter(journal=j).prepare_source(JOB, JC)
+        path = self.path
+        b = self.adapter(journal=dt.Journal(path))
+        self.server.log.clear()
+        self.assertEqual(b.prepare_source(JOB, JC), src)
+        self.assertEqual(self.server.log, [])
+        b.start(JOB, JC, source=src)
+        c = self.adapter(journal=dt.Journal(path))
+        self.server.log.clear()
+        self.denied("ALREADY_STARTED", c.start, JOB, JC, source=src)
+        self.assertEqual(self.server.log, [])
+        self.assertEqual(c.cumulative_cents(SID), 21)                  # the recorded session is still this job's
+
+    def test_receipts_do_not_carry_over_to_another_workspace_or_manifest(self):
+        j = self.journal()
+        src = self.adapter(journal=j).prepare_source(JOB, JC)
+        self.server.log.clear()
+        other = self.adapter(journal=j, cred=self.cred(workspace_id="wrkspc_" + "B" * 20))
+        self.denied("RECEIPT_MISMATCH", other.start, JOB, JC, source=src)
+        fewer = self.adapter(journal=j, approved=manifest(self.github, paths=["README.md"]))
+        self.denied("RECEIPT_MISMATCH", fewer.start, JOB, JC, source=src)
+        self.assertEqual(self.server.log, [])
+
+    def test_an_unknown_upload_or_create_is_never_sent_again(self):
+        for path in ("/v1/files", "/v1/environments", "/v1/agents", "/v1/sessions", f"/v1/sessions/{SID}/events"):
+            j = self.journal()
+            where, self.server.override = self.path, {("POST", path): lambda h: h.send(500, b"{}")}
+            self.server.ran, self.server.log[:] = False, []
+            a = self.adapter(journal=j)
+            if path == "/v1/files":
+                self.denied("HTTP_500", a.prepare_source, JOB, JC)
+                self.server.override = {}
+                self.denied("UNRESOLVED_SOURCE", self.adapter(journal=dt.Journal(where)).prepare_source, JOB, JC)
+            else:
+                src = a.prepare_source(JOB, JC)
+                self.denied("HTTP_500", a.start, JOB, JC, source=src)
+                self.server.override = {}
+                self.denied("ALREADY_STARTED", self.adapter(journal=dt.Journal(where)).start, JOB, JC, source=src)
+            self.assertEqual(self.server.posts(path), [path])
+
+    def test_a_missing_or_damaged_journal_stops_everything(self):
+        self.denied("JOURNAL_UNAVAILABLE", dt.Journal, self.dir / "absent.db")
+        self.assertFalse((self.dir / "absent.db").exists())
+        (self.dir / "bad.db").write_bytes(b"not a database" * 100)
+        self.denied("JOURNAL_UNAVAILABLE", dt.Journal, self.dir / "bad.db")
+        j = self.journal()
+        self.denied("JOURNAL_UNAVAILABLE", dt.Journal.initialise, self.path)     # never replaces one
+        j.put(JOB, "x", {})
+        self.denied("ALREADY_RECORDED", j.put, JOB, "x", {})
+
+
+class Confinement(World):
+    def test_an_unrecorded_session_is_never_named_in_any_request(self):
+        a = self.started()
+        fresh = self.adapter()                                                   # no receipt for any session
+        for who, sid in ((a, "sesn_other"), (fresh, SID)):
+            self.server.log.clear()
+            for fn in (who.get_session, who.list_events, who.list_files, who.cumulative_cents, who.interrupt):
+                self.denied("FOREIGN_SESSION", fn, sid)
+            self.denied("FOREIGN_SESSION", who.send_events, sid, [{"type": "user.interrupt"}])
+            self.assertIsNone(who.settled_cents(sid))
+            self.assertEqual(self.server.log, [])
+
+    def test_a_recorded_session_now_described_as_another_jobs_gets_no_events_read_or_sent(self):
+        a = self.started()
+        a.list_files(SID)
+        self.server.session["metadata"] = {**self.server.session["metadata"], "acc_job": "job-8"}
+        self.server.log.clear()
+        for fn in (a.get_session, a.list_events, a.list_files, a.cumulative_cents, a.interrupt):
+            self.denied("WRONG_SESSION", fn, SID)
+        self.denied("WRONG_SESSION", a.download_file, "file_0", 100)
+        self.assertIsNone(a.settled_cents(SID))
+        self.assertEqual({(m, p) for m, p, _, _ in self.server.log}, {("GET", f"/v1/sessions/{SID}")})
+
+    def test_only_one_interrupt_can_be_sent(self):
+        a = self.started()
+        self.server.log.clear()
+        message = {"type": "user.message", "content": [{"type": "text", "text": "more"}]}
+        stop = {"type": "user.interrupt"}
+        for events in ([message], [stop, message], [message, stop], [stop, stop], [], [{**stop, "x": 1}],
+                       [{"type": "user.custom_tool_result", "custom_tool_use_id": "t", "content": message["content"]}],
+                       [{"type": "user.tool_confirmation", "tool_use_id": "t", "result": "deny"}]):
+            self.denied("SEND_NOT_SUPPORTED", a.send_events, SID, events)
+        self.assertEqual(self.server.log, [])
+        a.interrupt(SID)
+        self.assertEqual([json.loads(b) for m, _, _, b in self.server.log if m == "POST"], [{"events": [stop]}])
 
 
 class Bounds(World):
     def raw(self, fn, path=f"/v1/sessions/{SID}", method="GET"):
         self.server.override[(method, path)] = fn
 
-    def get(self, **kw):
-        return self.adapter(**kw).get_session(SID)
+    def get(self, deadline=5):
+        return dt.Http(self.cred(), self.connect, lambda: self.now, deadline).json("GET", f"/v1/sessions/{SID}")
 
     def test_redirects_are_never_followed(self):
         for status in (301, 302, 303, 307, 308):
@@ -307,9 +508,15 @@ class Bounds(World):
         for fn, code in cases:
             self.raw(fn)
             self.denied(code, self.get)
-        self.server.override.clear()
-        self.server.workspace = "wrkspc_" + "B" * 20
-        self.denied("WRONG_WORKSPACE", self.get)
+        for echo in ([("anthropic-workspace-id", "wrkspc_" + "B" * 20)], []):     # wrong echo, then none
+            def reply(h, echo=echo):
+                h.send_response(200)
+                for k, v in echo + [("Content-Length", "2"), ("Connection", "close")]:
+                    h.send_header(k, v)
+                h.end_headers()
+                h.wfile.write(b"{}")
+            self.raw(reply)
+            self.denied("WRONG_WORKSPACE", self.get)
 
     def test_a_slow_drip_is_cut_by_the_overall_deadline(self):
         def drip(h):
@@ -377,62 +584,70 @@ class Strictness(World):
         self.denied("OVER_CREDENTIAL_CAP", self.adapter(cred=self.cred(cap_cents=59)).prepare_source, JOB, JC)
         self.denied("WRONG_JOB", self.adapter().prepare_source, "job-8", JC)
         a = self.adapter()
-        self.now = NOW + 86_400
-        self.denied("CREDENTIAL_EXPIRED", a.get_session, SID)
         self.assertEqual((self.server.log, self.github.paths), ([], []))
+        self.now = NOW + 86_400
+        self.denied("CREDENTIAL_EXPIRES_TOO_SOON", a.prepare_source, JOB, JC)
+        self.denied("CREDENTIAL_EXPIRED", a.http.request, "GET", "/v1/files")
+        self.assertEqual(self.server.log, [])
 
-    def test_an_unknown_start_outcome_is_never_repeated(self):
-        for path in ("/v1/environments", "/v1/agents", "/v1/sessions"):
-            self.server.override = {("POST", path): lambda h: h.send(500, b"{}")}
-            self.server.log.clear()
-            a = self.adapter()
-            src = a.prepare_source(JOB, JC)
-            self.denied("HTTP_500", a.start, JOB, JC, source=src)
-            self.denied("ALREADY_STARTED", a.start, JOB, JC, source=src)
-            self.assertEqual(self.server.posts(path), [path])
+    def test_a_wrong_workspace_is_found_before_anything_is_written(self):
+        self.server.workspace = "wrkspc_" + "B" * 20
+        a = self.adapter()
+        self.denied("HTTP_400", a.prepare_source, JOB, JC)
+        self.assertEqual([(m, p) for m, p, _, _ in self.server.log], [("GET", "/v1/files")])
+        self.server.workspace = WS                                    # nothing was recorded, so it may be done once
+        a.prepare_source(JOB, JC)
 
-    def test_open_network_or_extra_tools_stop_before_the_paid_call(self):
-        def reply(method, path, key, value):
+    def test_anything_not_exactly_as_asked_stops_before_the_paid_message(self):
+        def change(path, edit):
             def fn(h):
-                out = h.server.reply(method, path, "", h.server.log[-1][3])
-                if key in ("networking",):
-                    out["config"]["networking"].update(value)
-                else:
-                    out[key] = value
+                out = json.loads(json.dumps(h.server.reply("GET", path, "", b"")))
+                edit(out)
                 h.send(200, json.dumps(out).encode())
-            self.server.override = {(method, path): fn}
-        cases = [("/v1/environments", "networking", v, "ENVIRONMENT_MISMATCH") for v in
-                 ({"type": "unrestricted"}, {"allowed_hosts": ["example.com"]}, {"allow_package_managers": True},
-                  {"allow_mcp_servers": True})]
-        cases += [("/v1/agents", k, v, "AGENT_MISMATCH") for k, v in
-                  (("model", {"id": "other"}), ("tools", []), ("mcp_servers", [{"name": "x"}]), ("skills", [{}]),
-                   ("multiagent", {"type": "x"}), ("version", "1"))]
-        for path, key, value, code in cases:
-            reply("POST", path, key, value)
+            return {("GET", path): fn}
+
+        def put(*keys_value):
+            *keys, value = keys_value
+
+            def edit(out):
+                for k in keys[:-1]:
+                    out = out[k]
+                out[keys[-1]] = value
+            return edit
+        env, ag, ses = "/v1/environments/env_1", "/v1/agents/agent_1", f"/v1/sessions/{SID}"
+        net = ("config", "networking")
+        tool = {"type": "custom", "name": agent.TOOL_NAME, "description": "other", "input_schema": {}}
+        cases = [(env, put(*net, k, v), "ENVIRONMENT_MISMATCH") for k, v in
+                 (("type", "unrestricted"), ("allowed_hosts", ["example.com"]), ("allow_package_managers", True),
+                  ("allow_mcp_servers", True), ("extra", True))]
+        cases += [(env, put("config", "packages", {"pip": ["x"]}), "ENVIRONMENT_MISMATCH"),
+                  (env, put("id", "env_2"), "ENVIRONMENT_MISMATCH")]
+        cases += [(ag, put(k, v), "AGENT_MISMATCH") for k, v in
+                  (("model", {"id": "other"}), ("model", {"id": JC.developer_model, "speed": "fast"}), ("system", "x"),
+                   ("tools", []), ("mcp_servers", [{}]), ("skills", [{}]), ("multiagent", {"type": "x"}), ("id", "agent_2"),
+                   ("version", "1"))]
+        cases += [(ag, lambda o: o["tools"].__setitem__(1, tool), "AGENT_MISMATCH")]
+        cases += [(ses, put(*k), code) for k, code in (
+            (("metadata", {}), "WRONG_SESSION"), (("environment_id", "env_2"), "SESSION_MISMATCH"),
+            (("agent", "version", 2), "AGENT_MISMATCH"), (("agent", "system", "x"), "AGENT_MISMATCH"),
+            (("status", "running"), "SESSION_MISMATCH"), (("vault_ids", ["v"]), "SESSION_MISMATCH"),
+            (("budget", None), "SESSION_MISMATCH"), (("resources", []), "SESSION_MISMATCH"),
+            (("resources", 0, "file_id", "file_x"), "SESSION_MISMATCH"),
+            (("resources", 0, "mount_path", "/etc/x"), "SESSION_MISMATCH"),
+            (("usage", {"list_cost": {"amount": "3", "currency": "USD"}}), "SESSION_NOT_INERT"),
+            (("usage", {}), "USAGE_UNREADABLE"))]
+        for path, edit, code in cases:
+            self.server.override, self.server.log[:], self.server.ran = {}, [], False
             a = self.adapter()
             src = a.prepare_source(JOB, JC)
+            self.server.environment = self.server.agent = self.server.session = None
+
+            def lazy(h, path=path, edit=edit):
+                change(path, edit)[("GET", path)](h)
+            self.server.override = {("GET", path): lazy}
             self.denied(code, a.start, JOB, JC, source=src)
-        self.assertEqual(self.server.posts("/v1/sessions"), [])
-
-    def test_a_session_that_does_not_match_is_interrupted_once(self):
-        for key, value in (("metadata", {}), ("budget", {"max_list_cost": {"amount": "999", "currency": "USD"}}),
-                           ("environment_id", "env_2"), ("resources", []), ("agent", {"id": "agent_2"})):
-            def fn(h, key=key, value=value):
-                out = h.server.reply("POST", "/v1/sessions", "", h.server.log[-1][3])
-                h.send(200, json.dumps({**out, key: value}).encode())
-            self.server.override = {("POST", "/v1/sessions"): fn}
-            self.server.log.clear()
-            a = self.adapter()
-            self.denied("SESSION_MISMATCH", a.start, JOB, JC, source=a.prepare_source(JOB, JC))
-            events = [json.loads(b) for m, p, _, b in self.server.log if p.endswith("/events")]
-            self.assertEqual(events, [{"events": [{"type": "user.interrupt"}]}])
-
-    def test_another_jobs_session_is_refused(self):
-        a = self.started()
-        self.server.session["metadata"] = {**self.server.session["metadata"], "acc_job": "job-8"}
-        for fn in (a.get_session, a.list_files, a.cumulative_cents):
-            self.denied("WRONG_SESSION", fn, SID)
-        self.assertIsNone(a.settled_cents(SID))
+            self.assertEqual([p for p in self.server.posts() if p.endswith("/events")], [], (path, code))
+            self.denied("FOREIGN_SESSION", a.interrupt, SID)          # an unverified session is left alone
 
     def test_usage_that_is_not_exactly_known_is_not_zero(self):
         a = self.started()
@@ -463,6 +678,11 @@ class Strictness(World):
         self.denied("UNLISTED_FILE", a.download_file, FID, 100)          # the mounted input is not an output
         self.denied("BODY_TOO_LARGE", a.download_file, listed[0]["id"], 3)
 
+        def meta(h):
+            h.send(200, json.dumps({"id": "file_0", "size_bytes": 1, "scope": {"type": "session", "id": "sesn_2"}}).encode())
+        self.server.override = {("GET", "/v1/files/file_0"): meta}
+        self.denied("WRONG_FILE_SCOPE", a.download_file, "file_0", 100)
+
         def other(h):
             f = {"id": "file_0", "filename": "candidate.patch", "size_bytes": 1, "downloadable": True,
                  "scope": {"type": "session", "id": "sesn_2"}}
@@ -478,6 +698,7 @@ class Strictness(World):
                               ({**artifacts(), "evil.sh": b"x"}, "UNEXPECTED_ARTIFACT"),
                               ({**artifacts(), "candidate.patch": b"x" * 100_001}, "ARTIFACT_TOO_LARGE"),
                               ({**artifacts(), "candidate.patch": b"\x00"}, "BINARY_ARTIFACT")):
+            self.server.ran = False
             a = self.started()
             self.server.outputs = outputs
             self.denied(code, agent.collect_artifacts, a, JC, POL, SID)
@@ -490,7 +711,7 @@ class Strictness(World):
         self.server.override = {("GET", f"/v1/sessions/{SID}/events"): endless}
         self.server.log.clear()
         self.denied("TOO_MANY_EVENTS", a.list_events, SID)
-        self.assertEqual(len(self.server.log), dt.MAX_EVENT_PAGES)
+        self.assertEqual(len([p for _, p, _, _ in self.server.log if p.endswith("/events")]), dt.MAX_EVENT_PAGES)
 
 
 class WithRunner(World):
@@ -527,7 +748,7 @@ class WithRunner(World):
         """Characterises the runner: `prepare_source` is not behind its effect gate. Must be closed before any wiring."""
         got, s, remote = self.run_job(contextlib.nullcontext)
         self.assertEqual((got["outcome"], got["code"]), ("PAUSED", "LIVE_DISABLED"), got)
-        self.assertEqual(self.server.posts(), ["/v1/files"])
+        self.assertEqual(self.server.posts(), ["/v1/files"])      # the runner calls prepare_source ungated: fix pending
         self.assertEqual((s.spend(JOB)["by_provider"].get("anthropic", 0), remote.count("open_pr")), (0, 0))
 
 
