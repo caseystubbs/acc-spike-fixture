@@ -8,14 +8,19 @@ back and marked before `attempt()` returns, i.e. before the caller may start the
 Fail closed, with a durable sticky flag (`whalt`) and no retry, replay or automatic recovery: witness unreachable, rejected, read-back
 mismatch, chain broken, witness AHEAD of the database (rollback or a restore with the same provenance digest), unwitnessed or
 unresolved entries, a restart that finds unresolved entries, a recorded halt row, a stale lease (base fencing), an uncertain commit
-(base: the connection is discarded). Accepted witnesses are the test mock and `acc.anchor.VolumeAnchor`; any other transport needs
-its own reviewed wiring. This
+(base: the connection is discarded).
+
+Admission after a start: a test mock accepts the caller's attestation. Anything else is admitted only through
+`witness.recovery.RecoveryWitness`; `acc.anchor.VolumeAnchor` alone never admits. The chain carries, besides the entries above,
+"bind" (generation 1, commits to the database's provenance), "open" (a session begins) and "seal" (it ended with nothing
+unresolved and nothing unwitnessed). A state that does not end in "bind" or "seal" is never resumed. This
 module issues no external effect and does not touch the production effect gate."""
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 from witness import protocol as wp
+from witness import recovery
 
 from . import pgstore, store
 from .agent import AdapterDenied, _need
@@ -92,10 +97,11 @@ class _KeepOpen:
 class WitnessedPgStore(pgstore.PgStore):
     def __init__(self, connect, limits, witness, *, provenance_digest=None):
         """With `provenance_digest` the store opens an already migrated database and runs no DDL and writes no limits."""
-        if getattr(witness, "MOCK", False) is not True and getattr(witness, "ANCHOR", False) is not True:
+        if getattr(witness, "MOCK", False) is not True and getattr(witness, "ANCHOR", False) is not True \
+                and type(witness) is not recovery.RecoveryWitness:
             raise AdapterDenied("REAL_WITNESS_NOT_ENABLED")
         self._w, self._wready, self._after, self._gated, self._started, self._pending = witness, False, None, False, False, None
-        self._verify = None
+        self._verify, self._provenance = None, provenance_digest
         if provenance_digest is not None:
             raw = connect()                                          # one connection: what is verified is what writes
             try:
@@ -202,14 +208,16 @@ class WitnessedPgStore(pgstore.PgStore):
     # -- restart, halt ---------------------------------------------------------------------------------------------------
 
     def start(self, provenance_attested=False):
-        """Mandatory before any claim or attempt. Two databases that are identical cannot show that an unwitnessed stop (a cancel or
-        halt written while the witness was failing) was lost by a restore, so nothing here can prove the database is the live one.
-        Without `provenance_attested=True`, an independent statement by the operator process that this database was not restored or
-        has been verified against recovery evidence, the store stays NOT started and denies everything (PROVENANCE_UNATTESTED).
-        The attestation is a prerequisite this code only requires; it cannot verify it. Verifies the database against the witness; every unresolved entry becomes
-        AMBIGUOUS and the store halts (a restart never resumes or replays); a recorded halt is re-derived."""
-        if provenance_attested is not True:
-            return "PROVENANCE_UNATTESTED"                      # not started, nothing written: the caller may start again with evidence
+        """Mandatory before any claim or attempt. Returns None when admitted, else the code that denies.
+
+        With a `RecoveryWitness` the argument is ignored and the store proves it itself (`_recover`). With any other witness that
+        is not a test mock nothing is ever admitted: a local anchor and a pinned digest are restorable together with the database.
+        With a test mock, `provenance_attested=True` stands in for that proof; every unresolved entry becomes AMBIGUOUS and the
+        store halts (a restart never resumes or replays); a recorded halt is re-derived."""
+        if type(self._w) is recovery.RecoveryWitness:
+            return self._recover()
+        if provenance_attested is not True or getattr(self._w, "MOCK", False) is not True:
+            return "PROVENANCE_UNATTESTED"                      # not started, nothing written
         with pgstore.PgStore._tx(self) as db:
             rows = self._rows(db)
             try:
@@ -231,6 +239,73 @@ class WitnessedPgStore(pgstore.PgStore):
                 db.execute("insert into whalt values(1, %s) on conflict do nothing" % ("'" + halt + "'",))
         self._started = True
         return halt
+
+    def _recover(self):
+        """Current independent proof, or nothing. The checks write only a proven mismatch; the proof itself is the "open" entry,
+        which the independent witness accepts only on its live head, read back before the store is started."""
+        try:
+            self._w.attest()
+        except wp.WitnessUnavailable:
+            return "WITNESS_NOT_ATTESTED"
+        with pgstore.PgStore._tx(self) as db:                   # one writer lock: checks and the pending "open" entry
+            rows = self._rows(db)
+            flag = db.execute("select code from whalt").fetchone()
+            if flag:
+                return flag["code"]
+            try:
+                code = wp.check_consistency(rows, self._w.independent())
+            except wp.WitnessUnavailable:
+                return "WITNESS_UNAVAILABLE"                    # not evidence of anything: denied now, may be read later
+            if code is None:
+                try:
+                    self._w.read_all()
+                except wp.WitnessUnavailable:
+                    return "ANCHOR_DISAGREES"                   # the local copy is behind, ahead, damaged or missing
+            bound = rows and rows[0][1] == "bind" and rows[0][3] == f"bind:{self._provenance}"
+            if code is None and not bound:
+                return "WITNESS_NOT_BOUND"
+            if code is None and any(r[1] == "halt" for r in rows):
+                code = "DURABLE_HALT_RECORDED"
+            if rows and rows[-1][1] not in ("bind", "seal") and code in (None, "BUSY"):
+                return "UNSEALED_SESSION"                       # nothing written: a session that is still alive is not disturbed
+            if code is None and any(r[7] != "DONE" for r in rows):
+                code = "UNRESOLVED_AT_RESTART"
+            if code:
+                db.execute("insert into whalt values(1, %s) on conflict do nothing" % ("'" + code + "'",))
+                return code
+            self._pend(db, "open", "-", f"open:{len(rows)}", 0, "-")
+        try:
+            self._guarded(self._witness_it, self._pending, "DONE")
+        except AdapterDenied as d:
+            return d.code
+        self._started = True
+        return None
+
+    def bind(self):
+        """Once, for an unused database and an empty independent chain: generation 1 commits the chain to this database."""
+        _need(type(self._w) is recovery.RecoveryWitness and self._provenance, "REAL_WITNESS_NOT_ENABLED")
+        with pgstore.PgStore._tx(self) as db:
+            used = any(db.execute(f"select 1 from {t} limit 1").fetchone() for t in ("wlog", "whalt", "jobs", "cancels"))
+            _need(not used, "DATABASE_NOT_UNUSED")
+            try:
+                self._w.attest()
+                empty = self._w.read_all() == []
+            except wp.WitnessUnavailable:
+                raise AdapterDenied("WITNESS_UNAVAILABLE") from None
+            _need(empty, "WITNESS_NOT_EMPTY")
+            self._pend(db, "bind", "-", f"bind:{self._provenance}", 0, "-")
+        self._guarded(self._witness_it, self._pending, "DONE")
+
+    def seal(self):
+        """Clean end of a session, so that the next start may be admitted. Refused if anything is halted, inconsistent or
+        unresolved, which includes a stop that could not be witnessed."""
+        _need(type(self._w) is recovery.RecoveryWitness, "REAL_WITNESS_NOT_ENABLED")
+        with self._gating():
+            with self._tx() as db:
+                _need(db.execute("select 1 from wlog where state <> 'DONE' limit 1").fetchone() is None, "UNRESOLVED_AT_SEAL")
+                self._pend(db, "seal", "-", f"seal:{len(self._rows(db))}", 0, "-")
+        self._started = False
+        self._guarded(self._witness_it, self._pending, "DONE")
 
     def halt(self, code, job="-"):
         """Operator or supervisor halt: the sticky flag and a halt row commit together, then the row is witnessed (no retry), so a

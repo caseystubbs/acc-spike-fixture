@@ -2,17 +2,27 @@
 `serve` polls GitHub read-only and dispatches queued jobs. Prints fixed codes and job ids only, never a URL or a secret."""
 import os
 import re
+import signal
 import sys
+import threading
 import time
 
 from acc import anchor, dispatch, pgstore, pgwitness, runner, store
 from acc.agent import AdapterDenied
 from acc.policy import load_policy
 from integration import config, http
+from witness import recovery
 
 ROLE, SCHEMA = "acc_runtime", "coord"
 LIMITS = store.Limits(300, 400, 20, (("anthropic", 300), ("openai", 100)))          # cents; nothing can be spent while gated
 INTERVAL_SECONDS = 60
+# the only independent witness this process accepts: the protected branch, its genesis and its single writer App
+PIN = recovery.Pin(config.REPO, "refs/heads/acc-state", "0c943003ed8711a9c5f53a0b1af365a21743722a", 6302535)
+
+
+def independent_witness(env):
+    """No reviewed production adapter exists: this process holds no identity that can write the witness. So: none."""
+    return None
 
 
 class Clock:
@@ -52,10 +62,13 @@ def init(migration_url, runtime_password, anchor_path, connect=None):
     return digest
 
 
-def open_store(connect, anchor_path, digest):
-    s = pgwitness.WitnessedPgStore(connect, LIMITS, anchor.VolumeAnchor(anchor_path, digest), provenance_digest=digest)
-    halt = s.start(provenance_attested=True)                      # the pinned digest and the anchor are the attestation
-    return s, halt
+def open_store(connect, anchor_path, digest, external=None):
+    """Without an independent witness the store opens but admits nothing: the anchor and digest restore with the database."""
+    witness = anchor.VolumeAnchor(anchor_path, digest)
+    if external is not None:
+        witness = recovery.RecoveryWitness(external, PIN, witness)
+    s = pgwitness.WitnessedPgStore(connect, LIMITS, witness, provenance_digest=digest)
+    return s, s.start()
 
 
 def build_runner(s, pol):
@@ -76,14 +89,10 @@ def cycle(r, read, pol, issues):
         print(f"acc-coordinator: {job_id} {outcome} {code}", flush=True)
 
 
-def serve(env):
-    pol = load_policy()
-    issues = issue_list(env["ACC_DISPATCH_ISSUES"])                # checked before anything is opened
-    s, halt = open_store(_connector(env["ACC_DATABASE_URL"]), env["ACC_ANCHOR_PATH"], env["ACC_PROVENANCE_SHA256"])
-    print(f"acc-coordinator: started halt={halt or 'none'} effects=denied issues={",".join(map(str, issues))}", flush=True)
-    read = http.GitHubRead(http.HttpGetTransport(env["ACC_READONLY_TOKEN"]))
+def run(s, read, pol, issues, stop):
+    """Poll until asked to stop, then seal the session so that the next start can be admitted."""
     r = build_runner(s, pol)
-    while True:
+    while not stop.is_set():
         try:
             cycle(r, read, pol, issues)
         except http.TransportError as e:
@@ -91,8 +100,33 @@ def serve(env):
         except AdapterDenied as e:
             print(f"acc-coordinator: denied {e.code}", flush=True)
             if e.code in (pgstore.LOST, "COMMIT_UNCERTAIN"):
-                return 1                                          # restart: the next start reconciles against the anchor
-        time.sleep(INTERVAL_SECONDS)
+                return 1                                          # unsealed: stays stopped until independently recovered
+        stop.wait(INTERVAL_SECONDS)
+    try:
+        s.seal()
+    except AdapterDenied as e:
+        print(f"acc-coordinator: not sealed {e.code}", flush=True)
+        return 1
+    print("acc-coordinator: sealed", flush=True)
+    return 0
+
+
+def serve(env):
+    pol = load_policy()
+    issues = issue_list(env["ACC_DISPATCH_ISSUES"])                # checked before anything is opened
+    database, anchor_path, digest, token = (env[k] for k in ("ACC_DATABASE_URL", "ACC_ANCHOR_PATH",
+                                                             "ACC_PROVENANCE_SHA256", "ACC_READONLY_TOKEN"))
+    external = independent_witness(env)
+    if external is None:
+        print("acc-coordinator: denied RECOVERY_WITNESS_NOT_CONFIGURED")
+        return 1
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    s, halt = open_store(_connector(database), anchor_path, digest, external)
+    print(f"acc-coordinator: started halt={halt or 'none'} effects=denied issues={",".join(map(str, issues))}", flush=True)
+    if halt:
+        return 1
+    return run(s, http.GitHubRead(http.HttpGetTransport(token)), pol, issues, stop)
 
 
 def main(argv, env):

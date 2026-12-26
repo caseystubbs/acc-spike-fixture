@@ -9,9 +9,10 @@ from acc import anchor, contract, dispatch, events, intake, pgstore, pgwitness
 from acc.agent import AdapterDenied
 from deploy import coordinator
 from integration import config, http
-from tests import helpers
+from tests import chain_mock, helpers
 from tests import pg_local as pl
 from witness import protocol as wp
+from witness import recovery
 
 REPO, POL = helpers.REPO, helpers.POL
 REAL = os.environ.get("ACC_PG_DRIVER") == "psycopg"
@@ -104,14 +105,15 @@ class Anchor(unittest.TestCase):
 
 
 @unittest.skipUnless(REAL and pl.shared(), "UNRUN: needs ACC_PG_DRIVER=psycopg and a local PostgreSQL")
-class Coordinator(unittest.TestCase):
+class Harness(unittest.TestCase):
+    """A disposable database bound to a mock independent witness, plus the real local anchor."""
     N = 0
 
     def setUp(self):
         import psycopg
         self.pg, self.sock = psycopg, pl.shared()
-        Coordinator.N += 1
-        self.db = "coord%d_%d" % (os.getpid(), Coordinator.N)
+        Harness.N += 1
+        self.db = "coord%s_%d" % (os.urandom(6).hex(), Harness.N)
         self.sql("drop role if exists acc_runtime", db="postgres")
         self.sql("create database " + self.db, db="postgres")
         self.addCleanup(self.sql, "drop database if exists %s with (force)" % self.db, db="postgres")
@@ -120,6 +122,21 @@ class Coordinator(unittest.TestCase):
         self.anchor = os.path.join(d, "anchor")
         self.digest = coordinator.init(None, "not-a-real-password", self.anchor, connect=self.connect("postgres"))
         self.read = Read([issue(5)], {5: [assigned(5, the_job())]})
+        self.chain = chain_mock.Chain(coordinator.PIN)
+        first = self.store(self.connect("acc_runtime"))
+        first.bind()
+        first.close()
+
+    def store(self, connect):
+        w = recovery.RecoveryWitness(self.chain, coordinator.PIN, anchor.VolumeAnchor(self.anchor, self.digest))
+        s = pgwitness.WitnessedPgStore(connect, coordinator.LIMITS, w, provenance_digest=self.digest)
+        self.addCleanup(s.close)
+        return s
+
+    def stop(self, s):
+        """A clean process exit."""
+        s.seal()
+        s.close()
 
     def connect(self, user, db=None):
         return lambda: self.pg.connect(host=self.sock, user=user, dbname=db or self.db, autocommit=True)
@@ -130,7 +147,7 @@ class Coordinator(unittest.TestCase):
             return cur.fetchall() if cur.description else []
 
     def open(self):
-        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest)
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain)
         self.addCleanup(s.close)
         return s, halt
 
@@ -139,15 +156,19 @@ class Coordinator(unittest.TestCase):
         r = coordinator.build_runner(s, POL)
         return s, halt, dispatch.dispatch(r, dispatch.queued(read or self.read, POL, REPO, issues))
 
+
+class Coordinator(Harness):
     def test_a_queued_job_runs_to_the_denied_effect_once_and_survives_restarts(self):
         s, halt, out = self.dispatch()
         self.assertEqual((halt, out), (None, [("job-5", "PAUSED", "LIVE_DISABLED")]))
         self.assertEqual(s.spend(), {"total_cents": 0, "by_provider": {"anthropic": 0}})
         self.assertIsNone(s.job("job-5")["halt"])
         for _ in range(2):                                                                   # a restart neither halts nor repeats
-            _, halt, out = self.dispatch()
+            self.stop(s)
+            s, halt, out = self.dispatch()
             self.assertEqual((halt, out), (None, []))
         both = Read([issue(5), issue(6)], {5: self.read.comments[5], 6: [assigned(6, the_job())]})
+        self.stop(s)
         _, _, out = self.dispatch(both)                                                      # the next job is not blocked
         self.assertEqual(out, [("job-6", "PAUSED", "LIVE_DISABLED")])
 
@@ -170,12 +191,12 @@ class Coordinator(unittest.TestCase):
         _, _, out = self.dispatch(Read([issue(5)], {5: bot}))
         self.assertEqual(out, [("job-5", "PAUSED", "LIVE_DISABLED")])
 
-    def test_a_job_interrupted_after_its_claim_resumes_when_the_lease_runs_out(self):
+    def test_a_job_left_after_its_claim_resumes_after_a_clean_stop(self):
         job = the_job()
         s, _ = self.open()
         s.claim("job-5", intake.idem_key(REPO, 5, job.sha256()), "coordinator", coordinator.Clock().now() - 600,
                 contract_sha256=job.sha256(), timeout_seconds=2700, budget_cents=150)
-        s.close()
+        self.stop(s)
         _, halt, out = self.dispatch()
         self.assertEqual((halt, out), (None, [("job-5", "PAUSED", "LIVE_DISABLED")]))
 
@@ -187,8 +208,8 @@ class Coordinator(unittest.TestCase):
         s.attempt(lease, now, "develop", "1", provider="anthropic", cents=60)
         s.close()
         s, halt, out = self.dispatch()
-        self.assertEqual(halt, "UNRESOLVED_AT_RESTART")
-        self.assertEqual(out, [("job-5", "DENIED", "UNRESOLVED_AT_RESTART")])
+        self.assertEqual(halt, "UNSEALED_SESSION")
+        self.assertEqual(out, [("job-5", "DENIED", "NOT_STARTED")])
         self.assertEqual(s.spend()["total_cents"], 60)                                       # never released
 
     def test_only_the_listed_issue_is_dispatched_and_other_queued_work_stays_untouched(self):
@@ -205,20 +226,20 @@ class Coordinator(unittest.TestCase):
         self.sql("create database %s_snap template %s" % (self.db, self.db), db="postgres")
         self.addCleanup(self.sql, "drop database if exists %s_snap with (force)" % self.db, db="postgres")
         s, _, _ = self.dispatch()
-        s.close()
+        self.stop(s)
         self.sql("drop database %s with (force)" % self.db, db="postgres")
         self.sql("create database %s template %s_snap" % (self.db, self.db), db="postgres")
         s, halt, out = self.dispatch()
         self.assertEqual(halt, "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
-        self.assertEqual(out, [("job-5", "DENIED", "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")])
+        self.assertEqual(out, [("job-5", "DENIED", "NOT_STARTED")])
         self.assertIsNone(s.job("job-5"))
 
     def test_a_lost_anchor_fails_closed_and_is_not_recreated(self):
         s, _, _ = self.dispatch()
-        s.close()
+        self.stop(s)
         os.unlink(self.anchor)
         s, halt = self.open()
-        self.assertEqual(halt, "WITNESS_UNAVAILABLE")
+        self.assertEqual(halt, "ANCHOR_DISAGREES")
         self.assertFalse(os.path.exists(self.anchor))
         with self.assertRaises(AdapterDenied):
             coordinator.init(None, "x", self.anchor, connect=self.connect("postgres"))        # schema and role already exist
@@ -248,7 +269,7 @@ class Coordinator(unittest.TestCase):
         def switching():
             made.append(1)
             return self.connect("acc_runtime", self.db if len(made) == 1 else other)()
-        s, halt = coordinator.open_store(switching, self.anchor, self.digest)
+        s, halt = coordinator.open_store(switching, self.anchor, self.digest, self.chain)
         self.addCleanup(s.close)
         self.assertEqual((len(made), halt), (1, None))
         with self.assertRaises(AdapterDenied) as cm:
