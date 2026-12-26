@@ -39,15 +39,17 @@ def _pages(read, path):
     raise AdapterDenied("TOO_MANY_PAGES")
 
 
-def queued(read, pol, repo):
-    """[(job_id, JobContract, idem_key)] for every verifiably assigned job, lowest issue first."""
+def queued(read, pol, repo, issues):
+    """[(job_id, JobContract, idem_key)] for the verifiably assigned jobs among `issues`, in that order. Nothing else is read."""
     found = []
-    for issue in _pages(read, f"/repos/{repo}/issues?state=open&sort=created&direction=asc&"):
+    for number in issues:
+        issue = read.json(f"/repos/{repo}/issues/{number}")
+        if type(issue) is not dict or issue.get("number") != number or issue.get("state") != "open":
+            continue
         user = issue.get("user") or {}
         block = contract.extract_block(issue.get("body"))
         if "pull_request" in issue or block is None or user.get("login") != pol.authorized_owner or user.get("type") != "User":
             continue
-        number = issue.get("number")
         job_id = f"job-{number}"
         assigned = [e for e in events.extract_events(_pages(read, f"/repos/{repo}/issues/{number}/comments?"))
                     if e["type"] == "ASSIGNED" and e["job_id"] == job_id]

@@ -25,7 +25,7 @@ def assigned(number, job, key=None, login=events.BOT_LOGIN):
 
 
 def issue(number, **over):
-    return {"number": number, "body": helpers.issue_body(), "user": {"login": "caseystubbs", "type": "User"}, **over}
+    return {"number": number, "state": "open", "body": helpers.issue_body(), "user": {"login": "caseystubbs", "type": "User"}, **over}
 
 
 class Read:
@@ -33,9 +33,10 @@ class Read:
         self.issues, self.comments = issues, comments
 
     def json(self, path):
+        number = int(path.split("/issues/")[1].split("/")[0].split("?")[0])
         if "/comments?" in path:
-            return self.comments.get(int(path.split("/issues/")[1].split("/")[0]), [])
-        return self.issues
+            return self.comments.get(number, [])
+        return next((i for i in self.issues if i["number"] == number), None)
 
 
 def the_job():
@@ -51,9 +52,13 @@ class Queue(unittest.TestCase):
                      issue(10)],
                     {5: [assigned(5, job)], 6: [assigned(6, job)], 7: [assigned(7, job, login="someone")],
                      8: [assigned(8, job, key="0" * 64)], 9: [assigned(9, job)], 10: [assigned(5, job)]})
-        self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, REPO)], ["job-5"])
+        everything = (5, 6, 7, 8, 9, 10, 11)
+        self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, REPO, everything)], ["job-5"])
+        self.assertEqual(dispatch.queued(read, POL, REPO, (6, 7)), [])
         changed = Read([issue(5, body=helpers.issue_body().replace("pure helper", "other helper"))], {5: [assigned(5, job)]})
-        self.assertEqual(dispatch.queued(changed, POL, REPO), [])
+        self.assertEqual(dispatch.queued(changed, POL, REPO, (5,)), [])
+        closed = Read([issue(5, state="closed")], {5: [assigned(5, job)]})
+        self.assertEqual(dispatch.queued(closed, POL, REPO, (5,)), [])
 
 
 class Transport(unittest.TestCase):
@@ -63,12 +68,12 @@ class Transport(unittest.TestCase):
 
         def opener(req, timeout):
             seen.append((req.get_method(), req.full_url))
-            body = [assigned(5, job)] if "/comments?" in req.full_url else [issue(5)]
+            body = [assigned(5, job)] if "/comments?" in req.full_url else issue(5)
             r = io.BytesIO(json.dumps(body).encode())
             r.status = 200
             return r
         read = http.GitHubRead(http.HttpGetTransport("t", opener))
-        self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, config.REPO)], ["job-5"])
+        self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, config.REPO, (5,))], ["job-5"])
         self.assertEqual([m for m, _ in seen], ["GET", "GET"])
 
 
@@ -129,10 +134,10 @@ class Coordinator(unittest.TestCase):
         self.addCleanup(s.close)
         return s, halt
 
-    def dispatch(self, read=None):
+    def dispatch(self, read=None, issues=(5, 6)):
         s, halt = self.open()
         r = coordinator.build_runner(s, POL)
-        return s, halt, dispatch.dispatch(r, dispatch.queued(read or self.read, POL, REPO))
+        return s, halt, dispatch.dispatch(r, dispatch.queued(read or self.read, POL, REPO, issues))
 
     def test_a_queued_job_runs_to_the_denied_effect_once_and_survives_restarts(self):
         s, halt, out = self.dispatch()
@@ -185,6 +190,16 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(halt, "UNRESOLVED_AT_RESTART")
         self.assertEqual(out, [("job-5", "DENIED", "UNRESOLVED_AT_RESTART")])
         self.assertEqual(s.spend()["total_cents"], 60)                                       # never released
+
+    def test_only_the_listed_issue_is_dispatched_and_other_queued_work_stays_untouched(self):
+        both = Read([issue(5), issue(6)], {5: self.read.comments[5], 6: [assigned(6, the_job())]})
+        s, _, out = self.dispatch(both, issues=(6,))
+        self.assertEqual(out, [("job-6", "PAUSED", "LIVE_DISABLED")])
+        self.assertIsNone(s.job("job-5"))
+        for bad in ("", "*", "0", "5,", "5 6", "all"):
+            with self.assertRaises(AdapterDenied):
+                coordinator.issue_list(bad)
+        self.assertEqual(coordinator.issue_list("6,5,6"), (5, 6))
 
     def test_a_restored_database_halts_and_admits_nothing(self):
         self.sql("create database %s_snap template %s" % (self.db, self.db), db="postgres")
@@ -244,7 +259,7 @@ class Coordinator(unittest.TestCase):
         import contextlib, io
         out = io.StringIO()
         env = {"ACC_DATABASE_URL": "postgresql://u:hunter2@127.0.0.1:1/x", "ACC_ANCHOR_PATH": self.anchor,
-               "ACC_PROVENANCE_SHA256": self.digest, "ACC_READONLY_TOKEN": "t"}
+               "ACC_PROVENANCE_SHA256": self.digest, "ACC_READONLY_TOKEN": "t", "ACC_DISPATCH_ISSUES": "5"}
         with contextlib.redirect_stdout(out):
             self.assertEqual(coordinator.main(["c", "serve"], env), 1)
             self.assertEqual(coordinator.main(["c", "serve"], {}), 2)
