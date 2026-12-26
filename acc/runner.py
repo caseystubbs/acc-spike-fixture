@@ -28,6 +28,7 @@ _STATE = {"DONE": "COMPLETED", "FAILED": "FAILED", "CANCELLED": "CANCELLED", "NE
 _STOPS = {"JOB_CANCELLED": "CANCELLED", "JOB_EXPIRED": "EXPIRED", "BUDGET_EXHAUSTED": "PAUSED", "UNKNOWN_COST": "PAUSED",
           "BAD_COST": "PAUSED", "COST_UNKNOWN": "PAUSED", "COST_OVER_RESERVE": "PAUSED",
           "COST_UNCERTAIN": "PAUSED", "AMBIGUOUS_ATTEMPT": "NEEDS_HUMAN"}
+_BROKEN = frozenset({"ADMISSION_NOT_CURRENT", "ADMISSION_NOT_WITNESSED", "SOURCE_RECEIPT_MISMATCH"})   # records disagree
 _LOST = frozenset({"LEASE_LOST", "LEASE_EXPIRED", "JOB_FINISHED", "CLOCK_REGRESSED", "BAD_CLOCK"})
 
 
@@ -44,21 +45,27 @@ class _Stopped(activation.EffectDenied):
 
 
 class _Fenced:
-    """The developer port behind the gate: the effects listed here run only if the runner's checks pass immediately before."""
+    """The developer port behind the gate: the effects listed here run only if the runner admits them immediately before, and
+    only while one runs does `may_send` admit its individual changes."""
 
-    def __init__(self, inner, moment):
-        self._inner, self._moment = inner, moment
+    def __init__(self, inner, runner):
+        self._inner, self._runner = inner, runner
 
     def __getattr__(self, name):
         attr = getattr(self._inner, name)                  # an absent optional operation stays absent
         if name not in ("prepare_source", "start"):
             return attr
+        phase, run = ("upload" if name == "prepare_source" else "start"), self._runner
 
         def send(*a, **k):
-            code = self._moment()
-            if code is not None:
-                raise _Stopped(code)
-            return attr(*a, **k)
+            run._sending = (phase, k.get("source"))
+            try:
+                code = run._moment(*run._sending)
+                if code is not None:
+                    raise _Stopped(code)
+                return attr(*a, **k)
+            finally:
+                run._sending = None
         return send
 
 
@@ -95,8 +102,8 @@ class Runner:
         fx = activation.new_gate()              # production: every effect is denied; see integration.activation
         self.effects = fx
         # every provider, write, check and comment effect goes through the one gate; reads and pure logic do not
-        self._lease = None
-        self.dev = fx.wrap(_Fenced(dev, self._moment), ("prepare_source", "start", "revise"), "provider_developer")
+        self._lease, self._job, self._sending = None, None, None
+        self.dev = fx.wrap(_Fenced(dev, self), ("prepare_source", "start", "revise"), "provider_developer")
         self.sandbox = fx.wrap(sandbox, ("evaluate",), "provider_sandbox")
         self.reviewer = fx.wrap_callable(reviewer, "provider_reviewer")
         self.poster = fx.wrap(poster, ("post",), "comment_post")
@@ -133,37 +140,41 @@ class Runner:
         self.store.cancel(job_id)
 
     def may_send(self):
-        """For a developer adapter that makes several provider changes in one operation: None only if the effect gate and every
-        check of `_moment` allow one now, otherwise a fixed code. It is asked again before each change."""
+        """For a developer adapter that makes several provider changes in one operation: None only if the effect gate and
+        `_moment` admit one now, otherwise a fixed code. Ask it immediately before the bytes of each change are written."""
+        if self._sending is None:
+            return "NOT_ADMITTED"
         try:
-            return self.effects.call("provider_developer", self._moment)
+            return self.effects.call("provider_developer", self._moment, *self._sending)
         except activation.EffectDenied as x:
             return x.code
 
-    def _moment(self):
-        """Read the durable state now: the lease and its fence, the job, the halt, cancellation and deadline, and that this
-        process holds the open reservation for the paid turn. Anything unreadable raises, which denies."""
+    def _moment(self, phase, source):
+        """One durable admission (`Store.admit`) for this phase: the upload needs its own open record, the paid start needs the
+        exact recorded receipt, and both need the open paid reservations. Anything unreadable raises, which denies."""
         lease = self._lease
         if lease is None:
             return "NOT_CLAIMED"
-        code = self.store.check(lease, self.clock.now())
-        if code is not None:
-            return code
-        verify = getattr(self.store, "verify_admissible", None)     # the witnessed store: durable halt and witness agreement
-        if verify is not None:
-            try:
-                verify()
-            except AdapterDenied as d:
-                return d.code
-        a = self.store.get_attempt(lease.job_id, "develop", "1")
-        if a is None or a["state"] != "STARTED" or a["epoch"] != lease.epoch:
-            return "NOT_RESERVED"
+        open_, done = [("develop", "1")], []
+        if getattr(self.dev, "cumulative_cents", None) is not None:
+            open_.append(("settle", "0"))
+        try:
+            if phase == "upload":
+                open_.append(("source", "1"))
+            elif getattr(self.dev, "prepare_source", None) is not None:
+                _need(source is not None, "SOURCE_RECEIPT_MISMATCH")
+                review.source_digest(source)
+                _need(source["base_sha"] == self._job.base_sha, "SOURCE_RECEIPT_MISMATCH")
+                done.append(("source", "1", source))
+            self.store.admit(lease, self.clock, open_, done)
+        except AdapterDenied as d:
+            return d.code
         return None
 
     # -- the loop ------------------------------------------------------------------------------------------------------
 
     def _drive(self, lease, job, job_id):
-        self._lease = lease
+        self._lease, self._job = lease, job
         self.ledger.bind(lease, self.clock)  # every ledger change from here on is fenced by this lease and the trusted clock
         try:
             for _ in range(MAX_STEPS):
@@ -276,7 +287,8 @@ class Runner:
             review.source_digest(src)
             _need(src["base_sha"] == job.base_sha, "SOURCE_BASE_MISMATCH")
         except activation.EffectDenied as x:                     # refused before it was invoked
-            self.store.finish_attempt(lease, self.clock.now(), "source", "1", result={"not_started": True}, actual_cents=0)
+            if x.code not in _BROKEN and self._still_open(job_id, "source") and self._still_open(job_id, "develop"):
+                self.store.finish_attempt(lease, self.clock.now(), "source", "1", result={"not_started": True}, actual_cents=0)
             return self._not_issued(lease, held, x)
         except Exception:  # noqa: BLE001  it may or may not have been uploaded
             self.store.mark_ambiguous(lease, self.clock.now(), "source", "1")
@@ -291,7 +303,17 @@ class Runner:
         if held:
             self._release_settle(lease, "0")
 
+    def _still_open(self, job_id, kind):
+        a = self.store.get_attempt(job_id, kind, "1")
+        return a is not None and a["state"] == "STARTED"
+
     def _not_issued(self, lease, held, x):
+        if x.code in _BROKEN or not self._still_open(lease.job_id, "develop"):
+            # the records are not what this process wrote: close nothing, free nothing
+            for kind, key in (("source", "1"), ("develop", "1"), ("settle", "0")):
+                if self.store.get_attempt(lease.job_id, kind, key) is not None:
+                    self.store.mark_ambiguous(lease, self.clock.now(), kind, key)      # touches open records only
+            return ("NEEDS_HUMAN", x.code)
         self._close_unsent(lease, held)
         if isinstance(x, _Stopped):
             raise AdapterDenied(x.code)                          # cancelled, expired, fenced out: end as that stop does

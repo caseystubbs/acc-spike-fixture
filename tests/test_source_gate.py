@@ -5,6 +5,7 @@ import contextlib
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -92,6 +93,46 @@ class Cases:
     def quiet(self, r, uploads=0):
         self.assertEqual((r.dev.uploads, r.dev.starts), (uploads, 0))
 
+    def settling(self):
+        r = self.rig_fresh()
+        r.dev.__class__ = SettlingUploader
+        return r
+
+    def open_states(self, r):
+        rows = r.store._db.execute("select kind, state from attempts where job_id=?", (tr.JOB,)).fetchall()
+        return {x["kind"]: x["state"] for x in rows}
+
+    def test_every_record_must_be_exactly_open_before_the_upload(self):
+        for name, change in BEFORE_UPLOAD.items():
+            r = self.settling()
+            r.gate.meanwhile = lambda: change(r)
+            out = r.start()
+            self.assertEqual(out["outcome"], "NEEDS_HUMAN", (name, out))
+            self.assertIn(out["code"], ("ADMISSION_NOT_CURRENT", "ADMISSION_NOT_WITNESSED", "AMBIGUOUS_ATTEMPT"), name)
+            self.quiet(r)
+            self.assertNotIn("STARTED", self.open_states(r).values(), name)
+
+    def test_the_paid_start_needs_the_exact_recorded_receipt(self):
+        for name, change in BEFORE_START.items():
+            r = self.settling()
+            r.dev.during_upload = lambda: setattr(r.gate, "meanwhile", lambda: change(r))
+            out = r.start()
+            self.assertEqual(out["outcome"], "NEEDS_HUMAN", (name, out))
+            self.quiet(r, uploads=1)
+            develop = r.store.get_attempt(tr.JOB, "develop", "1")
+            self.assertEqual(develop["counted"], 60, name)                 # nothing is freed when the records disagree
+            r.restart()
+            self.quiet(r, uploads=1)
+
+    def test_a_receipt_other_than_the_recorded_one_is_not_sent(self):
+        r = self.rig()
+        other = receipt(tr.JC, 2)
+        real = r.runner._moment
+        r.runner._moment = lambda phase, source: real(phase, other if phase == "start" else source)
+        out = r.start()
+        self.assertEqual((out["outcome"], out["code"]), ("NEEDS_HUMAN", "SOURCE_RECEIPT_MISMATCH"), out)
+        self.quiet(r, uploads=1)
+
     def test_the_upload_happens_once_with_the_paid_turn_already_reserved(self):
         r = self.rig()
         seen = []
@@ -158,9 +199,7 @@ class Cases:
         r = self.rig()
 
         def break_check():
-            real = r.store.check
-            r.store.check = mock.Mock(side_effect=[OSError("store gone")])
-            self.addCleanup(setattr, r.store, "check", real)
+            r.store.admit = mock.Mock(side_effect=OSError("store gone"))
         r.gate.meanwhile = break_check
         r.start()
         self.quiet(r)
@@ -240,6 +279,36 @@ class Cases:
         self.assertEqual((r.dev.uploads, r.dev.starts), (1, self.after_second_process[1]))
 
 
+class SettlingUploader(Uploader):
+    def cumulative_cents(self, sid):
+        return 20
+
+
+def source_row(sql):
+    return lambda r: r.store._db.execute(sql)
+
+
+BEFORE_UPLOAD = {
+    "upload record settled": lambda r: r.store.finish_attempt(r.runner._lease, r.clock.t, "source", "1", result={},
+                                                             actual_cents=0),
+    "upload record ambiguous": lambda r: r.store.mark_ambiguous(r.runner._lease, r.clock.t, "source", "1"),
+    "upload record missing": source_row("delete from attempts where kind='source'"),
+    "upload record of another epoch": source_row("update attempts set epoch=9 where kind='source'"),
+    "paid record ambiguous": lambda r: r.store.mark_ambiguous(r.runner._lease, r.clock.t, "develop", "1"),
+    "settle record missing": source_row("delete from attempts where kind='settle'"),
+    "settle record settled": lambda r: r.store.finish_attempt(r.runner._lease, r.clock.t, "settle", "0", result={},
+                                                             actual_cents=0),
+}
+BEFORE_START = {
+    "upload record ambiguous": source_row("update attempts set state='AMBIGUOUS' where kind='source'"),
+    "upload record missing": source_row("delete from attempts where kind='source'"),
+    "recorded receipt differs": source_row("update attempts set result='{}' where kind='source'"),
+    "checkpoint receipt differs": source_row("update jobs set data='{}'"),
+    "settle record missing": source_row("delete from attempts where kind='settle'"),
+    "paid record of another epoch": source_row("update attempts set epoch=9 where kind='develop'"),
+}
+
+
 class Sqlite(Cases, unittest.TestCase):
     also_stops, after_ambiguous, after_second_process = (), "JOB_FINISHED", ("DONE", 1)
 
@@ -317,6 +386,95 @@ class Witnessed(Postgres):
         return pgwitness.WitnessedLedger(s)
 
     second_process_is_told = ("UNRESOLVED_AT_RESTART",) * 3
+
+    def hold_the_lock(self, meanwhile):
+        """Another writer holds the coordinator's lock, changes something and commits while the admission waits for it."""
+        held = threading.Event()
+
+        def writer():
+            c = self.connect()
+            try:
+                c.run("begin;", expect_rows=False)
+                c.run(f"select pg_advisory_xact_lock({pgstore.LOCK_KEY});")
+                held.set()
+                time.sleep(0.4)
+                meanwhile(c)
+                c.run("commit;", expect_rows=False)
+            finally:
+                c.close()
+        t = threading.Thread(target=writer)
+        t.start()
+        self.addCleanup(t.join, 30)
+        self.assertTrue(held.wait(30))
+
+    def test_what_is_committed_while_the_admission_waits_for_the_lock_is_seen(self):
+        for name, code in (("cancel", "JOB_CANCELLED"), ("expiry", "LEASE_EXPIRED")):
+            for phase in ("upload", "start"):
+                r = self.rig()
+
+                def change(c, r=r, name=name):
+                    if name == "cancel":
+                        c.run(f"insert into cancels values('{tr.JOB}');", expect_rows=False)
+                    else:
+                        r.clock.t += LEASE + 1                       # time passes while waiting: the clock is read after
+                hook = lambda change=change: self.hold_the_lock(change)
+                if phase == "upload":
+                    r.gate.meanwhile = hook
+                else:
+                    r.dev.during_upload = lambda r=r, hook=hook: setattr(r.gate, "meanwhile", hook)
+                out = r.start()
+                self.assertEqual(out["code"], code, (name, phase, out))
+                self.quiet(r, uploads=0 if phase == "upload" else 1)
+
+    def test_nothing_can_commit_between_the_witness_read_and_the_row_checks(self):
+        r = self.rig()
+        seen = []
+
+        def arm():
+            real = r.store._w.read_all
+
+            def read_all():
+                r.store._w.read_all = real
+                c = self.connect()                                   # could another writer commit a cancel right now?
+                seen.append(c.run(f"select pg_try_advisory_xact_lock({pgstore.LOCK_KEY});"))
+                c.close()
+                return real()
+            r.store._w.read_all = read_all
+        r.gate.meanwhile = arm
+        self.assertEqual(r.start()["outcome"], "DONE")
+        self.assertEqual(seen, ["f"])
+
+    def test_time_passing_during_the_witness_read_stops_the_send(self):
+        for phase in ("upload", "start"):
+            r = self.rig()
+
+            def arm(r=r):
+                real = r.store._w.read_all
+
+                def read_all():
+                    r.store._w.read_all = real
+                    r.clock.t += LEASE + 1
+                    return real()
+                r.store._w.read_all = read_all
+            if phase == "upload":
+                r.gate.meanwhile = arm
+            else:
+                r.dev.during_upload = lambda r=r, arm=arm: setattr(r.gate, "meanwhile", arm)
+            self.assertEqual(r.start()["code"], "LEASE_EXPIRED")
+            self.quiet(r, uploads=0 if phase == "upload" else 1)
+
+    def test_an_admission_row_that_is_not_the_witnessed_one_denies(self):
+        for kind, when in (("source", "upload"), ("develop", "upload"), ("source", "start"), ("develop", "start")):
+            r = self.rig()
+            change = lambda r=r, kind=kind: r.store._db.execute(
+                "update wlog set state='AMBIGUOUS' where kind='attempt' and key='%s:%s:1'" % (tr.JOB, kind))
+            if when == "upload":
+                r.gate.meanwhile = change
+            else:
+                r.dev.during_upload = lambda r=r, change=change: setattr(r.gate, "meanwhile", change)
+            out = r.start()
+            self.assertEqual(out["code"], "ADMISSION_NOT_WITNESSED", (kind, when, out))
+            self.quiet(r, uploads=0 if when == "upload" else 1)
     test_two_processes_claiming_at_once_upload_once = None
 
     def test_a_halt_or_a_witness_problem_that_lands_while_the_gate_decides_stops_the_upload(self):

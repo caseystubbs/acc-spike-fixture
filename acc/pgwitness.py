@@ -253,14 +253,24 @@ class WitnessedPgStore(pgstore.PgStore):
         r = self._db.execute("select code from whalt").fetchone()
         return r["code"] if r else None
 
-    def verify_admissible(self):
-        """Read-only, for the moment before an external change: raises if the store is not started, a halt is recorded (flag
-        or row) or the database and the witness disagree. `check` looks at the job only and does not see these."""
-        def read():
+    # -- admission of an external change --------------------------------------------------------------------------------
+
+    def admit(self, lease, clock, open_, done=()):
+        """The same single transaction, gated: halts and witness agreement first, then the job and the records."""
+        def run():
             with self._gating():
-                with self._tx():
-                    pass
-        self._guarded(read)
+                super(WitnessedPgStore, self).admit(lease, clock, open_, done)
+        self._guarded(run)
+
+    def _admit_rows(self, db, lease, clock, open_, done):
+        super()._admit_rows(db, lease, clock, open_, done)
+        for kind, key in open_:
+            self.admission_check(lease, kind, key)(db)           # the witnessed admission itself, not only a consistent chain
+        for kind, key, _ in done:
+            w = db.execute("select state, session from wlog where kind='attempt' and key=?",
+                           (f"{lease.job_id}:{kind}:{key}",)).fetchone()
+            _need(w is not None and w["state"] == "DONE" and w["session"] == f"{lease.owner}:{lease.epoch}",
+                  "ADMISSION_NOT_WITNESSED")
 
     # -- the witnessed pre-effect operations --------------------------------------------------------------------------
 

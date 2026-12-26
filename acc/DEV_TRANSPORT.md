@@ -27,11 +27,14 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
 | Revision | Not supported: a requested revision ends for a person |
 
 ## Must be closed before wiring
-- **The upload is now gated in `runner.py`.** It is reserved, recorded once and never retried; the lease, cancel, halt,
-  deadline, reservation and (on the witnessed store) the durable halt and witness agreement are read before the upload and
-  the paid start, and the adapter asks `may_send` before each change. Still open: a run permit is single use and is not read
-  again between the changes inside one start; `revise` keeps only its reservation check; a stop that lands after the last
-  read is not seen. A crash after the reservation leaves it counted and halts further paid work until a person resolves it.
+- **The upload is now gated in `runner.py`.** It is reserved, recorded once and never retried. Before the upload and the
+  paid start, and again inside the transport after connecting and immediately before each write, `Store.admit` reads in one
+  transaction, with the clock read after the lock (and witness): lease, fence, cancel, halt, deadline, the open reservations,
+  the open upload record or the exact recorded receipt and, on the witnessed store, the witnessed rows. Records that
+  disagree end unresolved and free nothing. Still open: a run permit is single use and is not read again between the changes
+  inside one start; `revise` keeps only its reservation check; a stop that lands after that last read, or while bytes are
+  being written, is not seen. A crash after the reservation leaves it counted and halts further paid work until a person
+  resolves it.
 - **No approver exists yet.** Who produces and authenticates the manifest has to be decided. The secret and path checks are
   patterns: they can miss a secret and can refuse harmless code. They do not prove the files are safe to disclose.
 - **The journal is a local file.** Restoring it to an earlier moment forgets a send. It needs durable storage, or must move

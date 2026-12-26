@@ -183,7 +183,23 @@ class World(unittest.TestCase):
         self.dir, self.journals = Path(d.name), 0
 
     def connect(self):
-        return http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        """Each connection is numbered; `wrote[n]` is the request written on it, and `while_connecting` = (n, hook) runs the
+        hook after connection n is up and before anything is written on it."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        up, send = conn.connect, conn.request
+        self.connections = number = getattr(self, "connections", 0) + 1
+
+        def connect():
+            up()
+            n, hook = getattr(self, "while_connecting", (0, None))
+            if n == number:
+                hook()
+
+        def request(method, path, **kw):
+            self.__dict__.setdefault("wrote", {})[number] = (method, path.partition("?")[0])
+            return send(method, path, **kw)
+        conn.connect, conn.request = connect, request
+        return conn
 
     def cred(self, **kw):
         args = {"expires_at": NOW + 86_400, "cap_cents": 100, "workspace_id": WS, **kw}
@@ -510,6 +526,53 @@ class SendChecks(World):
         self.assertEqual(json.loads(self.server.log[-1][3]), {"events": [{"type": "user.interrupt"}]})
         self.denied("NO_SEND_CHECK", self.adapter, may_send=None)
 
+    def under_runner(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        s = store.Store(Path(d.name) / "acc.db", LIMITS)
+        self.addCleanup(s.close)
+        holder, clock = [], Clock()
+        a = self.adapter(may_send=lambda: holder[0].may_send())
+        with eh.permitting():
+            holder.append(runner.Runner(s, store.DurableLedger(s), clock, POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
+                                        reviewer=SeqReviewer("APPROVE"), remote=FakeRemote(), checks=FakeChecks(APP),
+                                        gate_app=APP, poster=Poster()))
+        return holder[0], s, clock
+
+    def reset(self):
+        self.server.log.clear()
+        self.server.ran, self.connections, self.wrote, self.while_connecting = False, 0, {}, (0, None)
+
+    def test_a_cancel_or_expiry_while_connecting_writes_no_request(self):
+        self.reset()
+        self.assertEqual(self.under_runner()[0].start(JC, JOB, "k-1")["outcome"], "DONE")
+        writes = {path: n for n, (method, path) in self.wrote.items() if method == "POST"}
+        self.assertEqual(len(writes), 5)                                  # upload, environment, agent, session, message
+        for path, number in sorted(writes.items(), key=lambda w: w[1]):
+            for name in ("cancel", "expiry"):
+                self.reset()
+                r, s, clock = self.under_runner()
+
+                def later(name=name, s=s, clock=clock):
+                    if name == "cancel":
+                        s.cancel(JOB)
+                    else:
+                        clock.t += store.LEASE_SECONDS + 1
+                self.while_connecting = (number, later)
+                got = r.start(JC, JOB, "k-1")
+                self.assertNotEqual(got["outcome"], "DONE", (path, name))
+                self.assertGreaterEqual(self.connections, number)
+                self.assertEqual([p for p in self.server.posts()], [p for p, n in sorted(writes.items(), key=lambda w: w[1])
+                                                                    if n < number], (path, name, got))
+                # a refused free upload frees the unsent paid turn; anything later, or an expired lease, stays counted
+                freed = path == "/v1/files" and name == "cancel"
+                self.assertEqual(s.spend(JOB)["by_provider"].get("anthropic", 0), 0 if freed else 80, (path, name))
+
+    def test_every_write_needs_a_last_check(self):
+        h = dt.Http(self.cred(), self.connect, lambda: self.now, 5)
+        self.denied("NO_SEND_CHECK", h.request, "POST", "/v1/agents", body=b"{}", content_type="application/json")
+        self.assertEqual((self.server.log, getattr(self, "connections", 0)), ([], 0))
+
     def test_a_cancel_in_the_middle_of_a_start_reaches_the_runner_as_unresolved(self):
         holder = []
         a = self.adapter(may_send=lambda: holder[0].may_send())
@@ -612,7 +675,7 @@ class Bounds(World):
         refused = dt.Http(self.cred(), lambda: http.client.HTTPConnection("127.0.0.1", 1, timeout=2), lambda: NOW)
         self.denied("NETWORK", refused.request, "GET", "/v1/files")
         self.denied("REQUEST_TOO_LARGE", self.adapter().http.request, "POST", "/v1/files",
-                    body=b"x" * (dt.MAX_REQUEST + 1), content_type="text/plain")
+                    body=b"x" * (dt.MAX_REQUEST + 1), content_type="text/plain", admit=lambda: None)
         self.assertEqual(self.server.log, [])
 
     def test_production_connection_is_one_verified_https_host(self):
