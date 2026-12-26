@@ -232,7 +232,7 @@ class WitnessFaults(WCase):
 class RollbackAndHalt(WCase):
     def copy_db(self):
         PgCase.n += 1
-        name = f"t{os.getpid()}_{PgCase.n}"
+        name = f"t{os.urandom(6).hex()}_{PgCase.n}"
         admin = pl.Connection(pl.shared())
         admin.run(f"create database {name} template {self.db};", expect_rows=False)
         admin.close()
