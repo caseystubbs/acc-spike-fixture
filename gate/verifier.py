@@ -317,12 +317,12 @@ INC2A_FILES = MappingProxyType({
 
 # Fifth reviewed template (recovery: authenticated witness service and client). Exact set, this base and head only.
 RECOVERY_BASE = "1a61b81211d90c5af98402c6a8c97d82b110550f"
-RECOVERY_HEAD = "16a00ba23fb077bd98220b516671b6231b503246"
+RECOVERY_HEAD = "5bda7547a8c6cf0463449f93b3af1670df6a610a"
 RECOVERY_FILES = MappingProxyType({
     "acc/pgwitness.py": ("modified", "c63374e286b1c8957f74f5b9f0db9d65455c8258c8d011788e359a132a866369"),
     "deploy/Dockerfile.coordinator": ("modified", "e2f2a3a51e6127d87137c1965f5798517afb25acedcd93fcef72b8566daf3cbc"),
     "deploy/Dockerfile.witness": ("added", "df3a3502b41afd7710c989ba67927f8aa495ee8490b8b360e390f9fcd1b2ce48"),
-    "deploy/RECOVERY_ACTIVATION.md": ("added", "6243d7f4d593ad3b0d1650c6ccc45af69f0021da39aa0bed5a646b8837fcd175"),
+    "deploy/RECOVERY_ACTIVATION.md": ("added", "858b5f23d0b4ba7e79503d154bead326e4e594af30118d94fdf3fc4ed3b05f6a"),
     "deploy/coordinator.py": ("modified", "65961f176faf22c45ca3c012c09db5ffb3a78334da80f5d6c2193f4ddfb70014"),
     "requirements-signing.txt": ("added", "50d2840784dd64007ec895247bc714abe9ad93a4bb4f74f41f475a4378b3f39d"),
     "signing/__init__.py": ("added", "f6b7b261c47343c1fc413b9b42b0b86bf9ac0e0d31c6a09813c6cdc55c88ca34"),
@@ -334,13 +334,13 @@ RECOVERY_FILES = MappingProxyType({
     "tests/test_pgwitness.py": ("modified", "6d97d09fd9f4804aa3021e4e62ad9762420c08028e6a65a875071f08e90c2281"),
     "tests/test_recovery.py": ("added", "eb352dcb821c529d65a1713738a550ec8537a32800be29774cc833c8868440d0"),
     "tests/test_signing.py": ("added", "a39fe4cc8d5ad416b9ab137b0eeb722d02e9d2cf5f1eb3040ab2c6eee77193aa"),
-    "tests/test_witness_transport.py": ("added", "0492b44830f229fc636e81ca5d1a06e86cdafba327237010dc51440b5dc569d7"),
+    "tests/test_witness_transport.py": ("added", "97e703d76bf3161289181d6bbe1712660eecbb5ae29ebf43eb8005bda9b0bad9"),
     "witness/recovery.py": ("added", "05f92473657846a03eebd8f97bd603a07e733a2a1149d32120bbb8ba02df0f07"),
     "witness/wire.py": ("added", "a49da9bfb9714f57e6b96b8e22e24dd3c54774807f6a6b6fe78142ae11de2548"),
     "witnesslink/__init__.py": ("added", "96730f9f6cbb7f7f50ec02402887b23a4a19e10c07fbe77fc05e72cd8a0589d6"),
     "witnesslink/client.py": ("added", "20e6feaa3f8d5abc7c7a1f2feb9c27ea5006316bd1e00e472159d8b7ea3fa1dc"),
     "witnesslink/github_chain.py": ("added", "41c1eee5a81d1550df79e18586748f1ce482e77d242e98669136e4d06396ad21"),
-    "witnesslink/service.py": ("added", "f8d06406d2e18b2cf2a55aba31f2e4e7f1c5afd065d841ed7842a9a481d03717"),
+    "witnesslink/service.py": ("added", "5a3d689b01c3f085f238c361d98f6d953a7f9a223f23270fa946008979a37ffd"),
 })
 
 
