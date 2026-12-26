@@ -20,16 +20,20 @@ import datetime, hashlib, json, math, os, re, sys, urllib.error, urllib.parse, u
 MODEL = "gpt-6.2-sol"
 MAX_OUTPUT_TOKENS = 2000                         # includes reasoning tokens; the schema bounds the visible answer well below this
 RATES = (2.0, 0.10, 10.0)                        # USD per million tokens: input, cached input, output (spike measurement)
-CAP_CENTS = 15                                   # per run; the reviewer key's own cap is $0.25 in total and is never raised
+CAP_CENTS = 15                                   # per run; the software ceiling for the key is KEY_CAP_CENTS and is never raised here
 DEFAULT_CAP_CENTS = 15
 MAX_REQUEST_BYTES = 65_000                       # serialized request PLUS the framing margin; at 1 token per byte <= 15c with the output allowance
 FRAMING_MARGIN_BYTES = 2_000                     # provider-side framing (role/format wrappers, schema handling) the body does not show
 RATES_VERIFIED_ON = datetime.date(2026, 12, 18)   # date the rates were last confirmed against the provider (spike t4); bump only in a reviewed PR
 MAX_RATE_AGE_DAYS = 14
-MAX_KEY_LIFETIME_DAYS = 8                         # the pilot reviewer key lives 7 days; a longer attested expiry is refused
+MAX_KEY_LIFETIME_DAYS = 8                         # an expiring key may attest at most this far ahead
+NON_EXPIRING = "never"                           # exact attestation that the key has no expiry; nothing else means that
+# A key with no expiry gets no standing authority: the RUN is authorized instead, here, in reviewed code. One PR at one head SHA until
+# one date (inclusive, UTC). Any other run needs a new reviewed PR that first reconciles spend. This does not by itself make use durable.
+NEVER_RUN = {"pr": 19, "head_sha": "0f8723778b4cab3e8f4355c0293cf279b04aa496", "not_after": datetime.date(2026, 12, 31)}
 MAX_DIFF_BYTES = 60_000
 MAX_RUN_PAGES, MAX_MATCHING_RUNS = 30, 60
-KEY_CAP_CENTS = 25                               # reported cumulative cap of the reviewer key ($0.25); never raised here
+KEY_CAP_CENTS = 25                               # conservative cumulative software ceiling ($0.25); a higher provider limit is not spend authority
 PRIOR_SPEND_CENTS = 1                            # measured spend before this workflow ($0.00281, rounded up); reviewed constant
 RECONCILED_THROUGH_RUN_ID = 0                    # global latch reset: runs with id <= this were reconciled in a reviewed PR
 MAX_FINDINGS, MAX_FILE, MAX_ISSUE, MAX_NONBLOCKING, MAX_RATIONALE, MAX_OUTPUT_TEXT = 10, 300, 400, 200, 600, 20_000
@@ -99,12 +103,16 @@ def _inputs(env):
     today = datetime.date.fromisoformat(today)
     _need(0 <= (today - RATES_VERIFIED_ON).days <= MAX_RATE_AGE_DAYS, "RATES_NOT_RECENTLY_VERIFIED")   # re-verify rates, then bump in a reviewed PR
     exp = env.get("REVIEW_KEY_EXPIRES_ON", "")
-    _need(_DATE.fullmatch(exp), "KEY_EXPIRY_NOT_ATTESTED")
-    try:
-        exp = datetime.date.fromisoformat(exp)
-    except ValueError:
-        raise Refused("KEY_EXPIRY_NOT_ATTESTED") from None
-    _need(0 <= (exp - today).days <= MAX_KEY_LIFETIME_DAYS, "KEY_EXPIRED_OR_LIFETIME_UNBOUNDED")
+    if exp == NON_EXPIRING:
+        _need(int(pr) == NEVER_RUN["pr"] and sha == NEVER_RUN["head_sha"], "RUN_NOT_AUTHORIZED_FOR_NON_EXPIRING_KEY")
+        _need(today <= NEVER_RUN["not_after"], "RUN_AUTHORIZATION_EXPIRED")
+    else:                                                                # an expiring key must state its true date
+        _need(_DATE.fullmatch(exp), "KEY_EXPIRY_NOT_ATTESTED")
+        try:
+            exp = datetime.date.fromisoformat(exp)
+        except ValueError:
+            raise Refused("KEY_EXPIRY_NOT_ATTESTED") from None
+        _need(0 <= (exp - today).days <= MAX_KEY_LIFETIME_DAYS, "KEY_EXPIRED_OR_LIFETIME_UNBOUNDED")
     repo = env.get("GITHUB_REPOSITORY", "")
     _need(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo), "BAD_REPO")
     _need(env.get("GITHUB_REF") == "refs/heads/main", "NOT_MAIN")
@@ -115,7 +123,7 @@ def _inputs(env):
 
 def _latched(gh, repo, me):
     """GLOBAL one-shot latch. True if ANY other run of this workflow (any PR, any SHA) after the last reconciled run ever started its
-    `paid-review` step, whatever its outcome or whether it is still running. The reviewer key's $0.25 cumulative cap cannot be read,
+    `paid-review` step, whatever its outcome or whether it is still running. The key's provider-side spend cannot be read,
     so a second paid call is never allowed without a reviewed reset (RECONCILED_THROUGH_RUN_ID). Exhaustive and bounded; anything
     incomplete, inconsistent or unreadable refuses. Covers RETAINED run history only (see REVIEW_ACTIVATION.md)."""
     runs_all, seen, page = [], 0, 1

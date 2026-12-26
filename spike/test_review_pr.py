@@ -1,6 +1,7 @@
 """Offline tests for spike/review_pr.py. Run: cd spike && python -B -m unittest discover -s . -p "test_review_pr.py" (no network, no key)."""
 import ast, hashlib, json, sys, unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -295,6 +296,32 @@ class Tests(unittest.TestCase):
             st, oa = go(env=env)
             self.assertEqual(st["refused"], want)
             self.assertEqual(oa.calls, [])
+
+    def test_a_non_expiring_key_needs_the_exact_attestation_and_keeps_every_other_bound(self):
+        run = {"pr": 7, "head_sha": SHA, "not_after": rp.datetime.date(2026, 12, 31)}
+        with mock.patch.object(rp, "NEVER_RUN", run):
+            st, oa = go(env={"REVIEW_KEY_EXPIRES_ON": "never"})
+            self.assertNotIn("refused", st)
+            self.assertEqual(len(oa.posts), 1)
+            for bad in ("NEVER", "Never", " never", "never ", "none", "0", "9999-12-31"):
+                st, oa = go(env={"REVIEW_KEY_EXPIRES_ON": bad})
+                self.assertIn("refused", st, bad)
+                self.assertEqual(oa.calls, [], bad)
+            cases = [("RUN_AUTHORIZATION_EXPIRED", {"REVIEW_TODAY": "2027-01-01"}), ("BAD_CAP", {"REVIEW_CAP_CENTS": "16"}),
+                     ("RUN_NOT_AUTHORIZED_FOR_NON_EXPIRING_KEY", {"REVIEW_PR": "8"}),
+                     ("RUN_NOT_AUTHORIZED_FOR_NON_EXPIRING_KEY", {"REVIEW_SHA": "c" * 40})]
+            for want, env in cases:
+                st, oa = go(env=dict(env, REVIEW_KEY_EXPIRES_ON="never"))
+                self.assertEqual(st["refused"], want, env)
+                self.assertEqual(oa.calls, [])
+
+    def test_the_reviewed_run_authorization_is_one_pr_one_sha_and_short_lived(self):
+        self.assertEqual(rp.NEVER_RUN, {"pr": 19, "head_sha": "0f8723778b4cab3e8f4355c0293cf279b04aa496",
+                                        "not_after": rp.datetime.date(2026, 12, 31)})
+        self.assertLessEqual((rp.NEVER_RUN["not_after"] - rp.RATES_VERIFIED_ON).days, rp.MAX_RATE_AGE_DAYS)
+        st, oa = go(env={"REVIEW_KEY_EXPIRES_ON": "never"})                  # the test PR is not the authorized one
+        self.assertEqual(st["refused"], "RUN_NOT_AUTHORIZED_FOR_NON_EXPIRING_KEY")
+        self.assertEqual((rp.CAP_CENTS, rp.KEY_CAP_CENTS, rp.MAX_KEY_LIFETIME_DAYS), (15, 25, 8))
 
     def test_key_shape_and_model_identity_are_verified_in_preflight_without_exposing_values(self):
         st, oa = go(mode="provider-preflight", env={"OPENAI_API_KEY": "bad key"})
