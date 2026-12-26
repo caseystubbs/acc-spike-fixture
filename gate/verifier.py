@@ -315,6 +315,34 @@ INC2A_FILES = MappingProxyType({
 })
 
 
+# Fifth reviewed template (recovery: authenticated witness service and client). Exact set, this base and head only.
+RECOVERY_BASE = "1a61b81211d90c5af98402c6a8c97d82b110550f"
+RECOVERY_HEAD = "98a7579c6c6a55dda5667e84c2f57cc7cb657cd5"
+RECOVERY_FILES = MappingProxyType({
+    "acc/pgwitness.py": ("modified", "c8eb07457dbabd6991db24e815138ac01a73f1887115dea2d3846ce9a46d7ffc"),
+    "deploy/Dockerfile.coordinator": ("modified", "e2f2a3a51e6127d87137c1965f5798517afb25acedcd93fcef72b8566daf3cbc"),
+    "deploy/Dockerfile.witness": ("added", "df3a3502b41afd7710c989ba67927f8aa495ee8490b8b360e390f9fcd1b2ce48"),
+    "deploy/RECOVERY_ACTIVATION.md": ("added", "d3f1739d76b9914005686926977f210802dd3fff20b02bb589b8db7575f4232f"),
+    "deploy/coordinator.py": ("modified", "65961f176faf22c45ca3c012c09db5ffb3a78334da80f5d6c2193f4ddfb70014"),
+    "requirements-signing.txt": ("added", "50d2840784dd64007ec895247bc714abe9ad93a4bb4f74f41f475a4378b3f39d"),
+    "signing/__init__.py": ("added", "f6b7b261c47343c1fc413b9b42b0b86bf9ac0e0d31c6a09813c6cdc55c88ca34"),
+    "signing/jwt.py": ("added", "d06e934a41602d36d5ab5e89fc0ab1d376676760a0b504cba7045433c11f3ddb"),
+    "signing/tokens.py": ("added", "7697c6f4201836a197fff29aea5340bcfc4277cb405f2e689536f284902b74f4"),
+    "tests/chain_mock.py": ("added", "835f43b61ed95853b3f890f4e5aa066f6615f4bc7eb9a8a04fde32832262844a"),
+    "tests/test_dispatch.py": ("modified", "bce25f40bb38b99a1406fe2271be4990b2dff76aa98d161085760cb024f148d7"),
+    "tests/test_pgstore.py": ("modified", "bddee4aa2032f24f67d8fcdd435c9e197539d73854bdaa31e9221bf4853e4f96"),
+    "tests/test_pgwitness.py": ("modified", "6d97d09fd9f4804aa3021e4e62ad9762420c08028e6a65a875071f08e90c2281"),
+    "tests/test_recovery.py": ("added", "65cd966ae358a3ca5ca344c57745d08573837bedc85c42abe3b2f8df1e2d0870"),
+    "tests/test_witness_transport.py": ("added", "cd487800e21fb3520d00174d617a726df6f10a5ee14ee56ccb9de42288446685"),
+    "witness/recovery.py": ("added", "bb0dda3eb1e41c340308c15c02b11120ff6c81e7e943123c99402cc7d3891caa"),
+    "witness/wire.py": ("added", "e3488638740b86025d1c9382a7f452835b12d5d6e76d6956c2534887959b6862"),
+    "witnesslink/__init__.py": ("added", "96730f9f6cbb7f7f50ec02402887b23a4a19e10c07fbe77fc05e72cd8a0589d6"),
+    "witnesslink/client.py": ("added", "20e6feaa3f8d5abc7c7a1f2feb9c27ea5006316bd1e00e472159d8b7ea3fa1dc"),
+    "witnesslink/github_chain.py": ("added", "41c1eee5a81d1550df79e18586748f1ce482e77d242e98669136e4d06396ad21"),
+    "witnesslink/service.py": ("added", "9dae2fc8596fdeb1662491a22d0f454800bccc8a5383ab653121ac5c367a160f"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -339,7 +367,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(INC2A_FILES):
+    if set(parsed) == set(RECOVERY_FILES):
+        files, refs = RECOVERY_FILES, (RECOVERY_BASE, RECOVERY_HEAD)
+    elif set(parsed) == set(INC2A_FILES):
         files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
     elif set(parsed) == set(INTAKE_FILES):
         files, refs = INTAKE_FILES, (INTAKE_BASE, INTAKE_HEAD)
@@ -382,7 +412,7 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(RECOVERY_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
