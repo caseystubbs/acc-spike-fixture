@@ -444,6 +444,42 @@ class SourceGateTemplate(WitnessTemplate):
     BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
 
 
+class P1fTemplate(WitnessTemplate):
+    """The P1F template (six added files, two of them workflows)."""
+    PREFIX, NUMBER = "P1F", 56
+    ROWS = [(p, "added") for p in ("p1f/README.md", ".github/workflows/acc-p1f-preflight.yml",
+                                   ".github/workflows/acc-p1f.yml", "p1f/__init__.py", "p1f/controller.py",
+                                   "tests/test_p1f.py")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+    def test_wrong_head_base_or_status(self):
+        with mock.patch.object(v, "P1F_HEAD", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        with mock.patch.object(v, "P1F_BASE", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        self.denied("BASE_NOT_CURRENT", main=OTHER)
+        self.denied("BASE_REF", base_ref="claude/other")
+        self.denied("TEMPLATE_FILES_MISMATCH", rows=[(p, "modified") for p, _ in self.ROWS])
+
+    def test_a_different_raw_diff_is_denied_even_with_a_receipt_for_it(self):     # added files only: no "+y" to change
+        changed = self.diff(self.ROWS).replace(b"+x = 1\n", b"+z = 1\n", 1)
+        self.assertNotEqual(changed, self.diff(self.ROWS))
+        self.denied("TEMPLATE_DIFF_MISMATCH", diff=changed)
+
+
+class JobOutputClass(unittest.TestCase):
+    """The two files the P1F job's own pull request adds, and nothing near them."""
+
+    def test_exactly_those_two_added_files_are_stack(self):
+        both = {p: "added" for p in v.FIXTURE_FILES}
+        self.assertEqual(v.derive_class(both), "STACK")
+        for other in ({"fixture/money.py": "added"}, {**both, "fixture/more.py": "added"}, {**both, "acc/x.py": "added"},
+                      {p: "modified" for p in v.FIXTURE_FILES}, {**both, "gate/verifier.py": "modified"}):
+            self.assertIsNone(v.derive_class(other), other)
+        with self.assertRaises(v.Deny):
+            v.derive_class({**both, ".github/workflows/x.yml": "added"})
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)

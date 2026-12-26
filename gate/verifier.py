@@ -342,6 +342,23 @@ SOURCE_FILES = MappingProxyType({
 })
 
 
+# Seventh reviewed template (the one bounded P1F job, PR #56: it adds workflows, which only an exact template can allow). Exact
+# set, added only, this base and head only, and the exact raw diff.
+P1F_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
+P1F_HEAD = "1d84065b4ca00e2819fa2727bce59289fdae0e6b"
+P1F_DIFF_SHA256 = "906b7221af73319b23f25ce8d6d1781d74799ab4d101929ef74be9eb623d1eaa"
+P1F_FILES = MappingProxyType({
+    ".github/workflows/acc-p1f-preflight.yml": ("added", "9b9e3145f85a19da48842a27eb59c8de5365d5a2ae1118e01f8bf03930913832"),
+    ".github/workflows/acc-p1f.yml": ("added", "ffe023388a841fbeee9d0c52a28c51ab35e05c1ae0b5aef1223a6935da9f85ad"),
+    "p1f/README.md": ("added", "6f8b04e68e2956c6917e326af14ed5c5130b9ce9acf0f2501bfeee27e5c0ed31"),
+    "p1f/__init__.py": ("added", "04c6ce6d27a9090e49e336478cf77424e4ffa4c36a182cfbe7b7f8464bb917a7"),
+    "p1f/controller.py": ("added", "6ecbddfc6a1df2b584c9c2691cd321039a2bc89ea99582b80e4f483677b1b44e"),
+    "tests/test_p1f.py": ("added", "4d8025a3886e22e4f66e1d777af8aff033b2a2c41294a65323fa98a030f519ed"),
+})
+# The only two paths that job's own pull request may add. Judged like any STACK change: it still needs its own receipt.
+FIXTURE_FILES = frozenset({"fixture/money.py", "fixture/test_money.py"})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -357,6 +374,8 @@ def derive_class(parsed):
         raise Deny("WORKFLOW_PROHIBITED")
     if not paths:
         return None
+    if paths == FIXTURE_FILES and all(s == "added" for s in parsed.values()):
+        return "STACK"
     for p, status in parsed.items():
         if status != "added" or not (p.startswith("acc/") or p.startswith("tests/")):
             return None  # includes spike/**, gate/**, and anything at the root
@@ -366,7 +385,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(SOURCE_FILES):
+    if set(parsed) == set(P1F_FILES):
+        files, refs = P1F_FILES, (P1F_BASE, P1F_HEAD)
+    elif set(parsed) == set(SOURCE_FILES):
         files, refs = SOURCE_FILES, (SOURCE_BASE, SOURCE_HEAD)
     elif set(parsed) == set(WITNESS_FILES):
         files, refs = WITNESS_FILES, (WITNESS_BASE, WITNESS_HEAD)
@@ -413,13 +434,15 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(P1F_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
     if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(P1F_FILES) and hashlib.sha256(raw).hexdigest() != P1F_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")
     # Re-read: base, head and state must not move between the reads above.
     base2, head2 = _check_pr(transport.get_pr(REPO, number), number)
