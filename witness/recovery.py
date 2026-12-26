@@ -1,5 +1,8 @@
 """Recovery admission against an INDEPENDENT witness. Contract and adapter only: no production transport is wired here.
 
+Implementations: `witnesslink.client.WitnessClient` (the coordinator, over the authenticated wire) to
+`witnesslink.service.Service` to `witnesslink.github_chain.GitHubChain`.
+
 Why: the database and the local anchor can be restored together to one snapshot, and they then agree with each other. Only a
 chain that restoring this service's volumes cannot move can show that.
 
@@ -58,6 +61,24 @@ class RecoveryWitness:
         if external != self._anchor.read_all():
             raise WitnessUnavailable()                       # either side rolled back, ahead, damaged or malformed
         return external
+
+    def recover(self, grant):
+        """Ask the witness service to use a recovery grant; only it can check one."""
+        self._call(self._external.recover, grant)
+
+    def catch_up(self):
+        """Copy into the anchor the one entry the service added for a grant, after the store has matched it to its own rows."""
+        external, local = self.independent(), self._anchor.read_all()
+        if external[:-1] == local:
+            self._anchor.append(*external[-1])
+
+    def anchored(self):
+        return self._anchor.read_all()
+
+    def mirror(self, gen, digest):
+        """Adoption only: an entry the database and anchor already hold, added to the independent chain."""
+        self.attest()
+        self._call(self._external.append, gen, digest)
 
     def append(self, gen, digest):
         self.attest()                                        # identity and protection, immediately before writing

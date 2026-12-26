@@ -10,9 +10,10 @@ import unittest
 from acc import anchor, pgwitness
 from acc.agent import AdapterDenied
 from deploy import coordinator
+from tests import chain_mock
 from tests import test_dispatch as td
 from witness import protocol as wp
-from witness import recovery
+from witness import wire
 
 NOW = 1_800_000_000
 
@@ -118,7 +119,7 @@ class Recovery(td.Harness):
         snap = self.snapshot()                                     # equals the independent head: nothing witnessed follows
         s = self.store_session_of(s)
         self.chain.down = True
-        s.cancel("job-1")
+        self.denied("STOP_NOT_DURABLE", s.cancel, "job-1")          # never acknowledged as done
         self.assertEqual(s.integrity_halt(), "CANCEL_UNWITNESSED")
         self.denied("CANCEL_UNWITNESSED", s.seal)
         s.close()
@@ -145,19 +146,188 @@ class Recovery(td.Harness):
         self.restore(snap)
         self.assert_admits_nothing(self.open(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
 
-    def test_KNOWN_GAP_a_stop_written_with_no_session_open_while_the_witness_is_down_can_be_restored_away(self):
+    def test_a_stop_the_witness_cannot_record_is_reported_as_not_accepted(self):
         s, _ = self.open()
         self.claim(s)
         self.stop(s)
         snap = self.snapshot()
-        outside = self.store(self.connect("acc_runtime"))          # never started; the coordinator process has no such command
+        outside = self.store(self.connect("acc_runtime"))
         self.chain.down = True
-        outside.cancel("job-1")
+        self.denied("STOP_NOT_DURABLE", outside.cancel, "job-1")
+        self.assertTrue(outside.is_cancelled("job-1"))              # still in force here
         outside.close()
         self.chain.down = False
+        self.assert_admits_nothing(self.open(), "CANCEL_UNWITNESSED")
+        # the boundary: a restore removes a stop that was never accepted. Its sender was told so and must send it again
         self.restore(snap)
-        _, halt = self.open()
-        self.assertIsNone(halt)                                    # NOT detected: documented in the PR, not solved
+        self.assertIsNone(self.open()[1])
+
+    def test_a_stop_from_a_process_with_no_session_is_recorded_and_cannot_be_restored_away(self):
+        s, _ = self.open()
+        self.claim(s)
+        self.stop(s)
+        snap = self.snapshot()
+        outside = self.store(self.connect("acc_runtime"))
+        outside.cancel("job-1")
+        outside.cancel("job-1")                                     # repeating an accepted stop is accepted
+        outside.close()
+        s, halt = self.open()
+        self.assertIsNone(halt)
+        self.assertTrue(s.is_cancelled("job-1"))
+        self.stop(s)
+        self.restore(snap)
+        self.assert_admits_nothing(self.open(), "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
+
+    def test_an_operator_halt_the_witness_cannot_record_says_so(self):
+        s, _ = self.open()
+        self.chain.fail_append = "refused"
+        self.denied("STOP_NOT_DURABLE", s.halt, "MANUAL")
+        self.assertEqual(s.integrity_halt(), "OPERATOR_MANUAL")
+
+    # -- recovery grants ---------------------------------------------------------------------------------------------------
+
+    def grant(self, head=None, ttl=600, key=chain_mock.RECOVERY_KEY, now=NOW):
+        gen, digest = head or self.chain.entries[-1]
+        return wire.sign_grant(key, gen, digest, now + ttl)
+
+    def crashed_after_claim_and_stop(self):
+        s, _ = self.open()
+        self.claim(s)
+        self.claim(s, "job-2")
+        s.cancel("job-2")
+        lease = s.claim("job-3", "k3", "w", NOW, contract_sha256="c" * 64, timeout_seconds=3600, budget_cents=100)
+        s.attempt(lease, NOW, "develop", "1", provider="anthropic", cents=40)
+        s.finish_attempt(lease, NOW, "develop", "1", result={"ok": True}, actual_cents=25)
+        return s                                                     # never sealed
+
+    def test_a_grant_unseals_exactly_that_head_once_and_keeps_the_ledger(self):
+        self.crashed_after_claim_and_stop().close()
+        self.assert_admits_nothing(self.open(), "UNSEALED_SESSION")
+        before, grant = self.rows(), self.grant()
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, grant)
+        self.addCleanup(s.close)
+        self.assertIsNone(halt)
+        self.assertEqual(self.rows(), before + ["recover", "open"])
+        self.assertEqual(s.spend()["total_cents"], 25)
+        self.assertTrue(s.is_cancelled("job-2"))
+        self.denied("DUPLICATE_START", self.claim, s)
+        s.close()                                                    # crash again: the used grant is worthless
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, grant)
+        self.addCleanup(s.close)
+        self.assertEqual(halt, "RECOVERY_REFUSED")
+        self.denied("NOT_STARTED", self.claim, s, "job-9")
+
+    def test_a_forged_expired_long_lived_or_stale_grant_is_refused_and_writes_nothing(self):
+        stale = self.grant()                                         # names the head before the session
+        self.crashed_after_claim_and_stop().close()
+        head = list(self.chain.entries)
+        for bad in (stale, self.grant(key=bytes(32)), self.grant(ttl=-1), self.grant(ttl=wire.GRANT_MAX_TTL + 1),
+                    self.grant(head=(head[-1][0], "0" * 64)), "yes", "1.2.3.4"):
+            s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, bad)
+            self.addCleanup(s.close)
+            self.assertEqual(halt, "RECOVERY_REFUSED", bad[:20])
+        self.assertEqual(self.chain.entries, head)
+
+    def test_a_grant_cannot_restore_lost_state_or_settle_an_unknown_one(self):
+        snap = self.snapshot()
+        self.crashed_after_claim_and_stop().close()
+        self.restore(snap)                                           # database and anchor behind the chain
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, self.grant())
+        self.addCleanup(s.close)
+        self.assertEqual(halt, "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK")
+        self.assertNotIn("recover", self.rows())
+
+    def test_a_grant_is_not_used_while_an_outcome_is_unknown(self):
+        s, _ = self.open()
+        lease = self.claim(s)
+        s.attempt(lease, NOW, "develop", "1", provider="anthropic", cents=60)
+        s.close()
+        head = list(self.chain.entries)
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, self.grant())
+        self.addCleanup(s.close)
+        self.assertEqual((halt, self.chain.entries), ("UNRESOLVED_AT_RESTART", head))
+        self.assertEqual(s.spend()["total_cents"], 60)
+
+    def test_a_death_between_the_grant_and_its_ledger_row_is_completed_not_latched(self):
+        self.crashed_after_claim_and_stop().close()
+        self.chain.recover(self.grant())                             # the service wrote it; the coordinator died
+        s, halt = self.open()
+        self.assertIsNone(halt)
+        self.assertEqual(self.rows()[-2:], ["recover", "open"])
+
+    def test_a_recovered_successor_fences_the_session_it_replaced(self):
+        first = self.crashed_after_claim_and_stop()                  # not actually dead
+        s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, self.grant())
+        self.addCleanup(s.close)
+        self.assertIsNone(halt)
+        self.denied("SESSION_SUPERSEDED", self.claim, first, "job-9")
+        self.denied("SESSION_SUPERSEDED", first.seal)
+        self.claim(s, "job-9")
+
+    # -- adoption of a ledger that already exists ----------------------------------------------------------------------------
+
+    def as_deployed(self):
+        """A ledger written the way the running service writes it (local anchor only, no chain), with work and a stop in it."""
+        self.sql("delete from coord.wlog")                           # as an administrator: back to before adoption
+        self.chain.entries.clear()
+        with open(self.anchor, "w") as f:
+            f.write("acc-anchor %s\n" % self.digest)
+        old = pgwitness.WitnessedPgStore(self.connect("acc_runtime"), coordinator.LIMITS, anchor.VolumeAnchor(self.anchor, self.digest),
+                                         provenance_digest=self.digest)
+        self.addCleanup(old.close)
+        old._started = True                                          # the deployed code admits on the anchor
+        self.claim(old, "job-44")
+        self.claim(old, "job-45")
+        old.cancel("job-45")
+        old.close()
+
+    def test_adoption_keeps_every_entry_and_can_be_resumed(self):
+        self.as_deployed()
+        before = self.sql("select gen, hash from coord.wlog order by gen")
+        self.assert_admits_nothing(self.open(), "WITNESS_NOT_BOUND")
+        self.assertEqual(self.chain.entries, [])                     # starting never adopts
+        append, seen = self.chain.append, []
+
+        def interrupted(gen, digest):
+            if seen:
+                raise wp.WitnessUnavailable()
+            seen.append(gen)
+            append(gen, digest)
+        self.chain.append = interrupted
+        self.denied("WITNESS_UNAVAILABLE", self.store(self.connect("acc_runtime")).adopt)
+        self.assert_admits_nothing(self.open(), "WITNESS_NOT_BOUND")  # half done: denied, not latched
+        self.chain.append = append
+        self.store(self.connect("acc_runtime")).adopt()
+        self.assertEqual(self.chain.entries[:len(before)], [tuple(r) for r in before])
+        self.denied("ALREADY_ADOPTED", self.store(self.connect("acc_runtime")).adopt)
+        s, halt = self.open()
+        self.assertIsNone(halt)
+        self.assertTrue(s.is_cancelled("job-45"))
+        self.denied("DUPLICATE_START", self.claim, s, "job-44")
+
+    def test_adoption_refuses_a_halted_unresolved_or_disagreeing_ledger_and_a_foreign_chain(self):
+        def refused(code):
+            self.denied(code, self.store(self.connect("acc_runtime")).adopt)
+        self.as_deployed()
+        self.chain.entries.append((1, "a" * 64))
+        refused("WITNESS_NOT_EMPTY")
+        self.chain.entries.clear()
+        with open(self.anchor, "rb") as f:
+            good = f.read()
+        with open(self.anchor, "wb") as f:
+            f.write(good.split(b"\n")[0] + b"\n")
+        refused("ANCHOR_DISAGREES")
+        with open(self.anchor, "wb") as f:
+            f.write(good)
+        self.sql("update coord.wlog set state='AMBIGUOUS' where gen=1")
+        refused("LEDGER_NOT_CLEAN")
+        self.sql("update coord.wlog set state='DONE' where gen=1")
+        self.sql("insert into coord.cancels values('job-99')")        # a stop that never reached the ledger's chain
+        refused("LEDGER_NOT_CLEAN")
+        self.sql("delete from coord.cancels where job_id='job-99'")
+        self.sql("insert into coord.whalt values(1,'X')")
+        refused("LEDGER_NOT_CLEAN")
+        self.assertEqual(self.chain.entries, [])
 
     # -- the witness itself ------------------------------------------------------------------------------------------------
 
@@ -207,18 +377,6 @@ class Recovery(td.Harness):
         s, halt = self.open()
         self.assertIn(halt, ("WITNESS_UNAVAILABLE", "WITNESS_READBACK_MISMATCH"))
         self.denied("NOT_STARTED", self.claim, s)
-
-    def test_binding_is_explicit_once_and_commits_to_the_provenance(self):
-        self.denied("DATABASE_NOT_UNUSED", self.store(self.connect("acc_runtime")).bind)
-        self.assertEqual(self.sql("select key from coord.wlog where gen=1")[0][0], "bind:" + self.digest)
-        self.sql("delete from coord.wlog")                          # as an administrator: an unbound database, empty chain
-        self.chain.entries.clear()
-        with open(self.anchor, "w") as f:
-            f.write("acc-anchor %s\n" % self.digest)
-        self.assert_admits_nothing(self.open(), "WITNESS_NOT_BOUND")
-        self.assertEqual(self.chain.entries, [])                     # starting never binds
-        self.chain.entries.append((1, "a" * 64))
-        self.denied("WITNESS_UNAVAILABLE", self.store(self.connect("acc_runtime")).bind)
 
     # -- sessions, reservations, settlement --------------------------------------------------------------------------------
 
@@ -270,7 +428,7 @@ class Recovery(td.Harness):
         s.close()
         self.chain.down = False
         self.restore(snap)
-        self.assert_admits_nothing(self.open(), "UNSEALED_SESSION")
+        self.assert_admits_nothing(self.open(), "UNRESOLVED_AT_RESTART")
 
     def test_a_crash_is_not_resumed_and_a_requested_stop_seals(self):
         s, _ = self.open()

@@ -1,5 +1,8 @@
 """TEST ONLY. An independent witness held in memory, outside everything a test "restores", with the faults a real one can show."""
 from witness import protocol as wp
+from witness import wire
+
+RECOVERY_KEY = bytes(range(32))                 # throwaway test value
 
 
 class Chain:
@@ -20,6 +23,13 @@ class Chain:
     def read_all(self):
         self._up()
         return list(self.entries if self.stale is None else self.stale)
+
+    def recover(self, grant):
+        self._up()
+        target = wire.grant_target(RECOVERY_KEY, grant, 1_800_000_000)
+        if target is None or not self.entries or self.entries[-1] != target:
+            raise wp.WitnessRejected()
+        self.append(target[0] + 1, wire.recover_digest(*target))
 
     def append(self, gen, digest):
         self._up()

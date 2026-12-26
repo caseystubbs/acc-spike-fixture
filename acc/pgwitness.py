@@ -10,17 +10,21 @@ mismatch, chain broken, witness AHEAD of the database (rollback or a restore wit
 unresolved entries, a restart that finds unresolved entries, a recorded halt row, a stale lease (base fencing), an uncertain commit
 (base: the connection is discarded).
 
+"recover" (the witness service accepted a recovery grant for an unsealed but fully resolved session). Adoption (`adopt`) puts an
+existing ledger's own hashes on the empty chain before its "bind"; nothing is reset or renumbered. A stop that is not on the chain
+is reported STOP_NOT_DURABLE, never as done.
+
 Admission after a start: a test mock accepts the caller's attestation. Anything else is admitted only through
 `witness.recovery.RecoveryWitness`; `acc.anchor.VolumeAnchor` alone never admits. The chain carries, besides the entries above,
-"bind" (generation 1, commits to the database's provenance), "open" (a session begins) and "seal" (it ended with nothing
-unresolved and nothing unwitnessed). A state that does not end in "bind" or "seal" is never resumed. This
+"bind" (commits the chain to the database's provenance), "open" (a session begins) and "seal" (it ended with nothing
+unresolved and nothing unwitnessed). A state whose last of bind/open/seal/recover is "open" is not resumed. This
 module issues no external effect and does not touch the production effect gate."""
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 from witness import protocol as wp
-from witness import recovery
+from witness import recovery, wire
 
 from . import pgstore, store
 from .agent import AdapterDenied, _need
@@ -101,7 +105,7 @@ class WitnessedPgStore(pgstore.PgStore):
                 and type(witness) is not recovery.RecoveryWitness:
             raise AdapterDenied("REAL_WITNESS_NOT_ENABLED")
         self._w, self._wready, self._after, self._gated, self._started, self._pending = witness, False, None, False, False, None
-        self._verify, self._provenance = None, provenance_digest
+        self._verify, self._provenance, self._session_gen, self.head = None, provenance_digest, None, None
         if provenance_digest is not None:
             raw = connect()                                          # one connection: what is verified is what writes
             try:
@@ -156,6 +160,8 @@ class WitnessedPgStore(pgstore.PgStore):
             raise AdapterDenied(f["code"])
         rows = self._rows(db)
         _need(not any(r[1] == "halt" for r in rows), "DURABLE_HALT_RECORDED")
+        if self._session_gen is not None:                          # a recovered successor fences the session it replaced
+            _need(self._marker(rows) == ("open", self._session_gen), "SESSION_SUPERSEDED")
         try:
             w = self._w.read_all()
         except wp.WitnessUnavailable:
@@ -207,7 +213,12 @@ class WitnessedPgStore(pgstore.PgStore):
 
     # -- restart, halt ---------------------------------------------------------------------------------------------------
 
-    def start(self, provenance_attested=False):
+    @staticmethod
+    def _marker(rows):
+        """(kind, generation) of the last session marker."""
+        return next(((r[1], r[0]) for r in reversed(rows) if r[1] in ("bind", "open", "seal", "recover")), (None, 0))
+
+    def start(self, provenance_attested=False, grant=None):
         """Mandatory before any claim or attempt. Returns None when admitted, else the code that denies.
 
         With a `RecoveryWitness` the argument is ignored and the store proves it itself (`_recover`). With any other witness that
@@ -215,7 +226,14 @@ class WitnessedPgStore(pgstore.PgStore):
         With a test mock, `provenance_attested=True` stands in for that proof; every unresolved entry becomes AMBIGUOUS and the
         store halts (a restart never resumes or replays); a recorded halt is re-derived."""
         if type(self._w) is recovery.RecoveryWitness:
-            return self._recover()
+            code = self._recover()
+            if code == "UNSEALED_SESSION" and grant:
+                try:
+                    self._w.recover(grant)                          # the service checks key, expiry and the exact head
+                except (wp.WitnessRejected, wp.WitnessUnavailable):
+                    return "RECOVERY_REFUSED"
+                code = self._recover()
+            return code
         if provenance_attested is not True or getattr(self._w, "MOCK", False) is not True:
             return "PROVENANCE_UNATTESTED"                      # not started, nothing written
         with pgstore.PgStore._tx(self) as db:
@@ -253,46 +271,64 @@ class WitnessedPgStore(pgstore.PgStore):
             if flag:
                 return flag["code"]
             try:
-                code = wp.check_consistency(rows, self._w.independent())
+                w = self._w.independent()
             except wp.WitnessUnavailable:
                 return "WITNESS_UNAVAILABLE"                    # not evidence of anything: denied now, may be read later
-            if code is None:
-                try:
-                    self._w.read_all()
-                except wp.WitnessUnavailable:
-                    return "ANCHOR_DISAGREES"                   # the local copy is behind, ahead, damaged or missing
-            bound = rows and rows[0][1] == "bind" and rows[0][3] == f"bind:{self._provenance}"
-            if code is None and not bound:
-                return "WITNESS_NOT_BOUND"
+            if not any(r[1] == "bind" and r[3] == f"bind:{self._provenance}" for r in rows):
+                return "WITNESS_NOT_BOUND"                      # nothing written: adoption may still be in progress
+            self.head = w[-1] if w else None                    # what a recovery authority has to name
+            gen = len(rows)
+            if len(w) == gen + 1 and w[-1] == (gen + 1, wire.recover_digest(gen, rows[-1][6])):
+                self._pend(db, "recover", "-", f"recover:{gen}", 0, "-")        # only the service can have added this
+                db.execute("update wlog set state='DONE' where gen=?", (gen + 1,))
+                self._w.catch_up()
+                rows = self._rows(db)
+            code = wp.check_consistency(rows, w)
+            unresolved = any(r[7] != "DONE" for r in rows)
+            if self._marker(rows)[0] == "open" and code in (None, "BUSY"):
+                # nothing written: a session that is still alive is not disturbed. A grant cannot settle an unknown outcome
+                return "UNRESOLVED_AT_RESTART" if unresolved else "UNSEALED_SESSION"
             if code is None and any(r[1] == "halt" for r in rows):
                 code = "DURABLE_HALT_RECORDED"
-            if rows and rows[-1][1] not in ("bind", "seal") and code in (None, "BUSY"):
-                return "UNSEALED_SESSION"                       # nothing written: a session that is still alive is not disturbed
-            if code is None and any(r[7] != "DONE" for r in rows):
+            if code is None and unresolved:
                 code = "UNRESOLVED_AT_RESTART"
             if code:
                 db.execute("insert into whalt values(1, %s) on conflict do nothing" % ("'" + code + "'",))
                 return code
+            try:
+                self._w.read_all()
+            except wp.WitnessUnavailable:
+                return "ANCHOR_DISAGREES"                       # the local copy is behind, ahead, damaged or missing
             self._pend(db, "open", "-", f"open:{len(rows)}", 0, "-")
+        tok = self._pending
         try:
-            self._guarded(self._witness_it, self._pending, "DONE")
+            self._guarded(self._witness_it, tok, "DONE")
         except AdapterDenied as d:
             return d.code
-        self._started = True
+        self._session_gen, self._started = tok.gen, True
         return None
 
-    def bind(self):
-        """Once, for an unused database and an empty independent chain: generation 1 commits the chain to this database."""
+    def adopt(self):
+        """Once per database, by an operator: put this ledger's own entries on the empty independent chain, then "bind" it to the
+        database's provenance. Nothing is deleted, renumbered or reset, so every reservation, cancellation and finished job
+        stays. It can be run again after an interruption. It trusts the database as it is now: that it has not been restored
+        before this moment has to be checked from outside."""
         _need(type(self._w) is recovery.RecoveryWitness and self._provenance, "REAL_WITNESS_NOT_ENABLED")
-        with pgstore.PgStore._tx(self) as db:
-            used = any(db.execute(f"select 1 from {t} limit 1").fetchone() for t in ("wlog", "whalt", "jobs", "cancels"))
-            _need(not used, "DATABASE_NOT_UNUSED")
+        with pgstore.PgStore._tx(self) as db:                   # the writer lock is held throughout
+            rows = self._rows(db)
+            _need(not any(r[1] == "bind" for r in rows), "ALREADY_ADOPTED")
+            _need(db.execute("select 1 from whalt").fetchone() is None and all(r[7] == "DONE" for r in rows), "LEDGER_NOT_CLEAN")
+            _need(db.execute("select count(*) as n from cancels").fetchone()["n"] == sum(r[1] == "cancel" for r in rows),
+                  "LEDGER_NOT_CLEAN")
             try:
                 self._w.attest()
-                empty = self._w.read_all() == []
-            except wp.WitnessUnavailable:
+                local, have = self._w.anchored(), self._w.independent()
+                _need(wp.check_consistency(rows, local) is None, "ANCHOR_DISAGREES")
+                _need(have == local[:len(have)], "WITNESS_NOT_EMPTY")
+                for gen, digest in local[len(have):]:
+                    self._w.mirror(gen, digest)
+            except (wp.WitnessUnavailable, wp.WitnessRejected):
                 raise AdapterDenied("WITNESS_UNAVAILABLE") from None
-            _need(empty, "WITNESS_NOT_EMPTY")
             self._pend(db, "bind", "-", f"bind:{self._provenance}", 0, "-")
         self._guarded(self._witness_it, self._pending, "DONE")
 
@@ -317,7 +353,7 @@ class WitnessedPgStore(pgstore.PgStore):
         try:
             self._witness_it(self._pending, "DONE")
         except AdapterDenied:
-            pass
+            _need(type(self._w) is not recovery.RecoveryWitness, "STOP_NOT_DURABLE")
         raise AdapterDenied("OPERATOR_" + code)
 
     def integrity_halt(self):
@@ -381,7 +417,8 @@ class WitnessedPgStore(pgstore.PgStore):
         def after(db):
             if db.execute("select 1 from wlog where kind=? and key=?", (kind, key)).fetchone():
                 return                                                  # already bound
-            ok = self._started and not db.execute("select 1 from whalt").fetchone()
+            # an independent witness can also take a stop from a process with no session, so that no restore can undo it
+            ok = (self._started or type(self._w) is recovery.RecoveryWitness) and not db.execute("select 1 from whalt").fetchone()
             if ok:
                 try:
                     w = self._w.read_all()
@@ -440,6 +477,9 @@ class WitnessedPgStore(pgstore.PgStore):
         with self._gating(self._bind(box, "cancel", job_id, f"cancel:{job_id}", "-"), gated=False):
             super().cancel(job_id)
         self._bound(box, "CANCEL_UNWITNESSED")
+        if type(self._w) is recovery.RecoveryWitness:
+            r = self._db.execute("select state from wlog where kind='cancel' and key=?", (f"cancel:{job_id}",)).fetchone()
+            _need(r is not None and r["state"] == "DONE", "STOP_NOT_DURABLE")      # in force here, but a restore could undo it
 
     def acquire(self, job_id, owner, now, contract_sha256):
         """A takeover advances the fence (a new epoch), so it is a witnessed generation too: restoring a database from before it

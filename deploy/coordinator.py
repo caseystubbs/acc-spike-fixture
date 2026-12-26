@@ -1,5 +1,6 @@
 """Private coordinator process. `init` (once, migration role) creates the schema, the restricted runtime role and the anchor;
-`serve` polls GitHub read-only and dispatches queued jobs. Prints fixed codes and job ids only, never a URL or a secret."""
+`adopt` (once, operator) puts the existing ledger on the independent witness; `serve` polls GitHub read-only and dispatches
+queued jobs. Prints fixed codes, job ids and chain heads only, never a URL or a secret."""
 import os
 import re
 import signal
@@ -11,7 +12,8 @@ from acc import anchor, dispatch, pgstore, pgwitness, runner, store
 from acc.agent import AdapterDenied
 from acc.policy import load_policy
 from integration import config, http
-from witness import recovery
+from witness import recovery, wire
+from witnesslink import client
 
 ROLE, SCHEMA = "acc_runtime", "coord"
 LIMITS = store.Limits(300, 400, 20, (("anthropic", 300), ("openai", 100)))          # cents; nothing can be spent while gated
@@ -20,9 +22,19 @@ INTERVAL_SECONDS = 60
 PIN = recovery.Pin(config.REPO, "refs/heads/acc-state", "0c943003ed8711a9c5f53a0b1af365a21743722a", 6302535)
 
 
+FORBIDDEN = ("ACC_APP_C_PRIVATE_KEY", "ACC_APP_B_PRIVATE_KEY", "ACC_RECOVERY_KEY")
+
+
 def independent_witness(env):
-    """No reviewed production adapter exists: this process holds no identity that can write the witness. So: none."""
-    return None
+    """The witness service, if both settings are present. This process never holds the App key or the recovery key."""
+    if any(k in env for k in FORBIDDEN):
+        raise AdapterDenied("SIGNING_MATERIAL_PRESENT")
+    if "ACC_WITNESS_URL" not in env or "ACC_WITNESS_KEY" not in env:
+        return None
+    try:
+        return client.WitnessClient(env["ACC_WITNESS_URL"], wire.key(env["ACC_WITNESS_KEY"]))
+    except ValueError:
+        raise AdapterDenied("BAD_WITNESS_SETTINGS") from None
 
 
 class Clock:
@@ -62,13 +74,29 @@ def init(migration_url, runtime_password, anchor_path, connect=None):
     return digest
 
 
-def open_store(connect, anchor_path, digest, external=None):
+def open_store(connect, anchor_path, digest, external=None, grant=None):
     """Without an independent witness the store opens but admits nothing: the anchor and digest restore with the database."""
     witness = anchor.VolumeAnchor(anchor_path, digest)
     if external is not None:
         witness = recovery.RecoveryWitness(external, PIN, witness)
     s = pgwitness.WitnessedPgStore(connect, LIMITS, witness, provenance_digest=digest)
-    return s, s.start()
+    return s, s.start(grant=grant)
+
+
+def adopt(env):
+    external = independent_witness(env)
+    if external is None:
+        print("acc-coordinator: denied RECOVERY_WITNESS_NOT_CONFIGURED")
+        return 1
+    digest = env["ACC_PROVENANCE_SHA256"]
+    witness = recovery.RecoveryWitness(external, PIN, anchor.VolumeAnchor(env["ACC_ANCHOR_PATH"], digest))
+    s = pgwitness.WitnessedPgStore(_connector(env["ACC_DATABASE_URL"]), LIMITS, witness, provenance_digest=digest)
+    try:
+        s.adopt()
+    finally:
+        s.close()
+    print("acc-coordinator: adopted")
+    return 0
 
 
 def build_runner(s, pol):
@@ -122,9 +150,11 @@ def serve(env):
         return 1
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    s, halt = open_store(_connector(database), anchor_path, digest, external)
+    s, halt = open_store(_connector(database), anchor_path, digest, external, env.get("ACC_RECOVERY_GRANT"))
     print(f"acc-coordinator: started halt={halt or 'none'} effects=denied issues={",".join(map(str, issues))}", flush=True)
     if halt:
+        if halt == "UNSEALED_SESSION":                             # what the recovery authority signs, after checking for stops
+            print(f"acc-coordinator: recovery head {s.head[0]} {s.head[1]}", flush=True)
         return 1
     return run(s, http.GitHubRead(http.HttpGetTransport(token)), pol, issues, stop)
 
@@ -137,7 +167,9 @@ def main(argv, env):
             return 0
         if argv[1:] == ["serve"]:
             return serve(env)
-        print("usage: python -m deploy.coordinator init|serve")
+        if argv[1:] == ["adopt"]:
+            return adopt(env)
+        print("usage: python -m deploy.coordinator init|adopt|serve")
         return 2
     except KeyError as e:
         print(f"acc-coordinator: missing setting {e.args[0]}")

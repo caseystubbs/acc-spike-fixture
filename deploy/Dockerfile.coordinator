@@ -8,5 +8,6 @@ RUN pip install --require-hashes --only-binary=:all: -r requirements-coordinator
 COPY acc/ acc/
 COPY integration/ integration/
 COPY witness/ witness/
+COPY witnesslink/ witnesslink/
 COPY deploy/ deploy/
 CMD ["python", "-B", "-m", "deploy.coordinator", "serve"]

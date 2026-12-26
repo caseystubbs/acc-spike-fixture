@@ -124,7 +124,7 @@ class Harness(unittest.TestCase):
         self.read = Read([issue(5)], {5: [assigned(5, the_job())]})
         self.chain = chain_mock.Chain(coordinator.PIN)
         first = self.store(self.connect("acc_runtime"))
-        first.bind()
+        first.adopt()
         first.close()
 
     def store(self, connect):
@@ -208,7 +208,7 @@ class Coordinator(Harness):
         s.attempt(lease, now, "develop", "1", provider="anthropic", cents=60)
         s.close()
         s, halt, out = self.dispatch()
-        self.assertEqual(halt, "UNSEALED_SESSION")
+        self.assertEqual(halt, "UNRESOLVED_AT_RESTART")
         self.assertEqual(out, [("job-5", "DENIED", "NOT_STARTED")])
         self.assertEqual(s.spend()["total_cents"], 60)                                       # never released
 
