@@ -1,0 +1,104 @@
+{
+ "note": "TEST DATA. Invented jobs for offline tests and layout checks.",
+ "jobs": [
+  {
+   "issue": {
+    "number": 901,
+    "title": "Example: add CSV export"
+   },
+   "comments": [
+    {
+     "id": 1,
+     "created_at": "2026-01-05T09:00:00Z",
+     "updated_at": "2026-01-05T09:00:00Z",
+     "user": {
+      "login": "caseystubbs"
+     },
+     "performed_via_github_app": {
+      "id": 1236702
+     },
+     "body": "DASHBOARD-STATUS-V1 {\"job\": 901, \"stage\": \"In review\", \"owner\": \"ChatGPT\", \"next\": \"Review PR\", \"pr\": 911, \"head\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    },
+    {
+     "id": 2,
+     "created_at": "2026-01-05T10:00:00Z",
+     "updated_at": "2026-01-05T10:00:00Z",
+     "user": {
+      "login": "caseystubbs"
+     },
+     "performed_via_github_app": {
+      "id": 1144995
+     },
+     "body": "DASHBOARD-STATUS-V1 {\"job\": 901, \"stage\": \"Changes requested\", \"owner\": \"Claude\", \"next\": \"Fix the empty-file case\", \"pr\": 911, \"head\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    }
+   ],
+   "pull": {
+    "number": 911,
+    "head": {
+     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "repo": {
+      "full_name": "caseystubbs/acc-spike-fixture"
+     }
+    }
+   }
+  },
+  {
+   "issue": {
+    "number": 902,
+    "title": "Example: tidy the settings page"
+   },
+   "comments": [
+    {
+     "id": 3,
+     "created_at": "2026-01-05T11:00:00Z",
+     "updated_at": "2026-01-05T11:00:00Z",
+     "user": {
+      "login": "caseystubbs"
+     },
+     "performed_via_github_app": {
+      "id": 1144995
+     },
+     "body": "DASHBOARD-STATUS-V1 {\"job\": 902, \"stage\": \"Approved\", \"owner\": \"Casey\", \"next\": \"Decide whether to merge\", \"pr\": 912, \"head\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}"
+    }
+   ],
+   "pull": {
+    "number": 912,
+    "head": {
+     "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "repo": {
+      "full_name": "caseystubbs/acc-spike-fixture"
+     }
+    }
+   }
+  },
+  {
+   "issue": {
+    "number": 903,
+    "title": "Example: approval overtaken by a new push"
+   },
+   "comments": [
+    {
+     "id": 4,
+     "created_at": "2026-01-05T12:00:00Z",
+     "updated_at": "2026-01-05T12:00:00Z",
+     "user": {
+      "login": "caseystubbs"
+     },
+     "performed_via_github_app": {
+      "id": 1144995
+     },
+     "body": "DASHBOARD-STATUS-V1 {\"job\": 903, \"stage\": \"Approved\", \"owner\": \"Casey\", \"next\": \"Decide whether to merge\", \"pr\": 913, \"head\": \"cccccccccccccccccccccccccccccccccccccccc\"}"
+    }
+   ],
+   "pull": {
+    "number": 913,
+    "head": {
+     "sha": "dddddddddddddddddddddddddddddddddddddddd",
+     "repo": {
+      "full_name": "caseystubbs/acc-spike-fixture"
+     }
+    }
+   }
+  }
+ ]
+}
