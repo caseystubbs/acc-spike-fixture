@@ -345,15 +345,15 @@ SOURCE_FILES = MappingProxyType({
 # Seventh reviewed template (the one bounded P1F job, PR #56: it adds workflows, which only an exact template can allow). Exact
 # set, added only, this base and head only, and the exact raw diff.
 P1F_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
-P1F_HEAD = "b687848ea37e4a931b122c7ea3bd6ea75af53aa8"
-P1F_DIFF_SHA256 = "4bdfb48b520d23d9879d8b4b64899efb726cf044b0535161e3aa00ce07c2a657"
+P1F_HEAD = "1d84065b4ca00e2819fa2727bce59289fdae0e6b"
+P1F_DIFF_SHA256 = "906b7221af73319b23f25ce8d6d1781d74799ab4d101929ef74be9eb623d1eaa"
 P1F_FILES = MappingProxyType({
     ".github/workflows/acc-p1f-preflight.yml": ("added", "9b9e3145f85a19da48842a27eb59c8de5365d5a2ae1118e01f8bf03930913832"),
     ".github/workflows/acc-p1f.yml": ("added", "ffe023388a841fbeee9d0c52a28c51ab35e05c1ae0b5aef1223a6935da9f85ad"),
     "p1f/README.md": ("added", "6f8b04e68e2956c6917e326af14ed5c5130b9ce9acf0f2501bfeee27e5c0ed31"),
     "p1f/__init__.py": ("added", "04c6ce6d27a9090e49e336478cf77424e4ffa4c36a182cfbe7b7f8464bb917a7"),
     "p1f/controller.py": ("added", "6ecbddfc6a1df2b584c9c2691cd321039a2bc89ea99582b80e4f483677b1b44e"),
-    "tests/test_p1f.py": ("added", "fae861ff3796fd8464bdcb54034fdae3003f32daf8dd8d3972a048215c6d72f9"),
+    "tests/test_p1f.py": ("added", "4d8025a3886e22e4f66e1d777af8aff033b2a2c41294a65323fa98a030f519ed"),
 })
 # The only two paths that job's own pull request may add. Judged like any STACK change: it still needs its own receipt.
 FIXTURE_FILES = frozenset({"fixture/money.py", "fixture/test_money.py"})
