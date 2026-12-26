@@ -13,9 +13,9 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
 3. `start` accepts only that exact receipt. It creates an environment, an agent and a budgeted session **with no message**,
    reads all three back and compares network rules, agent version, tools, mount, metadata, budget and zero cost. A repeated,
    unknown or contradictory tool setting is refused. Only then
-   is the one message sent. Nothing unverified is ever interrupted.
-4. Every read, download and interrupt requires the session the journal recorded as verified, checked before any request
-   names it, and the provider's metadata must still be this job's. The only event that can be sent later is one interrupt.
+   is the one message sent. The only thing an unverified session can be sent is a stop (below).
+4. Every read and download requires the session the journal recorded as verified, checked before any request names it,
+   and the provider's metadata must still be this job's. The only event that can be sent later is one interrupt (below).
 
 | Rule | Behaviour |
 |---|---|
@@ -39,12 +39,32 @@ which a file inside the base cannot name; base and tree come from containment. `
 a takeover needs a new approval. Limits: a success check cannot be withdrawn (only a later commit on `main` voids it);
 squash and rebase merges are refused; the gate approves a diff, so whoever issues its receipt must read the file list.
 
+## The last check before each write
+For each of the five changes the transport connects, then `authenticate` reads the approval from GitHub again (stale,
+changed, malformed or unreadable refuses), then `Store.admit` checks in one transaction, after the lock (and witness):
+lease, fence, stop, cancel, deadline, reservations, source receipt, and **this request's intent**: open, in this epoch,
+by this holder, with the same method, path, byte count, body digest and scope (which carries the approval digest), and on
+the witnessed store recorded `DONE` in the chain by this holder. A runner whose adapter has a journal admits no write
+that names no intent. Then the bytes are written. **This is not atomic across GitHub, the database and the provider:** a
+change after its own read is not seen, and bytes already written cannot be recalled. The reads run inside the request's
+60-second deadline. An adapter run under the runner must use `StoreJournal` on the runner's store.
+
 ## Write intents and receipts: `StoreJournal`
 One row per job and step in the existing `attempts` table (no schema change, so the database's pinned provenance digest is
-unchanged), free of cost. The intent holds the method, path, byte count and body digest and is written under the lease,
-epoch and stop checks before the request; the receipt is added once by the same holder. On the witnessed store both are
-bound into the witnessed chain, and rows that disagree with it either way are refused (`JOURNAL_MISMATCH`, sticky).
-**The interrupt is the one exception:** its intent is recorded when it can be, and it is sent even when it cannot.
+unchanged), free of cost. The intent is written under the lease, epoch and stop checks before the request. The receipt is
+added once, by the same holder and epoch, onto the intent that was sent; **it never creates one**. The single local fact
+(`verified`, no request behind it) has its own record shape. A missing, altered or malformed record that is read is a sticky
+`JOURNAL_MISMATCH`: the job's halt, and on the witnessed store, which also binds rows into its chain both ways, the
+store-wide halt. A plain SQLite or PostgreSQL store has nothing to compare with: it sees the loss of the intent being
+admitted or answered, not of an older one.
+
+## The stop (interrupt): best effort, not exactly once
+Each call sends at most one `user.interrupt`; **calls are not deduplicated**, so two calls send two. The provider is not
+proven to treat a repeat as harmless. Its intent is recorded when it can be (once per job, never a receipt) and it is sent
+even when it cannot. The provider must first describe the session as this job's. A session the journal records as another
+is never named. If the journal cannot be read, or has no verified record while the provider says the session is running,
+the provider's description alone suffices. It starts nothing and spends nothing. It cannot help when the answer to the paid
+message was lost: the runner then has no session id to stop, and only the session budget bounds it.
 
 ## BLOCKER: no independent non-rollback record or stop
 The anchor is a file on the coordinator's volume. A database restored alone is detected. **Database and anchor restored to

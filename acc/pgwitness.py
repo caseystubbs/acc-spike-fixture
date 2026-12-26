@@ -261,15 +261,21 @@ class WitnessedPgStore(pgstore.PgStore):
 
     # -- admission of an external change --------------------------------------------------------------------------------
 
-    def admit(self, lease, clock, open_, done=()):
+    def admit(self, lease, clock, open_, done=(), send=None):
         """The same single transaction, gated: halts and witness agreement first, then the job and the records."""
         def run():
             with self._gating():
-                super(WitnessedPgStore, self).admit(lease, clock, open_, done)
+                super(WitnessedPgStore, self).admit(lease, clock, open_, done, send)
         self._guarded(run)
 
-    def _admit_rows(self, db, lease, clock, open_, done):
-        super()._admit_rows(db, lease, clock, open_, done)
+    def _admit_rows(self, db, lease, clock, open_, done, send=None):
+        super()._admit_rows(db, lease, clock, open_, done, send)
+        if send is not None:                                      # and that exact intent was witnessed by this holder
+            step, body = send
+            w = db.execute("select state, session from wlog where kind='intent' and key=?",
+                           (_send_key(lease.job_id, step, {"intent": body, "holder": lease.owner}),)).fetchone()
+            _need(w is not None and w["state"] == "DONE" and w["session"] == f"{lease.owner}:{lease.epoch}",
+                  "JOURNAL_MISMATCH")
         for kind, key in open_:
             self.admission_check(lease, kind, key)(db)           # the witnessed admission itself, not only a consistent chain
         for kind, key, _ in done:
@@ -280,13 +286,20 @@ class WitnessedPgStore(pgstore.PgStore):
 
     # -- outbound write intents and receipts, each bound into the witnessed chain ---------------------------------------
 
+    def _journal_fault(self, job_id):
+        self._latch("JOURNAL_MISMATCH")
+
     def send_intent(self, lease, clock, step, body):
-        key = _send_key(lease.job_id, step, {"intent": body})
+        key = _send_key(lease.job_id, step, {"intent": body, "holder": lease.owner})
         self._witnessed_send("intent", lease, key, lambda: super(WitnessedPgStore, self).send_intent(lease, clock, step, body))
 
-    def send_receipt(self, lease, clock, step, body):
+    def send_note(self, lease, clock, step, body):
+        key = _send_key(lease.job_id, step, {"local": body, "holder": lease.owner})
+        self._witnessed_send("local", lease, key, lambda: super(WitnessedPgStore, self).send_note(lease, clock, step, body))
+
+    def send_receipt(self, lease, clock, step, body, intent=None):
         def write():
-            super(WitnessedPgStore, self).send_receipt(lease, clock, step, body)
+            super(WitnessedPgStore, self).send_receipt(lease, clock, step, body, intent)
 
         def key(db):
             a = db.execute("select result from attempts where job_id=? and kind='send' and akey=?",
@@ -307,16 +320,18 @@ class WitnessedPgStore(pgstore.PgStore):
     def _sends_intact(self, db, job_id):
         """The rows and the witnessed chain must say the same, both ways: a row removed, edited or taken back to an earlier
         state (a partial restore) is a mismatch. A restore of database and witness together is NOT detected here."""
-        want = set()
-        for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send'", (job_id,)).fetchall():
-            got = json.loads(a["result"])
-            want.add(("intent", _send_key(job_id, a["akey"], {"intent": got["intent"]})))
+        rows, want = super()._sends_intact(db, job_id), set()
+        for step, got in rows.items():
+            if "local" in got:
+                want.add(("local", _send_key(job_id, step, got)))
+                continue
+            want.add(("intent", _send_key(job_id, step, {"intent": got["intent"], "holder": got["holder"]})))
             if "receipt" in got:
-                want.add(("receipt", _send_key(job_id, a["akey"], got)))
-            _need(("receipt" in got) == (a["state"] == "DONE"), "JOURNAL_MISMATCH")
+                want.add(("receipt", _send_key(job_id, step, got)))
         have = {(w["kind"], w["key"]) for w in db.execute(
-            "select kind, key from wlog where job=? and kind in ('intent','receipt')", (job_id,)).fetchall()}
+            "select kind, key from wlog where job=? and kind in ('intent','receipt','local')", (job_id,)).fetchall()}
         _need(want == have, "JOURNAL_MISMATCH")
+        return rows
 
     # -- the witnessed pre-effect operations --------------------------------------------------------------------------
 

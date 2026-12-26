@@ -26,6 +26,7 @@ from . import broker
 from .agent import AdapterDenied, _need
 
 LEASE_SECONDS = 120
+LOCAL_STEPS = frozenset({"verified"})       # send-journal facts that no request and no answer stand behind
 TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN", "PAUSED", "EXPIRED"})
 _JOB = re.compile(r"job-[0-9]{1,9}")
 _SHA64 = re.compile(r"[0-9a-f]{64}")
@@ -134,15 +135,18 @@ class Store:
 
     # -- admission of an external change --------------------------------------------------------------------------------
 
-    def admit(self, lease, clock, open_, done=()):
+    def admit(self, lease, clock, open_, done=(), send=None):
         """One transaction under the writer lock, immediately before an external change: the trusted clock is read only after
         the lock (and, on the witnessed store, the witness) has been waited for; then the lease and its fence, the halt,
         cancellation and deadline; then exactly these records. `open_` is (kind, key) of attempts STARTED in this epoch;
-        `done` is (kind, key, result) of attempts finished in this epoch with exactly that result, also in the checkpoint."""
-        with self._tx() as db:
-            self._admit_rows(db, lease, clock, open_, done)
+        `done` is (kind, key, result) of attempts finished in this epoch with exactly that result, also in the checkpoint;
+        `send` is (step, intent) of the one request about to be written, whose intent must be open exactly as given."""
+        def run():
+            with self._tx() as db:
+                self._admit_rows(db, lease, clock, open_, done, send)
+        self._checked(lease.job_id, run)
 
-    def _admit_rows(self, db, lease, clock, open_, done):
+    def _admit_rows(self, db, lease, clock, open_, done, send=None):
         now = clock.now()
         self._tick(db, now)
         job = self._fence(db, lease, now)
@@ -158,50 +162,102 @@ class Store:
             _need(a is not None and a["state"] == "DONE" and a["epoch"] == lease.epoch and a["result"] is not None
                   and json.loads(a["result"]) == result and json.loads(job["data"]).get(kind) == result,
                   "SOURCE_RECEIPT_MISMATCH")
+        if send is not None:
+            step, body = send
+            self._sends_intact(db, lease.job_id)
+            a = row("send", step)
+            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch
+                  and json.loads(a["result"]) == {"intent": body, "holder": lease.owner}, "JOURNAL_MISMATCH")
 
     # -- outbound write intents and receipts ------------------------------------------------------------------------------
     # One row per (job, step) in the existing attempts table (kind "send", free, so no schema or spend change): the intent is
     # written before the request, the receipt after the response. A row without a receipt is unknown and is never re-sent.
+    # A local fact (LOCAL_STEPS) has no request and its own shape. A missing or malformed record is a sticky stop.
+
+    def _checked(self, job_id, fn):
+        try:
+            return fn()
+        except AdapterDenied as d:
+            if d.code == "JOURNAL_MISMATCH":
+                self._journal_fault(job_id)                        # after the failed transaction has rolled back
+            raise
+
+    def _journal_fault(self, job_id):
+        with self._tx() as db:
+            db.execute("update jobs set halt=coalesce(halt,'JOURNAL_MISMATCH') where job_id=?", (job_id,))
+
+    def _add_send(self, lease, clock, step, state, record):
+        def run():
+            with self._tx() as db:
+                now = clock.now()
+                self._tick(db, now)
+                self._fence(db, lease, now)
+                self._sends_intact(db, lease.job_id)
+                _need(db.execute("select 1 from attempts where job_id=? and kind='send' and akey=?",
+                                 (lease.job_id, step)).fetchone() is None, "ALREADY_RECORDED")
+                db.execute("insert into attempts(job_id, kind, akey, state, provider, reserved, counted, epoch, result) "
+                           "values(?,'send',?,?,'none',0,0,?,?)",
+                           (lease.job_id, step, state, lease.epoch, json.dumps(record, sort_keys=True)))
+        self._checked(lease.job_id, run)
 
     def send_intent(self, lease, clock, step, body) -> None:
-        _need(type(step) is str and _IDEM.fullmatch(step) and type(body) is dict, "BAD_ATTEMPT")
-        with self._tx() as db:
-            now = clock.now()
-            self._tick(db, now)
-            self._fence(db, lease, now)
-            self._sends_intact(db, lease.job_id)
-            _need(db.execute("select 1 from attempts where job_id=? and kind='send' and akey=?",
-                             (lease.job_id, step)).fetchone() is None, "ALREADY_RECORDED")
-            db.execute("insert into attempts(job_id, kind, akey, state, provider, reserved, counted, epoch, result) "
-                       "values(?,'send',?,'STARTED','none',0,0,?,?)",
-                       (lease.job_id, step, lease.epoch, json.dumps({"intent": body}, sort_keys=True)))
+        _need(type(step) is str and _IDEM.fullmatch(step) and step not in LOCAL_STEPS and type(body) is dict, "BAD_ATTEMPT")
+        self._add_send(lease, clock, step, "STARTED", {"intent": body, "holder": lease.owner})
 
-    def send_receipt(self, lease, clock, step, body) -> None:
-        """Associate the response with its intent: same holder, same epoch, once."""
+    def send_note(self, lease, clock, step, body) -> None:
+        """A fact established here, with no request of its own. It never stands for a provider's answer."""
+        _need(step in LOCAL_STEPS and type(body) is dict, "BAD_ATTEMPT")
+        self._add_send(lease, clock, step, "DONE", {"local": body, "holder": lease.owner})
+
+    def send_receipt(self, lease, clock, step, body, intent=None) -> None:
+        """Associate the response with its intent: same holder, same epoch, once, and (`intent`) the one that was sent. An
+        answer never creates the intent it lacks."""
         _need(type(body) is dict, "BAD_ATTEMPT")
-        with self._tx() as db:
-            now = clock.now()
-            self._tick(db, now)
-            self._fence(db, lease, now, stop=False)
-            self._sends_intact(db, lease.job_id)
-            a = db.execute("select state, epoch, result from attempts where job_id=? and kind='send' and akey=?",
-                           (lease.job_id, step)).fetchone()
-            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch, "ATTEMPT_NOT_OPEN")
-            db.execute("update attempts set state='DONE', actual=0, result=? where job_id=? and kind='send' and akey=?",
-                       (json.dumps({**json.loads(a["result"]), "receipt": body}, sort_keys=True), lease.job_id, step))
+
+        def run():
+            with self._tx() as db:
+                now = clock.now()
+                self._tick(db, now)
+                self._fence(db, lease, now, stop=False)
+                self._sends_intact(db, lease.job_id)
+                a = db.execute("select state, epoch, result from attempts where job_id=? and kind='send' and akey=?",
+                               (lease.job_id, step)).fetchone()
+                _need(a is not None, "JOURNAL_MISMATCH")
+                got = json.loads(a["result"])
+                _need(a["state"] == "STARTED" and a["epoch"] == lease.epoch and got["holder"] == lease.owner,
+                      "ATTEMPT_NOT_OPEN")
+                _need(intent is None or got["intent"] == intent, "JOURNAL_MISMATCH")
+                db.execute("update attempts set state='DONE', actual=0, result=? where job_id=? and kind='send' and akey=?",
+                           (json.dumps({**got, "receipt": body}, sort_keys=True), lease.job_id, step))
+        self._checked(lease.job_id, run)
 
     def send_record(self, job_id, step):
-        """(intent, receipt or None), or None if nothing was ever intended. Records that disagree raise."""
-        with self._tx() as db:
-            self._sends_intact(db, job_id)
-            a = db.execute("select result from attempts where job_id=? and kind='send' and akey=?", (job_id, step)).fetchone()
-        if a is None:
-            return None
-        got = json.loads(a["result"])
-        return got["intent"], got.get("receipt")
+        """(intent or None, receipt or local fact or None), or None if nothing was ever written. Bad records raise."""
+        def run():
+            with self._tx() as db:
+                return self._sends_intact(db, job_id).get(step)
+        got = self._checked(job_id, run)
+        return None if got is None else (got.get("intent"), got.get("receipt", got.get("local")))
 
     def _sends_intact(self, db, job_id):
-        """Nothing outside this database to compare with. The witnessed store overrides this."""
+        """{step: record} of the job's rows, each well formed. The witnessed store also compares them with its chain."""
+        out = {}
+        for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send'", (job_id,)).fetchall():
+            try:
+                got = json.loads(a["result"])
+                keys = set(got) - {"holder"}
+                if keys == {"local"}:
+                    ok = a["akey"] in LOCAL_STEPS and type(got["local"]) is dict and a["state"] == "DONE"
+                else:
+                    done = keys == {"intent", "receipt"}
+                    ok = (done or keys == {"intent"}) and type(got["intent"]) is dict \
+                        and a["state"] in (("DONE",) if done else ("STARTED", "AMBIGUOUS"))
+                ok = ok and type(got["holder"]) is str
+            except Exception:  # noqa: BLE001  unparsable, not an object or a field missing
+                ok = False
+            _need(ok, "JOURNAL_MISMATCH")
+            out[a["akey"]] = got
+        return out
 
     # -- jobs ----------------------------------------------------------------------------------------------------------
 

@@ -62,7 +62,7 @@ class Cases:
         self.denied("ALREADY_RECORDED", s.send_intent, lease, Fixed(), "agent", {"request": 2})
         s.send_receipt(lease, Fixed(), "agent", {"id": "agent_1"})
         self.denied("ATTEMPT_NOT_OPEN", s.send_receipt, lease, Fixed(), "agent", {"id": "agent_2"})
-        self.denied("ATTEMPT_NOT_OPEN", s.send_receipt, lease, Fixed(), "session", {"id": "x"})   # never intended
+        self.denied("JOURNAL_MISMATCH", s.send_receipt, lease, Fixed(), "session", {"id": "x"})   # never intended
         self.assertEqual(s.send_record(JOB, "agent"), ({"request": 1}, {"id": "agent_1"}))
         self.assertIsNone(s.send_record(JOB, "session"))
         self.assertEqual(s.spend(JOB)["total_cents"], 0)                               # records reserve and free nothing
@@ -72,6 +72,47 @@ class Cases:
         s.send_intent(lease, Fixed(), "agent", {})
         self.sql(f"update attempts set epoch=9 where job_id='{JOB}' and kind='send'")
         self.denied("ATTEMPT_NOT_OPEN", s.send_receipt, lease, Fixed(), "agent", {"id": "x"})
+
+    def test_a_bad_record_found_on_a_read_stops_later_writes(self):
+        s, lease = self.fresh()
+        s.send_intent(lease, Fixed(), "agent", {})
+        self.sql(f"update attempts set result='[1]' where job_id='{JOB}' and kind='send'")
+        self.denied("JOURNAL_MISMATCH", s.send_record, JOB, "agent")
+        if isinstance(s, pgwitness.WitnessedPgStore):
+            self.assertEqual(s.integrity_halt(), "JOURNAL_MISMATCH")                 # the read itself latched store-wide
+        self.sql(f"delete from attempts where job_id='{JOB}' and kind='send'")       # putting it "right" changes nothing
+        self.denied("JOURNAL_MISMATCH", s.send_intent, lease, Fixed(), "session", {})
+
+    def test_only_a_named_local_fact_stands_without_a_request(self):
+        s, lease = self.fresh()
+        self.denied("BAD_ATTEMPT", s.send_note, lease, Fixed(), "agent", {})
+        self.denied("BAD_ATTEMPT", s.send_intent, lease, Fixed(), "verified", {})
+        s.send_note(lease, Fixed(), "verified", {"id": "s"})
+        self.assertEqual(s.send_record(JOB, "verified"), (None, {"id": "s"}))
+        self.denied("ALREADY_RECORDED", s.send_note, lease, Fixed(), "verified", {"id": "t"})
+        self.denied("ATTEMPT_NOT_OPEN", s.send_receipt, lease, Fixed(), "verified", {"id": "t"})
+
+    def test_an_answer_must_match_the_intent_that_was_sent(self):
+        s, lease = self.fresh()
+        s.send_intent(lease, Fixed(), "agent", {"request": 1})
+        self.denied("JOURNAL_MISMATCH", s.send_receipt, lease, Fixed(), "agent", {"id": "a"}, {"request": 2})
+
+    def test_an_answer_from_anyone_but_the_holder_that_wrote_the_intent_is_refused(self):
+        s, lease = self.fresh()
+        s.send_intent(lease, Fixed(), "agent", {})
+        self.sql(f"""update attempts set result='{{"intent": {{}}, "holder": "q"}}' where job_id='{JOB}' and kind='send'""")
+        code = "JOURNAL_MISMATCH" if isinstance(s, pgwitness.WitnessedPgStore) else "ATTEMPT_NOT_OPEN"
+        self.denied(code, s.send_receipt, lease, Fixed(), "agent", {"id": "x"})
+
+    def test_admission_needs_the_exact_open_intent(self):
+        s, lease = self.fresh()
+        s.send_intent(lease, Fixed(), "agent", {"request": 1})
+        s.admit(lease, Fixed(), [], send=("agent", {"request": 1}))
+        for send in (("agent", {"request": 2}), ("session", {"request": 1})):
+            self.reset()
+            s, lease = self.fresh()
+            s.send_intent(lease, Fixed(), "agent", {"request": 1})
+            self.denied("JOURNAL_MISMATCH", s.admit, lease, Fixed(), [], (), send)
 
     def test_a_cancel_expiry_or_stale_holder_records_nothing(self):
         for name, code in (("cancel", "JOB_CANCELLED"), ("expiry", "LEASE_EXPIRED"), ("owner", "LEASE_LOST")):
@@ -242,6 +283,13 @@ class Witnessed(Postgres):
         self.denied("WITNESS_UNAVAILABLE", s.send_receipt, lease, Fixed(), "agent", {"id": "a"})
         self.denied("WITNESS_UNAVAILABLE", s.send_intent, lease, Fixed(), "session", {})
 
+    def test_an_intent_the_chain_does_not_call_witnessed_admits_nothing(self):
+        s, lease = self.fresh()
+        s.send_intent(lease, Fixed(), "agent", {})
+        self.sql("update wlog set state='AMBIGUOUS' where kind='intent'")
+        self.denied("JOURNAL_MISMATCH", s.admit, lease, Fixed(), [], (), ("agent", {}))
+        self.assertEqual(s.integrity_halt(), "JOURNAL_MISMATCH")
+
     def before_and_after(self):
         """A database copy and a witness copy taken before an intent, then the intent."""
         s, lease = self.fresh()
@@ -284,7 +332,7 @@ class Sending(td.World):
         holder, clock = [], Clock()
         journal = dt.StoreJournal(s, clock, lambda: holder[0]._lease if holder else None)
         self.github.approve(td.manifest(self.github, epoch=epoch))
-        a = self.adapter(journal=journal, may_send=lambda: holder[0].may_send())
+        a = self.adapter(journal=journal, may_send=lambda send=None: holder[0].may_send(send))
         with gate():
             holder.append(runner.Runner(s, b.ledger(s), clock, POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
                                         reviewer=SeqReviewer("APPROVE"), remote=FakeRemote(), checks=FakeChecks(APP),
@@ -353,6 +401,154 @@ class Sending(td.World):
         got = r.start(td.JC, JOB, "k-1")
         self.assertEqual(got["code"], "LIVE_DISABLED", got)
         self.assertEqual((self.server.log, self.github.source_reads(), self.backend.sql(SENDS % JOB)), ([], [], ""))
+
+
+    def reset(self):
+        self.server.log.clear()
+        self.server.ran, self.server.override = False, {}
+        self.connections, self.wrote, self.while_connecting = 0, {}, (0, None)
+        self.github = td.FakeGitHub()
+
+    def write_connections(self):
+        """The connection numbers of the five changes, taken from one clean run."""
+        self.reset()
+        r, _, _ = self.job()
+        self.assertEqual(r.start(td.JC, JOB, "k-1")["outcome"], "DONE")
+        out = [(n, path) for n, (method, path) in sorted(self.wrote.items()) if method == "POST"]
+        self.assertEqual(len(out), 5)
+        return out
+
+    def during(self, step, change):
+        """Run the job, applying `change` while the connection of that write is open and nothing is written on it."""
+        number = self.writes[step][0]
+        self.reset()
+        r, s, a = self.job()
+        self.while_connecting = (number, change)
+        got = r.start(td.JC, JOB, "k-1")
+        self.assertGreaterEqual(self.connections, number, got)
+        self.assertNotEqual(got["outcome"], "DONE", got)
+        self.assertEqual(self.server.posts(), [path for _, path in self.writes[:step]], got)     # not it, nor anything after
+        return r, s, got
+
+    def test_an_approval_that_changes_while_connecting_stops_that_write_and_all_later_ones(self):
+        def check(**over):
+            return lambda g: g.checks.__setitem__(0, {**g.checks[0], **over})
+
+        def forged(g):
+            kept = next(r["sha"] for r in g.tree if r["path"] == td.MANIFEST_PATH)
+            g.blobs[kept] = g.manifest_bytes.replace(b'"epoch": 1', b'"epoch": 2')
+
+        def unreadable(g):
+            g.json = lambda path: (_ for _ in ()).throw(OSError("authority gone"))
+        changes = {
+            "main moved": lambda g: setattr(g, "head", "f" * 40),
+            "head tree": lambda g: setattr(g, "head_tree", "e" * 40),
+            "check failed": check(conclusion="failure"),
+            "another check": lambda g: g.checks.append({**g.checks[0], "id": 9}),
+            "checks cut short": lambda g: setattr(g, "check_total", 2),
+            "check malformed": lambda g: g.checks.__setitem__(0, {"name": "acc/gate"}),
+            "manifest forged": forged,
+            "authority gone": unreadable,
+        }
+        self.writes = self.write_connections()
+        for step in range(5):
+            for name, change in changes.items():
+                _, s, _ = self.during(step, lambda change=change: change(self.github))
+                self.assertIsNone(s.send_record(JOB, STEPS[step])[1], (step, name))          # unknown, never answered
+
+    def edit_row(self, step, change):
+        where = f"where job_id='{JOB}' and kind='send' and akey='{STEPS[step]}'"
+        if change is None:
+            return self.backend.sql(f"delete from attempts {where}")
+        state, epoch, result = self.backend.sql(f"select state, epoch, result from attempts {where}").split("|", 2)
+        row = {"state": state, "epoch": int(epoch), "result": json.loads(result)}
+        change(row)
+        text = row["result"] if type(row["result"]) is str else json.dumps(row["result"], sort_keys=True)
+        self.backend.sql(f"update attempts set state='{row['state']}', epoch={row['epoch']}, result='{text}' {where}")
+
+    def test_an_intent_lost_or_altered_while_connecting_stops_that_write_and_stays_stopped(self):
+        def request(key, value):
+            return lambda row: row["result"]["intent"]["request"].__setitem__(key, value)
+        changes = {
+            "deleted": None,
+            "method": request("method", "PUT"),
+            "path": request("path", "/v1/other"),
+            "digest": request("body_sha256", "0" * 64),
+            "bytes": request("bytes", 1),
+            "scope": lambda row: row["result"]["intent"]["scope"].__setitem__("manifest", "0" * 64),
+            "holder": lambda row: row["result"].__setitem__("holder", "q"),
+            "epoch": lambda row: row.__setitem__("epoch", 9),
+            "closed": lambda row: (row.__setitem__("state", "DONE"), row["result"].__setitem__("receipt", {"value": "x"})),
+            "unknown": lambda row: row.__setitem__("state", "AMBIGUOUS"),
+            "made local": lambda row: row.__setitem__("result", {"local": {}, "holder": "p"}),
+            "malformed": lambda row: row.__setitem__("result", "nonsense"),
+        }
+        self.writes = self.write_connections()
+        for step in range(5):
+            for name, change in changes.items():
+                r, s, got = self.during(step, lambda change=change: self.edit_row(step, change))
+                self.assertEqual(self.latched(s), "JOURNAL_MISMATCH", (step, name, got))
+                if step:                                                 # the paid turn stays counted, nothing is freed
+                    self.assertEqual(s.spend(JOB)["by_provider"]["anthropic"], 80, (step, name))
+                left = self.backend.sql(SENDS % JOB)
+                self.assertNotIn('"local": true', left)                  # nothing was made up to fill the gap
+                if change is None:
+                    self.assertNotIn(STEPS[step] + "|", left, (step, name))
+
+    def test_an_answer_never_creates_the_intent_it_lacks(self):
+        def lose(h):
+            self.edit_row(2, None)
+            h.send(200, json.dumps(self.server.reply("POST", "/v1/agents", "", h.server.log[-1][3])).encode())
+        self.reset()
+        r, s, a = self.job()
+        self.server.override = {("POST", "/v1/agents"): lose}
+        got = r.start(td.JC, JOB, "k-1")
+        self.assertEqual(got["outcome"], "NEEDS_HUMAN", got)
+        self.assertEqual(len(self.server.posts()), 3)
+        self.assertNotIn("agent|", self.backend.sql(SENDS % JOB))
+        self.assertEqual(self.latched(s), "JOURNAL_MISMATCH")
+
+    def latched(self, s):
+        """The sticky stop: the job's own, or on the witnessed store the store-wide one."""
+        return s.integrity_halt() if self.backend_class is Witnessed else s.job(JOB)["halt"]
+
+    def test_a_run_with_a_journal_admits_no_write_that_names_no_intent(self):
+        self.writes = self.write_connections()
+        self.reset()
+        r, s, a = self.job()
+        asked = []
+        self.while_connecting = (self.writes[0][0], lambda: asked.append(r.may_send()))
+        self.assertEqual(r.start(td.JC, JOB, "k-1")["outcome"], "DONE")
+        self.assertEqual(asked, ["NO_SEND_INTENT"])
+
+    def test_a_stop_is_sent_once_per_call_even_when_the_journal_cannot_help(self):
+        self.reset()
+        r, s, a = self.job()
+        self.assertEqual(r.start(td.JC, JOB, "k-1")["outcome"], "DONE")
+        fresh = self.adapter(journal=dt.StoreJournal(s, Clock(), lambda: None))
+        running = lambda h: h.send(200, json.dumps({**self.server.session, "status": "running"}).encode())    # noqa: E731
+        stop = {"events": [{"type": "user.interrupt"}]}
+
+        def stops(who):
+            self.server.log.clear()
+            who.interrupt(td.SID)
+            return [json.loads(b) for m, _, _, b in self.server.log if m == "POST"]
+        for _ in range(2):                                      # best effort, not exactly once: every call sends one
+            self.assertEqual(stops(a), [stop])
+        self.server.override = {("GET", f"/v1/sessions/{td.SID}"): running}
+        self.backend.sql(f"update attempts set result='x' where job_id='{JOB}' and kind='send' and akey='message'")
+        self.assertEqual(stops(fresh), [stop])                  # a damaged journal
+        self.backend.sql(f"delete from attempts where job_id='{JOB}' and kind='send'")
+        self.assertEqual(stops(fresh), [stop])                  # a lost record, the session still running
+        self.server.override = {}
+        if self.backend_class is not Witnessed:                 # there the loss itself is unreadable, so it still stops
+            self.server.log.clear()
+            self.denied("FOREIGN_SESSION", fresh.interrupt, td.SID)     # idle and unrecorded: left alone
+            self.assertEqual(self.server.posts(), [])
+        self.server.session["metadata"] = {**self.server.session["metadata"], "acc_job": "job-8"}
+        self.server.log.clear()
+        self.denied("WRONG_SESSION", fresh.interrupt, td.SID)   # never another job's
+        self.assertEqual(self.server.posts(), [])
 
 
 class SendingPostgres(Sending):

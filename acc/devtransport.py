@@ -454,6 +454,8 @@ class Journal:
     def put(self, job, step, body):
         self._run("insert into receipts values (?,?,?)", (job, step, json.dumps(body, sort_keys=True)))
 
+    note = put
+
 
 class StoreJournal:
     """The same port over the job store (the witnessed one in the coordinator): the intent is fenced by the lease and epoch,
@@ -461,7 +463,7 @@ class StoreJournal:
     holder's current lease; without one nothing can be written, while records can still be read."""
 
     def __init__(self, store, clock, lease):
-        self.store, self.clock, self.lease = store, clock, lease
+        self.store, self.clock, self.lease, self._sent = store, clock, lease, {}
 
     def _lease(self, job):
         got = self.lease()
@@ -476,10 +478,13 @@ class StoreJournal:
     def put(self, job, step, body):
         lease, name = self._lease(job), step.removeprefix("intent:")
         if step.startswith("intent:"):
-            return self.store.send_intent(lease, self.clock, name, body)
-        if self.store.send_record(job, name) is None:                  # a local fact, with no request of its own
-            self.store.send_intent(lease, self.clock, name, {"local": True})
-        self.store.send_receipt(lease, self.clock, name, body)
+            self.store.send_intent(lease, self.clock, name, body)
+            self._sent[name] = body
+        else:                                                  # an answer: only onto the intent this instance sent
+            self.store.send_receipt(lease, self.clock, name, body, intent=self._sent.get(name, {}))
+
+    def note(self, job, step, body):
+        self.store.send_note(self._lease(job), self.clock, step, body)
 
 
 def _encode(payload):
@@ -500,7 +505,7 @@ class DeveloperAdapter:
         _need(callable(may_send), "NO_SEND_CHECK")
         self.may_send = may_send                               # the runner's `may_send`: None means this change may be sent
         self.cap = min(job.budget_cents, session_cap_cents)    # pass the runner's develop reservation as the session cap
-        self._outputs = {}
+        self._outputs, self._verified = {}, None
         self.binding = {"acc_job": job_id, "acc_repo": job.repository.lower(), "acc_base": job.base_sha,
                         "acc_contract": job.sha256()}
         self._scope = {"contract": job.sha256(), "workspace": http_.cred.workspace_id,
@@ -523,7 +528,9 @@ class DeveloperAdapter:
     def _intend(self, step, method, path, body):
         """Durably, before the request is written: exactly which request is about to be made."""
         request = {"method": method, "path": path, "body_sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
-        self.journal.put(self.job_id, "intent:" + step, {"scope": self._scope, "value": True, "request": request})
+        intent = {"scope": self._scope, "value": True, "request": request}
+        self.journal.put(self.job_id, "intent:" + step, intent)
+        return step, intent
 
     def _readmit(self):
         """The approval is established again, live, before source is read and before the first resource is created."""
@@ -533,13 +540,18 @@ class DeveloperAdapter:
     def _keep(self, step, value):
         self.journal.put(self.job_id, step, {"scope": self._scope, "value": value})
 
-    def _before_send(self):
-        """Run by the transport immediately before writing any request that creates or starts something (never the interrupt)."""
-        try:
-            ok = self.may_send() is None
-        except Exception:  # noqa: BLE001  a check that cannot be completed is a refusal
-            ok = False
-        _need(ok, "SEND_DENIED")
+    def _admit(self, send):
+        """The last check of one change, run by the transport after it has connected and immediately before it writes: the
+        approval read again from GitHub, then the runner's one durable admission of this exact recorded request. Nothing
+        slow follows. A change on either side after its own read is not seen. Never used for the interrupt."""
+        def check():
+            self._readmit()
+            try:
+                ok = self.may_send(send) is None
+            except Exception:  # noqa: BLE001  a check that cannot be completed is a refusal
+                ok = False
+            _need(ok, "SEND_DENIED")
+        return check
 
     def _preflight(self):
         """A read before any write: the server must answer for the named workspace."""
@@ -567,8 +579,8 @@ class DeveloperAdapter:
                 f"--{mark}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.tar\"\r\n"
                 f"Content-Type: application/x-tar\r\n\r\n").encode() + data + f"\r\n--{mark}--\r\n".encode()
         self._preflight()
-        self._intend("source", "POST", "/v1/files", body)
-        got = _strict_object(self.http.request("POST", "/v1/files", body=body, admit=self._before_send,
+        sent = self._intend("source", "POST", "/v1/files", body)
+        got = _strict_object(self.http.request("POST", "/v1/files", body=body, admit=self._admit(sent),
                                                content_type=f"multipart/form-data; boundary={mark}"))
         _need(_is_id(got.get("id")) and got.get("size_bytes") == len(data), "BAD_RESPONSE")
         receipt = {"base_sha": job.base_sha, "archive_sha256": hashlib.sha256(data).hexdigest(), "file_id": got["id"],
@@ -599,8 +611,8 @@ class DeveloperAdapter:
               "SOURCE_RECEIPT_MISMATCH")
 
         def create(step, path, body):
-            self._intend(step, "POST", path, _encode(body))
-            got = self.http.json("POST", path, body, admit=self._before_send)
+            sent = self._intend(step, "POST", path, _encode(body))
+            got = self.http.json("POST", path, body, admit=self._admit(sent))
             _need(_is_id(got.get("id")), "BAD_RESPONSE")
             self._keep(step, got["id"])
             return got["id"]
@@ -622,10 +634,12 @@ class DeveloperAdapter:
               and mounts[0].get("type") == "file" and mounts[0].get("file_id") == receipt["file_id"]
               and mounts[0].get("mount_path") in (agent.SOURCE_MOUNT, agent.SOURCE_ARCHIVE), "SESSION_MISMATCH")
         _need(self._cents(s) == 1, "SESSION_NOT_INERT")        # a reported list cost of exactly zero, plus the margin
-        self._keep("verified", sid)
+        _need(self._record("session") == sid, "JOURNAL_MISMATCH")     # a local fact, only over the recorded session
+        self.journal.note(self.job_id, "verified", {"scope": self._scope, "value": sid})
+        self._verified = sid
         events = f"/v1/sessions/{sid}/events"
-        self._intend("message", "POST", events, _encode({"events": first}))
-        self.http.json("POST", events, {"events": first}, admit=self._before_send)
+        sent = self._intend("message", "POST", events, _encode({"events": first}))
+        self.http.json("POST", events, {"events": first}, admit=self._admit(sent))
         self._keep("message", True)                            # the answer, associated with that intent
         return {"session_id": sid, "cost_cents": self.cap}
 
@@ -701,6 +715,21 @@ class DeveloperAdapter:
         except AdapterDenied:
             return None
 
+    def _stoppable(self, sid):
+        """For a stop only. The provider must describe the session as this job's. The journal says which one was verified; if
+        it cannot be read, or has no such record while that session is running, the provider's description alone suffices,
+        so that a lost record does not leave paid work running."""
+        _need(_is_id(sid), "BAD_SESSION_ID")
+        known, unreadable = None, False
+        try:
+            known = self._record("verified")
+        except Exception:  # noqa: BLE001  a damaged or unavailable journal must not block a stop
+            unreadable = True
+        _need(known is None or known == sid or self._verified == sid, "FOREIGN_SESSION")
+        s = self.http.json("GET", f"/v1/sessions/{sid}")
+        self._check_session(s, sid)
+        _need(unreadable or sid in (known, self._verified) or s["status"] in ("running", "rescheduling"), "FOREIGN_SESSION")
+
     def interrupt(self, sid):               # a stop action: not subject to `may_send`
         self.send_events(sid, [{"type": "user.interrupt"}])
 
@@ -732,13 +761,13 @@ class DeveloperAdapter:
     def send_events(self, sid, events):
         """Only a single interrupt. Every other event would start or resume paid work, which `start` alone may do."""
         _need(events == [{"type": "user.interrupt"}], "SEND_NOT_SUPPORTED")
-        self._session(sid)
+        self._stoppable(sid)
         path = f"/v1/sessions/{sid}/events"
         try:                                                   # recorded when it can be; a stop is never blocked by a record
             self._intend("interrupt", "POST", path, _encode({"events": events}))
-        except AdapterDenied:
+        except Exception:  # noqa: BLE001  already recorded, or the store refuses or is unavailable
             pass
-        self.http.json("POST", path, {"events": events}, admit=lambda: None)
+        self.http.json("POST", path, {"events": events}, admit=lambda: None)     # one per call, best effort, not once ever
 
     def list_files(self, scope_id):
         """The session's output files. Mounted inputs are listed too, marked not downloadable, and are left out."""

@@ -139,17 +139,19 @@ class Runner:
     def cancel(self, job_id):
         self.store.cancel(job_id)
 
-    def may_send(self):
+    def may_send(self, send=None):
         """For a developer adapter that makes several provider changes in one operation: None only if the effect gate and
         `_moment` admit one now, otherwise a fixed code. Ask it immediately before the bytes of each change are written."""
         if self._sending is None:
             return "NOT_ADMITTED"
+        if send is None and getattr(self.dev, "manifest_epoch", None) is not None:
+            return "NO_SEND_INTENT"                                # an adapter with a journal must name the recorded request
         try:
-            return self.effects.call("provider_developer", self._moment, *self._sending)
+            return self.effects.call("provider_developer", self._moment, *self._sending, send)
         except activation.EffectDenied as x:
             return x.code
 
-    def _moment(self, phase, source):
+    def _moment(self, phase, source, send=None):
         """One durable admission (`Store.admit`) for this phase: the upload needs its own open record, the paid start needs the
         exact recorded receipt, and both need the open paid reservations. Anything unreadable raises, which denies."""
         lease = self._lease
@@ -168,7 +170,7 @@ class Runner:
                 review.source_digest(source)
                 _need(source["base_sha"] == self._job.base_sha, "SOURCE_RECEIPT_MISMATCH")
                 done.append(("source", "1", source))
-            self.store.admit(lease, self.clock, open_, done)
+            self.store.admit(lease, self.clock, open_, done, send=send)
         except AdapterDenied as d:
             return d.code
         return None

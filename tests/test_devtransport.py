@@ -207,6 +207,11 @@ def manifest(github, job=JC, paths=None, **over):
                       for p in (paths or github.files)}, **over}
 
 
+def store_journal(s, clock, holder):
+    """The journal a runner's admission can check: the runner's own store."""
+    return dt.StoreJournal(s, clock, lambda: holder[0]._lease if holder else None)
+
+
 class World(unittest.TestCase):
     def setUp(self):
         self.server = Provider()
@@ -252,7 +257,7 @@ class World(unittest.TestCase):
             self.github.approve(approved if approved is not None else manifest(self.github, job))
         return dt.authenticate(self.github, job, JOB, workspace)
 
-    def adapter(self, job=JC, cred=None, cap=60, deadline=5, journal=None, approved=None, may_send=lambda: None,
+    def adapter(self, job=JC, cred=None, cap=60, deadline=5, journal=None, approved=None, may_send=lambda send=None: None,
                 admitted=None):
         h = dt.Http(cred or self.cred(), self.connect, lambda: self.now, deadline_seconds=deadline)
         return dt.DeveloperAdapter(h, self.github, job, JOB, lambda: self.now, journal=journal or self.journal(),
@@ -500,7 +505,7 @@ class Disclosure(World):
             with self.assertRaises(AdapterDenied):
                 dt.DeveloperAdapter(dt.Http(self.cred(), self.connect, lambda: NOW), self.github, JC, JOB, lambda: NOW,
                                     journal=self.journal(), admitted=bad, session_cap_cents=60, waiter=self.waits.append,
-                                    may_send=lambda: None)
+                                    may_send=lambda send=None: None)
 
     def test_an_approval_that_no_longer_holds_sends_nothing_and_reads_no_source(self):
         def moved(g):
@@ -603,7 +608,9 @@ class Confinement(World):
                 self.denied("FOREIGN_SESSION", fn, sid)
             self.denied("FOREIGN_SESSION", who.send_events, sid, [{"type": "user.interrupt"}])
             self.assertIsNone(who.settled_cents(sid))
-            self.assertEqual(self.server.log, [])
+            # only the stop looks: an idle, unrecorded session is left alone, and another job's recorded one is never named
+            self.assertEqual({(m, p) for m, p, _, _ in self.server.log},
+                             set() if who is a else {("GET", f"/v1/sessions/{sid}")})
 
     def test_a_recorded_session_now_described_as_another_jobs_gets_no_events_read_or_sent(self):
         a = self.started()
@@ -636,10 +643,10 @@ class SendChecks(World):
     def test_a_refusal_at_any_step_sends_that_step_and_nothing_after_it(self):
         steps = ["/v1/files", "/v1/environments", "/v1/agents", "/v1/sessions", f"/v1/sessions/{SID}/events"]
         for n, stopped in enumerate(steps):
-            def check(n=n, asked=[0], seen=None):
+            def check(send, n=n, asked=[0]):
                 asked[0] += 1
                 return "JOB_CANCELLED" if asked[0] > n else None
-            check.__defaults__ = (n, [0], None)
+            check.__defaults__ = (n, [0])
             self.server.log.clear()
             self.server.ran = False
             j = self.journal()
@@ -674,7 +681,7 @@ class SendChecks(World):
         s = store.Store(Path(d.name) / "acc.db", LIMITS)
         self.addCleanup(s.close)
         holder, clock = [], Clock()
-        a = self.adapter(may_send=lambda: holder[0].may_send())
+        a = self.adapter(may_send=lambda send=None: holder[0].may_send(send), journal=store_journal(s, clock, holder))
         with eh.permitting():
             holder.append(runner.Runner(s, store.DurableLedger(s), clock, POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
                                         reviewer=SeqReviewer("APPROVE"), remote=FakeRemote(), checks=FakeChecks(APP),
@@ -716,14 +723,14 @@ class SendChecks(World):
         self.assertEqual((self.server.log, getattr(self, "connections", 0)), ([], 0))
 
     def test_a_cancel_in_the_middle_of_a_start_reaches_the_runner_as_unresolved(self):
-        holder = []
-        a = self.adapter(may_send=lambda: holder[0].may_send())
+        holder, clock = [], Clock()
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         s = store.Store(Path(d.name) / "acc.db", LIMITS)
         self.addCleanup(s.close)
+        a = self.adapter(may_send=lambda send=None: holder[0].may_send(send), journal=store_journal(s, clock, holder))
         with eh.permitting():
-            holder.append(runner.Runner(s, store.DurableLedger(s), Clock(), POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
+            holder.append(runner.Runner(s, store.DurableLedger(s), clock, POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
                                         reviewer=SeqReviewer("APPROVE"), remote=FakeRemote(), checks=FakeChecks(APP),
                                         gate_app=APP, poster=Poster()))
 
@@ -914,7 +921,10 @@ class Strictness(World):
             self.server.override = {("GET", path): lazy}
             self.denied(code, a.start, JOB, JC, source=src)
             self.assertEqual([p for p in self.server.posts() if p.endswith("/events")], [], (path, code))
-            self.denied("FOREIGN_SESSION", a.interrupt, SID)          # an unverified session is left alone
+            if path == ses and code == "WRONG_SESSION":
+                self.denied("WRONG_SESSION", a.interrupt, SID)        # not this job's: never
+            elif "/v1/sessions" in self.server.posts() and not (path == ses and code == "SESSION_MISMATCH"):
+                self.denied("FOREIGN_SESSION", a.interrupt, SID)      # an unverified session that is not running is left alone
 
     def test_the_stored_upload_must_have_the_exact_size_sent(self):
         for size in (1, None, True, "10240", 10_241):
@@ -1031,10 +1041,9 @@ class WithRunner(World):
         self.addCleanup(d.cleanup)
         s = store.Store(Path(d.name) / "acc.db", LIMITS)
         self.addCleanup(s.close)
-        holder = []
-        a = self.adapter(may_send=lambda: holder[0].may_send())
+        holder, clock = [], Clock()
+        a = self.adapter(may_send=lambda send=None: holder[0].may_send(send), journal=store_journal(s, clock, holder))
         self.admitted_reads = len(self.github.paths)
-        clock = Clock()
         remote, checks = FakeRemote(), FakeChecks(APP)
         with gate_for_test():
             r = runner.Runner(s, store.DurableLedger(s), clock, POL, owner="p", dev=a, api=a, sandbox=TreeSandbox(),
