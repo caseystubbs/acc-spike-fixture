@@ -21,7 +21,8 @@ class Clock:
 
 def _connector(url):
     import psycopg                                                # only this process needs the driver
-    return lambda: psycopg.connect(url, autocommit=True, connect_timeout=10)
+    # the encoding is pinned: on an SQL_ASCII server the driver would otherwise return text as bytes
+    return lambda: psycopg.connect(url, autocommit=True, connect_timeout=10, client_encoding="utf8")
 
 
 def init(migration_url, runtime_password, anchor_path, connect=None):
