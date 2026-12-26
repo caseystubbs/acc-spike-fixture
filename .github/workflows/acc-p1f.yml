@@ -1,0 +1,204 @@
+name: acc-p1f
+# One real, bounded development job (p1f/controller.py). Every job holding a credential refuses unless this is run number 1,
+# attempt 1. Candidate code runs only in the two test jobs, which have no secret, inside a container with no network.
+# Stop: cancel the run, or close the control issue. No merge, no deployment.
+on:
+  workflow_dispatch:
+    inputs:
+      control_issue:
+        description: open issue that receives the report; closing it stops all further paid requests
+        required: true
+        type: string
+      caps_checked:
+        description: 'type yes: both provider keys are valid and their console spend limits are unchanged'
+        required: true
+        type: string
+permissions: {}
+concurrency: acc-p1f
+jobs:
+  start:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: start
+        id: run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ISSUE: ${{ inputs.control_issue }}
+          CAPS_CHECKED: ${{ inputs.caps_checked }}
+        run: python -B -m p1f.controller start
+  test1:
+    needs: [start]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      evidence: ${{ steps.run.outputs.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: test image
+        run: docker pull -q python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+      - name: test1
+        id: run
+        env:
+          STATE: ${{ needs.start.outputs.state }}
+        run: python -B -m p1f.controller test
+  judge1:
+    needs: [start, test1]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: judge1
+        id: run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ISSUE: ${{ inputs.control_issue }}
+          STATE: ${{ needs.start.outputs.state }}
+          EVIDENCE: ${{ needs.test1.outputs.evidence }}
+        run: python -B -m p1f.controller judge
+  test2:
+    needs: [judge1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      evidence: ${{ steps.run.outputs.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: test image
+        run: docker pull -q python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+      - name: test2
+        id: run
+        env:
+          STATE: ${{ needs.judge1.outputs.state }}
+        run: python -B -m p1f.controller test
+  judge2:
+    needs: [judge1, test2]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: judge2
+        id: run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ISSUE: ${{ inputs.control_issue }}
+          STATE: ${{ needs.judge1.outputs.state }}
+          EVIDENCE: ${{ needs.test2.outputs.evidence }}
+        run: python -B -m p1f.controller judge
+  publish:
+    needs: [judge2]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      state: ${{ steps.run.outputs.state }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: app token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.ACC_APP_ID }}
+          private-key: ${{ secrets.ACC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: publish
+        id: run
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ISSUE: ${{ inputs.control_issue }}
+          STATE: ${{ needs.judge2.outputs.state }}
+        run: python -B -m p1f.controller publish
+  report:
+    needs: [start, test1, judge1, test2, judge2, publish]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: report
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ISSUE: ${{ inputs.control_issue }}
+          STATE: ${{ needs.publish.outputs.state || needs.judge2.outputs.state || needs.judge1.outputs.state || needs.start.outputs.state }}
+          PHASE_RESULTS: >-
+            {"start":"${{ needs.start.result }}","test1":"${{ needs.test1.result }}","judge1":"${{ needs.judge1.result }}",
+            "test2":"${{ needs.test2.result }}","judge2":"${{ needs.judge2.result }}","publish":"${{ needs.publish.result }}"}
+        run: python -B -m p1f.controller report
