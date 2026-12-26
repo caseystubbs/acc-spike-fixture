@@ -1,5 +1,6 @@
 """The P1F job end to end against fake providers: every phase runs through `controller.main`, state passing as job outputs.
-The candidate runs in a local interpreter here; the container's isolation is checked by CI's preflight, not by these tests."""
+The candidate runs in a local interpreter here: these tests do not exercise the container's isolation, and preflight only
+checks that the image starts with no network."""
 import base64
 import json
 import re
