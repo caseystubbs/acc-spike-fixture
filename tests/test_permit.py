@@ -1,5 +1,9 @@
 """Offline tests for acc/permit.py: default stopped, and nothing but a fresh owner comment naming this process's nonce admits an
 effect. GitHub is a fake; no network, key or provider."""
+import json
+import os
+import subprocess
+import sys
 import threading
 import unittest
 
@@ -7,12 +11,14 @@ from acc import permit as pm
 from acc.agent import AdapterDenied
 from integration import activation, http
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO, SHA = "caseystubbs/acc-spike-fixture", "a" * 64
 T0 = 1_800_000_000
 
 
 class Owner:
     authorized_owner = "caseystubbs"
+    max_budget_cents = 300
 
 
 def stamp(t):
@@ -46,16 +52,22 @@ class GitHub:
         return c
 
 
+def fresh_process():
+    """What a new interpreter starts with. Tests only: production code never resets these."""
+    pm._HELD, pm._IN_FLIGHT, pm._BOUNDARY = False, False, None
+
+
 class Case(unittest.TestCase):
     def setUp(self):
+        fresh_process()
         self.gh, self.now, self.mono, self.ran = GitHub(), T0, 50.0, []
         self.p = self.process()
 
     def process(self):
-        """A new process: what every restart, redeploy, rollback or restore produces."""
+        """A new permit object: a new nonce, as every restart, redeploy, rollback or restore produces."""
         return pm.RunPermit(self.gh, Owner(), REPO, 9, SHA, control_issue=6, clock=lambda: self.now, monotonic=lambda: self.mono)
 
-    def grant(self, p=None, calls=3, cents=100, ttl=600, at=None, **kw):
+    def grant(self, p=None, calls=1, cents=100, ttl=600, at=None, **kw):
         p = p or self.p
         return self.gh.post(f"PERMIT-V1 job-9 {SHA} {p.nonce} {calls} {cents} {ttl}", self.now if at is None else at, **kw)
 
@@ -64,165 +76,303 @@ class Case(unittest.TestCase):
             (p or self.p).admit(cents)
         self.assertEqual(cm.exception.code, code)
 
-    def gate(self, inner=None, health=None):
+    def gate(self, inner=None, health=None, permit=None):
         class Run:
             def call(_, kind, fn, *a):
                 return fn(*a)
-        return pm.PermitGate(self.p, inner or Run(), health or (lambda: None))
+        pm._BOUNDARY = None                                               # each test builds its own single boundary
+        return pm.PermitGate(permit or self.p, inner or Run(), health or (lambda: None))
 
     def effect(self, gate, cents=10, fn=None):
         return gate.call("provider_developer", cents, fn or (lambda: self.ran.append(cents)))
 
+    def refused(self, gate, code, **kw):
+        ran = list(self.ran)
+        with self.assertRaises(AdapterDenied) as cm:
+            self.effect(gate, **kw)
+        self.assertEqual((cm.exception.code, self.ran), (code, ran))
+
 
 class DefaultStopped(Case):
     def test_nothing_is_admitted_without_a_permit(self):
+        nonce = self.p.nonce
+        self.deny("PERMIT_ABSENT")
+        self.assertEqual(self.p.nonce, nonce)                             # still waiting for the owner
+
+    def test_a_permit_is_single_use(self):
+        self.grant()
+        self.effect(self.gate())
+        self.refused(self.gate(), "PERMIT_ABSENT")                        # the comment is still posted and unexpired
+        self.assertEqual(self.ran, [10])
+
+    def test_a_second_admission_without_sending_is_refused_too(self):
+        self.grant()
+        self.p.admit(1)
+        self.deny("PERMIT_CONSUMED")
         self.deny("PERMIT_ABSENT")
 
-    def test_a_permit_bounds_calls_and_cents_and_every_admission_reads_again(self):
-        self.grant(calls=3, cents=25)
-        self.p.admit(10)
-        seen = self.gh.reads
-        self.p.admit(10)
-        self.assertGreaterEqual(self.gh.reads - seen, 2)
-        self.deny("PERMIT_EXHAUSTED", cents=6)
-        self.deny("PERMIT_ABSENT", cents=0)                              # used up: a new nonce, a new permit
+    def test_the_reserved_cost_is_explicit_and_capped(self):
+        for cents in (0, -1, True, 1.5, None):
+            self.deny("BAD_COST", cents=cents)
+        self.grant(cents=25)
+        self.deny("COST_OVER_PERMIT", cents=26)
+        self.deny("PERMIT_ABSENT", cents=1)
+        self.grant(cents=301)                                             # over the policy ceiling of 300
+        self.deny("PERMIT_INVALID")
 
-    def test_the_call_count_is_a_bound_of_its_own(self):
-        self.grant(calls=1)
-        self.p.admit(0)
-        self.deny("PERMIT_EXHAUSTED", cents=0)
+    def test_only_one_call_can_be_written(self):
+        for calls in (0, 2, 20):
+            self.grant(calls=calls)
+            self.deny("PERMIT_INVALID")
 
     def test_only_the_owner_typing_an_unedited_exact_line_counts(self):
-        line = f"PERMIT-V1 job-9 {SHA} {self.p.nonce} 1 10 600"
-        for app in ({"slug": "claude", "id": 1236702}, {"slug": "chatgpt-codex-connector", "id": 1144995}, {}):
-            self.gh.post(line, T0, app=app)
-        self.gh.post(line, T0, login="someone")
-        self.gh.post(line, T0, kind="Bot")
-        self.gh.post(line, T0)["updated_at"] = stamp(T0 + 1)
-        for body in (line + " please", "note\n" + line, line.replace("job-9", "job-8"), line.replace(SHA, "b" * 64),
-                     line.replace(self.p.nonce, "0" * 32), line.replace(" 600", " 901"), line.replace(" 1 10", " 21 10")):
-            self.gh.post(body, T0)
+        def line():
+            return f"PERMIT-V1 job-9 {SHA} {self.p.nonce} 1 10 600"
+        invalid = [lambda: self.gh.post(line(), T0, app={"slug": "claude", "id": 1236702}),
+                   lambda: self.gh.post(line(), T0, app={"slug": "chatgpt-codex-connector", "id": 1144995}),
+                   lambda: self.gh.post(line(), T0, app={}), lambda: self.gh.post(line(), T0, kind="Bot"),
+                   lambda: self.gh.post(line(), T0).update(updated_at=stamp(T0 + 1)),
+                   lambda: self.gh.post(line() + " please", T0), lambda: self.gh.post("note\n" + line(), T0),
+                   lambda: self.gh.post(line().replace("job-9", "job-8"), T0),
+                   lambda: self.gh.post(line().replace(SHA, "b" * 64), T0),
+                   lambda: self.gh.post(line().replace(" 600", " 901"), T0)]
+        for make in invalid:
+            self.gh.comments = []
+            nonce = self.p.nonce
+            make()
+            self.deny("PERMIT_INVALID")
+            self.assertNotEqual(self.p.nonce, nonce)
+        self.gh.comments = []
+        self.gh.post(line(), T0, login="someone")                         # another account is not evidence at all
+        self.gh.post(line().replace(self.p.nonce, "0" * 32), T0)
         self.deny("PERMIT_ABSENT")
 
-    def test_two_permits_for_one_nonce_admit_nothing(self):
+    def test_ambiguity_voids_the_nonce_for_good(self):
+        for second in (dict(), dict(cents=99), dict(app={"slug": "claude", "id": 1})):
+            self.gh.comments = []
+            first, other = self.grant(), self.grant(**second)
+            nonce = self.p.nonce
+            self.deny("PERMIT_AMBIGUOUS")
+            self.gh.comments.remove(other)
+            self.assertNotEqual(self.p.nonce, nonce)
+            self.deny("PERMIT_ABSENT")
+            self.assertEqual(self.gh.comments, [first])
+
+    def test_ambiguity_arriving_during_the_health_check(self):
         self.grant()
-        self.grant(cents=9000)
-        self.deny("PERMIT_AMBIGUOUS")
+        self.refused(self.gate(health=lambda: self.grant() and None), "PERMIT_AMBIGUOUS")
+        self.gh.comments.pop()
+        self.refused(self.gate(), "PERMIT_ABSENT")
 
     def test_expiry_is_bounded_by_both_clocks(self):
-        self.grant(ttl=60)
-        self.p.admit(1)
-        self.mono += 61                                                   # wall clock held back
-        self.deny("PERMIT_EXPIRED")
-        self.grant(ttl=60, at=T0 - 61)
-        self.deny("PERMIT_EXPIRED")
-        self.grant(ttl=60, at=T0 + 120)
-        self.deny("PERMIT_EXPIRED")
+        for wall, mono, at in ((61, 0, 0), (0, 0, -61), (0, 0, 120)):
+            self.gh.comments = []
+            self.now = T0 + wall
+            self.grant(ttl=60, at=T0 + at)
+            self.deny("PERMIT_EXPIRED")
 
-    def test_bad_cost_is_refused(self):
+
+class Boundary(Case):
+    """Freshness, identity and stop state are read again where the effect is sent, after everything slow."""
+
+    def slow(self, wall=0.0, mono=0.0):
+        def health():
+            self.now, self.mono = self.now + wall, self.mono + mono
+        return health
+
+    def test_expiry_during_the_health_check_on_either_clock(self):
+        for wall, mono in ((61, 61), (61, 0), (0, 61)):
+            self.now, self.gh.comments = T0, []
+            self.grant(ttl=60)
+            self.refused(self.gate(health=self.slow(wall, mono)), "PERMIT_EXPIRED")
+
+    def test_expiry_during_a_slow_inner_gate(self):
+        case = self
+
+        class Slow:
+            def call(_, kind, fn, *a):
+                case.now, case.mono = case.now + 61, case.mono + 61
+                return fn(*a)
+        self.grant(ttl=60)
+        self.refused(self.gate(inner=Slow()), "PERMIT_EXPIRED")
+
+    def test_anything_that_changes_during_the_health_check_is_seen(self):
+        for change, code in (
+                (lambda: self.gh.post("HOLD-V1", T0), "OWNER_HOLD"),
+                (lambda: setattr(self.gh, "control", "closed"), "GLOBAL_STOP"),
+                (lambda: setattr(self.gh, "state", "closed"), "ISSUE_NOT_OPEN"),
+                (lambda: self.gh.comments.clear(), "PERMIT_REVOKED"),
+                (lambda: self.gh.comments[0].update(updated_at=stamp(T0 + 2)), "PERMIT_INVALID"),
+                (lambda: setattr(self.gh, "down", True), "STOP_STATE_UNKNOWN")):
+            fresh_process()
+            self.gh, self.p = GitHub(), None
+            self.p = self.process()
+            self.grant()
+            self.refused(self.gate(health=lambda: change() and None), code)
+
+    def test_a_replaced_permit_is_not_the_admitted_one(self):
         self.grant()
-        for bad in (-1, True, 1.5, None):
-            self.deny("BAD_COST", cents=bad)
+
+        def swap():
+            body = self.gh.comments.pop()["body"]
+            self.gh.post(body, T0)                                        # same words, another comment
+        self.refused(self.gate(health=swap), "PERMIT_REVOKED")
+
+    def test_a_slow_final_read_is_not_used(self):
+        self.grant()
+        real, reads = self.gh.json, []
+
+        def late(path):
+            reads.append(path)
+            if len(reads) > 4:                                            # the admission read is four requests
+                self.mono += pm.MAX_SEND_GAP
+            return real(path)
+        self.gh.json = late
+        self.refused(self.gate(), "BOUNDARY_SLOW")
+
+    def test_the_health_check_is_required_and_must_answer_none(self):
+        with self.assertRaises(TypeError):
+            pm.PermitGate(self.p, activation.new_gate())
+        with self.assertRaises(TypeError):
+            pm.PermitGate(self.p, activation.new_gate(), None)
+
+        def boom():
+            raise OSError()
+        for health, code in ((lambda: "WITNESS_UNAVAILABLE", "WITNESS_UNAVAILABLE"), (lambda: False, "DEPENDENCY_UNKNOWN"),
+                             (boom, "DEPENDENCY_UNKNOWN")):
+            self.gh.comments = []
+            self.grant()
+            self.refused(self.gate(health=health), code)
+            self.refused(self.gate(), "PERMIT_ABSENT")
+
+    def test_an_inner_gate_cannot_send_twice_or_later(self):
+        kept = []
+
+        class Retry:
+            def call(_, kind, fn, *a):
+                kept.append(fn)
+                fn(*a)
+                return fn(*a)
+
+        class Defer:
+            def call(_, kind, fn, *a):
+                kept.append(fn)
+        for inner, sent in ((Retry(), [10]), (Defer(), [])):
+            self.ran.clear()
+            self.grant()
+            asked = []
+            try:
+                self.effect(self.gate(inner=inner, health=lambda: asked.append(1) and None))
+            except AdapterDenied as e:
+                self.assertEqual(e.code, "PERMIT_CONSUMED")
+            with self.assertRaises(AdapterDenied):
+                kept[-1]()
+            self.assertEqual((self.ran, len(asked)), (sent, len(sent)))  # a closed send is refused before anything runs
+            self.gh.comments = []
+
+    def test_the_permit_is_spent_before_the_effect_starts(self):
+        self.grant()
+        nonce, seen = self.p.nonce, []
+        self.effect(self.gate(), fn=lambda: seen.append(self.p.nonce))
+        self.assertNotEqual(seen, [nonce])
 
 
 class Stops(Case):
-    def test_a_stop_asked_during_an_outage_holds_after_reconnect(self):
+    def test_a_global_stop_kills_a_sibling_that_was_not_polling(self):
+        for stop, lift, code in (
+                (lambda: setattr(self.gh, "control", "closed"), lambda: setattr(self.gh, "control", "open"), "GLOBAL_STOP"),
+                (lambda: setattr(self.gh, "down", True), lambda: setattr(self.gh, "down", False), "STOP_STATE_UNKNOWN")):
+            sibling = self.process()
+            self.grant(p=sibling)
+            nonce = sibling.nonce
+            stop()
+            self.deny(code)                                               # only self.p looks
+            lift()
+            self.assertNotEqual(sibling.nonce, nonce)
+            self.deny("PERMIT_ABSENT", p=sibling)                         # its posted, unexpired permit is dead
+            self.gh.comments = []
+
+    def test_every_kind_of_stop_advances_the_epoch(self):
+        def ambiguous():
+            self.grant()
+            self.grant()
+
+        def health():
+            self.grant()
+            self.refused(self.gate(health=lambda: "DOWN"), "DOWN")
+
+        def unknown_outcome():
+            self.grant()
+
+            def lost():
+                raise TimeoutError()
+            with self.assertRaises(TimeoutError):
+                self.effect(self.gate(), fn=lost)
+
+        def close_issue():
+            self.gh.state = "closed"
+            self.deny("ISSUE_NOT_OPEN")
+            self.gh.state = "open"
+        for act in (lambda: (ambiguous(), self.deny("PERMIT_AMBIGUOUS")), health, unknown_outcome, close_issue,
+                    lambda: self.p.void()):
+            self.gh.comments = []
+            sibling = self.process()
+            nonce = sibling.nonce
+            act()
+            self.assertNotEqual(sibling.nonce, nonce)
+
+    def test_the_epoch_only_rises(self):
+        seen = [pm._EPOCH]
+        for _ in range(3):
+            self.p.void()
+            seen.append(pm._EPOCH)
+        self.assertEqual(seen, sorted(set(seen)))
+
+    def test_a_hold_holds_the_whole_process_after_it_is_deleted(self):
+        sibling = self.process()
+        hold = self.gh.post("HOLD-V1 stop", T0, app={"slug": "chatgpt-codex-connector", "id": 1})
+        self.deny("OWNER_HOLD")
+        self.gh.comments.remove(hold)
+        for p in (self.p, sibling, self.process()):
+            self.grant(p=p)
+            self.deny("OWNER_HOLD", p=p)
+            self.gh.comments = []
+
+    def test_a_stop_asked_during_an_observed_outage_holds_after_reconnect(self):
         self.grant()
-        self.p.admit(1)
-        nonce = self.p.nonce
-        self.gh.down = True                                               # the owner cannot record anything
+        self.gh.down = True
         self.deny("STOP_STATE_UNKNOWN")
-        self.gh.down = False                                              # the old permit is still posted and unexpired
-        self.assertNotEqual(self.p.nonce, nonce)
+        self.gh.down = False
         self.deny("PERMIT_ABSENT")
-        self.grant()                                                      # only a fresh authorization resumes
-        self.p.admit(1)
 
     def test_an_outage_nobody_observed_is_bounded_only_by_expiry(self):
         self.grant(ttl=600)
-        self.p.admit(1)
         self.gh.down = True
-        self.gh.down = False                                              # came and went between two effects
-        self.p.admit(1)                                                   # the stated limit of this design
-        self.now, self.mono = T0 + 601, self.mono + 601
-        self.deny("PERMIT_EXPIRED")
+        self.gh.down = False
+        self.effect(self.gate())                                          # the stated limit of this design
+        self.assertEqual(self.ran, [10])
 
-    def test_another_dependency_failing_also_voids_the_permit(self):
-        state = {"code": None}
-
-        def health():
-            if state["code"] == "raise":
-                raise OSError()
-            return state["code"]
-        for failure in ("WITNESS_UNAVAILABLE", "raise"):
-            self.grant()
-            gate = self.gate(health=health)
-            self.effect(gate)
-            state["code"] = failure
-            with self.assertRaises(AdapterDenied):
-                self.effect(gate)
-            state["code"] = None
-            with self.assertRaises(AdapterDenied) as cm:
-                self.effect(gate)
-            self.assertEqual(cm.exception.code, "PERMIT_ABSENT")
-        self.assertEqual(self.ran, [10, 10])
-
-    def test_a_hold_from_any_owner_origin_is_final_for_this_process_and_outlives_a_restart(self):
-        self.grant()
-        self.p.admit(1)
-        hold = self.gh.post("HOLD-V1 stop", T0, app={"slug": "chatgpt-codex-connector", "id": 1144995})
-        self.deny("OWNER_HOLD")
-        self.grant(p=self.process())
-        self.deny("OWNER_HOLD", p=self.process())
-        self.gh.comments.remove(hold)
-        self.deny("OWNER_HOLD")                                           # deleting it does not revive this process
-        self.deny("PERMIT_ABSENT", p=self.process())                      # and a new one still needs its own permit
-
-    def test_closing_the_issue_voids(self):
-        self.grant()
-        self.p.admit(1)
-        self.gh.state = "closed"
-        self.deny("ISSUE_NOT_OPEN")
-        self.gh.state = "open"
-        self.deny("PERMIT_ABSENT")
-
-    def test_a_deleted_or_edited_permit_is_revoked_and_stays_revoked(self):
-        for change in (lambda c: self.gh.comments.remove(c), lambda c: c.update(updated_at=stamp(T0 + 5))):
-            c = self.grant()
-            self.p.admit(1)
-            kept = dict(c)
-            change(c)
-            self.deny("PERMIT_REVOKED")
-            self.gh.comments = [kept]
-            self.deny("PERMIT_ABSENT")
-            self.gh.comments = []
-
-    def test_unreadable_or_unbounded_history_is_unknown(self):
-        self.grant()
-        for i in range(1000):
-            self.gh.post("x", T0)
-        self.deny("TOO_MANY_PAGES")
-
-    def test_any_malformed_record_voids_the_permit_for_good(self):
+    def test_unreadable_unbounded_or_malformed_history_voids(self):
         def broken(**change):
             c = self.gh.post("x", T0)
             c.update(change)
-            return c
         bad = [lambda: self.gh.comments.append("junk"), lambda: broken(user="someone"), lambda: broken(user=None),
                lambda: broken(user={"login": 7, "type": "User"}), lambda: broken(body=None), lambda: broken(id="1"),
                lambda: broken(id=True), lambda: broken(created_at=None), lambda: broken(created_at="yesterday"),
-               lambda: broken(performed_via_github_app="claude"), lambda: broken().pop("performed_via_github_app"),
-               lambda: self.gh.comments.append(dict(self.gh.comments[0]))]      # the same id twice
+               lambda: broken(performed_via_github_app="claude"),
+               lambda: self.gh.post("x", T0).pop("performed_via_github_app"),
+               lambda: self.gh.comments.append(dict(self.gh.comments[0]))]
         for make in bad:
             self.gh.comments = []
             permit = self.grant()
-            self.p.admit(1)
-            nonce = self.p.nonce
             make()
             self.deny("STOP_STATE_UNKNOWN")
-            self.assertNotEqual(self.p.nonce, nonce)
-            self.gh.comments = [permit]                                   # the history reads cleanly again
+            self.gh.comments = [permit]
             self.deny("PERMIT_ABSENT")
+        self.gh.comments = []
+        for _ in range(1000):
+            self.gh.post("x", T0)
+        self.deny("TOO_MANY_PAGES")
 
     def test_an_issue_answer_for_another_number_or_state_is_unknown(self):
         real = self.gh.json
@@ -232,32 +382,30 @@ class Stops(Case):
             self.deny("STOP_STATE_UNKNOWN")
             self.gh.json, self.gh.comments = real, []
 
-    def test_the_control_issue_stops_every_job(self):
-        for stop, code, undo in (
-                (lambda: setattr(self.gh, "control", "closed"), "GLOBAL_STOP", lambda: setattr(self.gh, "control", "open")),
-                (lambda: self.gh.control_comments.append(self.gh.comments.pop()), "OWNER_HOLD",
-                 lambda: self.gh.control_comments.clear())):
-            self.p = self.process()
-            self.gh.comments = []
-            self.grant()
-            self.p.admit(1)
-            if code == "OWNER_HOLD":
-                self.gh.post("HOLD-V1 everything", T0)
-            stop()
-            self.deny(code)
-            undo()
-            with self.assertRaises(AdapterDenied):                        # lifting it revives nothing
-                self.p.admit(0)
-
 
 class Restarts(Case):
-    def test_restart_redeploy_rollback_and_restore_need_a_new_permit(self):
-        """The permit reads no database, anchor, file or variable, so restoring any of them restores nothing here."""
+    def test_restart_and_replay_across_real_processes(self):
+        """A second interpreter is given this process's posted, valid permit."""
         self.grant()
-        self.p.admit(1)
-        after = self.process()
-        self.assertNotEqual(after.nonce, self.p.nonce)
-        self.deny("PERMIT_ABSENT", p=after)
+        child = ("import json,sys\n"
+                 "from tests.test_permit import *\n"
+                 "nonce, body = json.load(sys.stdin)\n"
+                 "gh = GitHub(); gh.post(body, T0)\n"
+                 "p = pm.RunPermit(gh, Owner(), REPO, 9, SHA, control_issue=6, clock=lambda: T0)\n"
+                 "try:\n    p.admit(1); out = 'ADMITTED'\n"
+                 "except AdapterDenied as e:\n    out = e.code\n"
+                 "print(out, p.nonce == nonce)\n")
+        r = subprocess.run([sys.executable, "-B", "-c", child], input=json.dumps([self.p.nonce, self.gh.comments[0]["body"]]),
+                           capture_output=True, text=True, cwd=ROOT, timeout=60)
+        self.assertEqual(r.stdout.split(), ["PERMIT_ABSENT", "False"], r.stderr)
+
+    def test_restoring_the_comment_history_replays_nothing(self):
+        self.grant()
+        before = [dict(c) for c in self.gh.comments]
+        self.effect(self.gate())
+        self.gh.comments = before                                         # the remote view rolled back
+        self.refused(self.gate(), "PERMIT_ABSENT")
+        self.refused(self.gate(permit=self.process()), "PERMIT_ABSENT")
 
     def test_it_depends_on_nothing_that_can_be_restored(self):
         with open(pm.__file__, encoding="utf-8") as f:
@@ -272,59 +420,65 @@ class Restarts(Case):
         def die():
             self.ran.append("sent")
             raise Death()
-        self.grant(calls=1)
+        self.grant()
         with self.assertRaises(Death):
             self.effect(self.gate(), fn=die)
-        self.deny("PERMIT_ABSENT", p=self.process())
+        self.refused(self.gate(), "PERMIT_ABSENT")
+        self.refused(self.gate(permit=self.process()), "PERMIT_ABSENT")
 
-    def test_an_unknown_outcome_voids_and_the_reservation_is_never_returned(self):
+    def test_an_unknown_outcome_is_never_retried(self):
         def lost():
             self.ran.append("sent")
             raise TimeoutError()
-        self.grant(calls=5, cents=10)
-        with self.assertRaises(TimeoutError):
-            self.effect(self.gate(), cents=10, fn=lost)
-        with self.assertRaises(AdapterDenied) as cm:
-            self.effect(self.gate(), cents=0)
-        self.assertEqual((cm.exception.code, self.ran), ("PERMIT_ABSENT", ["sent"]))
-
-
-class Effects(Case):
-    def test_nothing_is_sent_after_the_process_has_seen_a_stop(self):
-        """The reviewed race: an admitted effect paused before sending while another thread reads a new hold."""
-        self.grant(calls=5)
-        paused, resume, order = threading.Event(), threading.Event(), []
-
-        class Slow:
-            def call(_, kind, fn, *a):
-                paused.set()
-                resume.wait(5)
-                return fn(*a)
-
-        def observe():
-            try:
-                self.p.admit(1)
-            except AdapterDenied as e:
-                order.append(e.code)
-        sender = threading.Thread(target=self.effect, args=(self.gate(inner=Slow()),), kwargs={"fn": lambda: order.append("sent")})
-        sender.start()
-        self.assertTrue(paused.wait(5))
-        self.gh.post("HOLD-V1", T0)
-        watcher = threading.Thread(target=observe)
-        watcher.start()
-        watcher.join(0.2)
-        self.assertEqual(order, [])                                       # it cannot see the stop while a send is pending
-        resume.set()
-        sender.join(5)
-        watcher.join(5)
-        self.assertEqual(order, ["sent", "OWNER_HOLD"])
-        with self.assertRaises(AdapterDenied):
-            self.effect(self.gate())
-
-    def test_one_jobs_send_holds_back_another_jobs_reading(self):
-        other, order = self.process(), []
         self.grant()
-        resume, paused = threading.Event(), threading.Event()
+        with self.assertRaises(TimeoutError):
+            self.effect(self.gate(), fn=lost)
+        self.refused(self.gate(), "PERMIT_ABSENT")
+        self.assertEqual(self.ran, ["sent"])
+
+
+class OneAtATime(Case):
+    def test_one_effect_boundary_per_process(self):
+        self.gate()
+        first = pm.PermitGate
+        other = self.process()
+        with self.assertRaises(AdapterDenied) as cm:
+            first(other, activation.new_gate(), lambda: None)
+        self.assertEqual(cm.exception.code, "ONE_JOB_PER_PROCESS")
+
+    def test_concurrent_attempts_send_once(self):
+        self.grant()
+        gate, go = self.gate(), threading.Barrier(20)
+
+        def one():
+            go.wait()
+            try:
+                self.effect(gate)
+            except AdapterDenied:
+                pass
+        ts = [threading.Thread(target=one) for _ in range(20)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(self.ran, [10])
+
+    def test_an_effect_cannot_start_another_inside_itself(self):
+        self.grant()
+        gate, seen = self.gate(), []
+
+        def nested():
+            self.grant()                                                  # even with a fresh permit for the new nonce
+            try:
+                self.effect(gate)
+            except AdapterDenied as e:
+                seen.append(e.code)
+        self.effect(gate, fn=nested)
+        self.assertEqual((seen, self.ran), (["EFFECT_IN_FLIGHT"], []))
+
+    def test_nothing_is_sent_after_the_process_has_seen_a_stop(self):
+        self.grant()
+        paused, resume, order = threading.Event(), threading.Event(), []
 
         def send():
             paused.set()
@@ -333,49 +487,37 @@ class Effects(Case):
 
         def observe():
             try:
-                other.admit(1)
-            except AdapterDenied:
-                order.append("read")
+                self.p.admit(1)
+            except AdapterDenied as e:
+                order.append(e.code)
         sender = threading.Thread(target=self.effect, args=(self.gate(),), kwargs={"fn": send})
         sender.start()
         self.assertTrue(paused.wait(5))
+        self.gh.post("HOLD-V1", T0)
         watcher = threading.Thread(target=observe)
         watcher.start()
         watcher.join(0.2)
+        self.assertEqual(order, [])
         resume.set()
         sender.join(5)
         watcher.join(5)
-        self.assertEqual(order, ["sent", "read"])
+        self.assertEqual(order, ["sent", "OWNER_HOLD"])
 
-    def test_the_health_check_cannot_be_left_out(self):
-        with self.assertRaises(TypeError):
-            pm.PermitGate(self.p, activation.new_gate())
-        with self.assertRaises(TypeError):
-            pm.PermitGate(self.p, activation.new_gate(), None)
 
-    def test_concurrent_attempts_never_pass_the_bound(self):
-        self.grant(calls=5, cents=50)
-        got, go = [], threading.Barrier(20)
+class DenyOnlyWiring(Case):
+    """The pilot boundary as it would be wired, with the real production gate and a fake provider."""
 
-        def one():
-            go.wait()
-            try:
-                self.p.admit(10)
-                got.append(1)
-            except AdapterDenied:
-                pass
-        ts = [threading.Thread(target=one) for _ in range(20)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-        self.assertEqual(len(got), 5)
+    def test_the_fake_provider_is_never_reached(self):
+        self.grant()
+        with self.assertRaises(activation.EffectDenied) as cm:
+            self.effect(self.gate(inner=activation.new_gate()))
+        self.assertEqual((cm.exception.code, self.ran), ("LIVE_DISABLED", []))
 
-    def test_the_production_effect_gate_still_denies_behind_a_permit(self):
+    def test_the_permit_is_spent_even_though_the_gate_denied(self):
         self.grant()
         with self.assertRaises(activation.EffectDenied):
             self.effect(self.gate(inner=activation.new_gate()))
-        self.assertEqual(self.ran, [])
+        self.refused(self.gate(inner=activation.new_gate()), "PERMIT_ABSENT")
 
 
 if __name__ == "__main__":
