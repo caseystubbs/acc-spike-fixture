@@ -1,7 +1,7 @@
-# Project Dashboard (issue #58)
+# Project Dashboard (issues #58 and #61)
 
-A read-only page showing what each tracked development job is doing, on your own computer or as a hosted service. It has no buttons that
-change anything, stores no key, writes nothing to GitHub and uses only the Python 3 standard library.
+A read-only page showing what development jobs are doing, on your own computer or as a hosted service. It has no buttons that
+change anything, writes nothing to GitHub and uses only the Python 3 standard library.
 
 ## Preview
 From the repository root:
@@ -17,8 +17,54 @@ Invented example jobs, clearly labelled TEST DATA, without reading GitHub:
 python3 -m dashboard.server --fixture dashboard/fixtures/demo.json
 ```
 
+Invented projects through the real discovery code (TEST DATA):
+
+```bash
+python3 -m dashboard.server --fixture-discovery dashboard/fixtures/discovery.json
+```
+
+## What it shows: `DASHBOARD_MODE`
+| Value | Shows | Settings needed |
+|---|---|---|
+| unset or `tracked` (default) | the jobs in `jobs.json`; hosted, issue #58 only | none |
+| `public` | recent agent work in the owner's public repositories, read without a credential | `DASHBOARD_OWNER` |
+| `private` | the owner's public and private repositories that the token covers, behind a password | `DASHBOARD_OWNER`, `DASHBOARD_GITHUB_TOKEN`, `DASHBOARD_ACCESS_KEY` |
+
+Anything missing, extra or malformed stops the server at start. **Choosing `public` or `private` is Casey's decision.**
+
+### Private mode setup (only after Casey decides)
+1. Casey creates a **fine-grained** GitHub token: resource owner their own account, only the repositories to show,
+   permissions **Issues: read** and **Pull requests: read** (Metadata: read is added by GitHub). No write permission. Give it
+   an expiry date. The server cannot check what a token is allowed to do, so this step is what makes it read-only.
+2. Generate a random password of at least 24 characters in a password manager.
+3. Casey enters both directly into the Railway service's variables, as sealed variables, with `DASHBOARD_MODE=private` and
+   `DASHBOARD_OWNER`. Never paste them into chat, an issue or a file.
+4. Open the page over HTTPS; the browser asks for a user name (anything) and the password.
+
+Every page and data request needs the password; only `/healthz` does not. The token stays in the server, is sent only to
+`api.github.com`, and the browser never receives it. To withdraw access, revoke the token: the page drops the data on its
+next read. To go back, remove the four variables and redeploy.
+
+### How discovery decides
+- Repositories: the owner's, not forks, not archived, pushed in the last 14 days or with open items. In `public` mode
+  GitHub must also say each one is public. At most 5 (`public`) or 30 (`private`), most recently pushed first.
+- Items: updated in the last 14 days **and** posted or commented on by the Claude or ChatGPT GitHub app for the owner, or
+  carrying a status entry. Text, branch names and the shared account never count. Pull request reviews are not read.
+- An issue and its pull request (named by its status entry, or by "Closes #n" in the owner's PR) are one row.
+- Stage comes only from a status entry or from GitHub recording a merge. Without one a row says **No status**.
+  "Building" is what was last reported, not proof that a session is running.
+- Anything left out or unreadable is said on the page. If a project cannot be read, its last rows stay, marked out of date.
+- Without a token GitHub allows 60 reads an hour, so `public` mode refreshes about every 10 to 20 minutes, and if GitHub
+  is rate limiting, the last picture stays up until reading resumes.
+
 ## Hosted service (Railway, project "Agent Control Center", environment `acc-test`)
-Public and read-only. No variables, secrets, volume, database or dependencies to add.
+Read-only. The default mode needs no variables, secrets, volume, database or dependencies.
+
+**Releasing this version to the existing `acc-dashboard` service:** deploy the merged `main` commit; change nothing else.
+It keeps showing issue #58 until Casey chooses a mode. Check `/healthz`, then that the page shows job 58. For `public` mode
+add `DASHBOARD_MODE=public` and `DASHBOARD_OWNER`, redeploy, and check the listed projects are all public ones.
+
+For a first-time setup:
 
 1. After this is on `main`, create **one new** service from `caseystubbs/acc-spike-fixture`, branch `main`. Leave the other
    services as they are.
@@ -31,12 +77,12 @@ Public and read-only. No variables, secrets, volume, database or dependencies to
 To take it down, remove that one service's domain or delete the service; nothing else depends on it.
 
 In hosted mode the server listens on `0.0.0.0:$PORT`, answers only for its own domain (and Railway's health check on
-`/healthz`), shows issue #58 only, refuses test data, and visitors cannot force a GitHub read. A custom domain would need
+`/healthz`), shows issue #58 only in the default mode, refuses test data, and visitors cannot force a GitHub read. A custom domain would need
 a code change. GitHub's keyless limit is per network address, and Railway addresses are shared, so others can use it up;
 the page then says it is out of date and keeps the last good data.
 
 ## Tracked jobs
-`jobs.json` lists the issue numbers. Each job is one issue in `caseystubbs/acc-spike-fixture`.
+Used by the default mode. `jobs.json` lists the issue numbers. Each job is one issue in `caseystubbs/acc-spike-fixture`.
 
 ## Status entry
 Post a comment on the job's issue whose **first line** is:
@@ -70,4 +116,5 @@ the hour, and the page then says so and keeps the last good data.
 ## Limits
 - Both agents and Casey share one GitHub account. The app recorded on a comment separates them; anyone holding the account's
   own access could still post as Casey or the builder, and those can never approve.
-- Times are when the entry was posted. Nothing is inferred from elapsed time, and merge or deployment state is not shown.
+- In the default mode, times are when the entry was posted, and merge or deployment state is not shown. Deployment state is
+  never shown in any mode.

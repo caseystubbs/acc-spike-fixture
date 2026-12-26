@@ -1,5 +1,8 @@
-"""The only code that talks to GitHub: anonymous GET requests for the one public repository. No credential, no writes."""
+"""The only code that talks to GitHub: GET requests to api.github.com. No writes.
+
+A credential is sent only when private mode supplies one; tracked and public modes never have one."""
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -12,9 +15,9 @@ MAX_BYTES, MAX_PAGES = 5_000_000, 5
 class FetchError(Exception):
     """Fixed text, safe to show."""
 
-    def __init__(self, message, reset=None):
+    def __init__(self, message, reset=None, denied=False):
         super().__init__(message)
-        self.reset = reset
+        self.reset, self.denied = reset, denied
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -23,13 +26,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self, opener=None):
+    def __init__(self, opener=None, token=None, base=API):
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
+        self.token, self.base = token, base
         self.limit, self.requests = None, 0
 
     def get(self, path, missing_ok=False):
-        req = urllib.request.Request(API + path, method="GET", headers={
-            "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "project-dashboard"})
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                   "User-Agent": "project-dashboard"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token          # redirects are refused, so it goes nowhere else
+        req = urllib.request.Request(self.base + path, method="GET", headers=headers)
         self.requests += 1
         try:
             with self.opener.open(req, timeout=15) as r:
@@ -40,7 +47,10 @@ class GitHub:
                 return None
             if e.code in (403, 429) and e.headers.get("X-RateLimit-Remaining") == "0":
                 raise FetchError("GitHub's hourly read limit is used up.", _int(e.headers.get("X-RateLimit-Reset"))) from None
-            raise FetchError(f"GitHub answered HTTP {e.code}.") from None
+            if e.code == 429 or (e.code == 403 and e.headers.get("Retry-After")):
+                wait = _int(e.headers.get("Retry-After")) or 60
+                raise FetchError("GitHub asked for a pause in reading (rate limit).", int(time.time()) + wait) from None
+            raise FetchError(f"GitHub answered HTTP {e.code}.", denied=e.code == 401) from None
         except Exception:  # noqa: BLE001
             raise FetchError("GitHub could not be reached or sent an unreadable answer.") from None
 

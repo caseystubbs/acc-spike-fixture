@@ -14,18 +14,24 @@
     </header>
     <p id="testdata" class="banner test" hidden>TEST DATA. These jobs are examples, not real work.</p>
     <p id="error" class="banner error" role="alert" hidden></p>
+    <p id="scope" class="muted"></p>
     <p id="updated" class="muted">Loading…</p>
+    <ul id="warnings" class="banner error" hidden></ul>
     <ul class="counts">
       <li><strong id="active">–</strong><span>Active</span></li>
       <li><strong id="awaiting">–</strong><span>Awaiting review</span></li>
       <li><strong id="completed">–</strong><span>Completed</span></li>
     </ul>
     <p id="unknown" class="muted" hidden></p>
-    <p id="empty" class="muted" hidden>No jobs are tracked yet.</p>
+    <p id="empty" class="muted" hidden>No recent jobs to show.</p>
     <table id="table" hidden>
       <thead><tr><th>Job</th><th>Stage</th><th>Owner</th><th>Last status / next action</th><th>Links</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
+    <section id="merged-section" hidden>
+      <h2>Recently merged</h2>
+      <table><tbody id="merged-rows"></tbody></table>
+    </section>
   </main>
   <script src="/app.js"></script>
 </body>

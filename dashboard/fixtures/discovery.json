@@ -1,0 +1,252 @@
+{
+ "note": "TEST DATA. Invented projects for offline tests and layout checks.",
+ "owner": "example-owner",
+ "now": 1768910400,
+ "answers": {
+  "/users/example-owner/repos": [
+   {
+    "name": "example-alpha",
+    "owner": {
+     "login": "example-owner"
+    },
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "pushed_at": "2026-01-19T10:00:00Z",
+    "open_issues_count": 3
+   },
+   {
+    "name": "example-beta",
+    "owner": {
+     "login": "example-owner"
+    },
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "pushed_at": "2026-01-18T10:00:00Z",
+    "open_issues_count": 3
+   },
+   {
+    "name": "example-old-copy",
+    "owner": {
+     "login": "example-owner"
+    },
+    "private": false,
+    "visibility": "public",
+    "fork": true,
+    "archived": false,
+    "disabled": false,
+    "pushed_at": "2026-01-19T10:00:00Z",
+    "open_issues_count": 3
+   },
+   {
+    "name": "example-retired",
+    "owner": {
+     "login": "example-owner"
+    },
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": true,
+    "disabled": false,
+    "pushed_at": "2026-01-19T10:00:00Z",
+    "open_issues_count": 3
+   }
+  ],
+  "/repos/example-owner/example-alpha/issues": [
+   {
+    "number": 1,
+    "title": "Example: import past orders",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-20T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": null
+   },
+   {
+    "number": 2,
+    "title": "Example: fix the date filter",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-19T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": null
+   },
+   {
+    "number": 3,
+    "title": "Example: fix the date filter",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-19T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1236702
+    },
+    "pull_request": {}
+   },
+   {
+    "number": 5,
+    "title": "Example: faster search",
+    "state": "closed",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-17T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1236702
+    },
+    "pull_request": {}
+   }
+  ],
+  "/repos/example-owner/example-alpha/issues/comments": [
+   {
+    "id": 1,
+    "issue_url": "https://api.github.com/repos/example-owner/example-alpha/issues/1",
+    "created_at": "2026-01-20T10:00:00Z",
+    "updated_at": "2026-01-20T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1236702
+    },
+    "body": "DASHBOARD-STATUS-V1 {\"job\": 1, \"stage\": \"Building\", \"owner\": \"Claude\", \"next\": \"Writing the import and its tests\", \"pr\": null, \"head\": null}"
+   },
+   {
+    "id": 2,
+    "issue_url": "https://api.github.com/repos/example-owner/example-alpha/issues/2",
+    "created_at": "2026-01-19T10:00:00Z",
+    "updated_at": "2026-01-19T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1144995
+    },
+    "body": "DASHBOARD-STATUS-V1 {\"job\": 2, \"stage\": \"Changes requested\", \"owner\": \"Claude\", \"next\": \"Handle an empty date range\", \"pr\": 3, \"head\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+   }
+  ],
+  "/repos/example-owner/example-alpha/pulls": [
+   {
+    "number": 3,
+    "title": "Example: fix the date filter",
+    "state": "open",
+    "body": "Closes #2",
+    "user": {
+     "login": "example-owner"
+    },
+    "created_at": "2026-01-13T10:00:00Z",
+    "updated_at": "2026-01-19T10:00:00Z",
+    "merged_at": null,
+    "head": {
+     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "repo": {
+      "full_name": "example-owner/example-alpha"
+     }
+    }
+   },
+   {
+    "number": 5,
+    "title": "Example: faster search",
+    "state": "closed",
+    "body": "",
+    "user": {
+     "login": "example-owner"
+    },
+    "created_at": "2026-01-13T10:00:00Z",
+    "updated_at": "2026-01-17T10:00:00Z",
+    "merged_at": "2026-01-17T10:00:00Z",
+    "head": {
+     "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "repo": {
+      "full_name": "example-owner/example-alpha"
+     }
+    }
+   }
+  ],
+  "/repos/example-owner/example-beta/issues": [
+   {
+    "number": 7,
+    "title": "Example: weekly report email",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-14T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": null
+   },
+   {
+    "number": 8,
+    "title": "Example: dark theme",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-18T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1236702
+    },
+    "pull_request": {}
+   },
+   {
+    "number": 9,
+    "title": "Example: a note with no agent activity",
+    "state": "open",
+    "created_at": "2026-01-12T10:00:00Z",
+    "updated_at": "2026-01-18T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": null
+   }
+  ],
+  "/repos/example-owner/example-beta/issues/comments": [
+   {
+    "id": 3,
+    "issue_url": "https://api.github.com/repos/example-owner/example-beta/issues/7",
+    "created_at": "2026-01-14T10:00:00Z",
+    "updated_at": "2026-01-14T10:00:00Z",
+    "user": {
+     "login": "example-owner"
+    },
+    "performed_via_github_app": {
+     "id": 1236702
+    },
+    "body": "DASHBOARD-STATUS-V1 {\"job\": 7, \"stage\": \"Building\", \"owner\": \"Claude\", \"next\": \"Building the report layout\", \"pr\": null, \"head\": null}"
+   }
+  ],
+  "/repos/example-owner/example-beta/pulls": [
+   {
+    "number": 8,
+    "title": "Example: dark theme",
+    "state": "open",
+    "body": "",
+    "user": {
+     "login": "example-owner"
+    },
+    "created_at": "2026-01-13T10:00:00Z",
+    "updated_at": "2026-01-18T10:00:00Z",
+    "merged_at": null,
+    "head": {
+     "sha": "cccccccccccccccccccccccccccccccccccccccc",
+     "repo": {
+      "full_name": "example-owner/example-beta"
+     }
+    }
+   }
+  ]
+ }
+}
