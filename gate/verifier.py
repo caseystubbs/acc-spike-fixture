@@ -295,6 +295,26 @@ def _check_files(api_files, parsed):
     return tuple(sorted(listed))
 
 
+# Fourth reviewed template (Increment 2, first of four: the parts the STACK class cannot carry). Exact set, added only, this base
+# and head only. The other three merges add files under acc/ and tests/ and use the unchanged STACK class.
+INC2A_BASE = "800bd4cb961a247249c7656b01a86b66a4daa9a1"
+INC2A_HEAD = "e2cb7a3a752b897d955c4e5c4124d563dad48266"
+INC2A_FILES = MappingProxyType({
+    "deploy/Dockerfile.coordinator": ("added", "0a9211787081cb48cc62f2d02226d3f64fd257d26d5c622e804b39847604c48f"),
+    "deploy/__init__.py": ("added", "95c094e28a85437dd311e1405b612f9fb0bb4135a475858db3a28dd60810e747"),
+    "deploy/coordinator.py": ("added", "319602b870d3bab34500d97e93e3e747bcf4285ca024e01baee2fc6f0c6da60a"),
+    "deploy/requirements-coordinator.txt": ("added", "ea44d3489ee9643ce144929fa3ffed742fa6258f84a535c8eab54149849a7b11"),
+    "integration/__init__.py": ("added", "8597f474cd91288808e00a1eef7dcaaead29042c65165432cb745efab7b73710"),
+    "integration/activation.py": ("added", "7108b3310429e5b0d1369fceb1b15691b9891068a4dde546d2030b95040ad66b"),
+    "integration/config.py": ("added", "8437e3c4579e652f37f08499e4940b8b887e40890d6199be3e210494e03e360a"),
+    "integration/http.py": ("added", "4700db4a8e0ed9957311f71298fcc20ce2f8543d7976c4bd9f5a5731100c05bb"),
+    "tests/test_integration_static.py": ("added", "264ba167e727b997134a788450928cd09c93d6d7ef1c2d75865acad1485c41f5"),
+    "tests/test_witness_protocol.py": ("added", "7ba822e623ae9462063f2b44bb6f4be89bd5e74b831d972d161c309641909d85"),
+    "witness/__init__.py": ("added", "61cd8b01d907b266d9c56d289f8dfe8a6805814b08b357bd54f1acba459725fc"),
+    "witness/protocol.py": ("added", "beba896a6e4e45510dec1c982b94467032953505ad04d66ea374ce4503c3d906"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -319,7 +339,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(INTAKE_FILES):
+    if set(parsed) == set(INC2A_FILES):
+        files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
+    elif set(parsed) == set(INTAKE_FILES):
         files, refs = INTAKE_FILES, (INTAKE_BASE, INTAKE_HEAD)
     elif set(parsed) == set(MODIFY_FILES):
         files, refs = MODIFY_FILES, (MODIFY_BASE, MODIFY_HEAD)
@@ -360,7 +382,7 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) == set(INTAKE_FILES) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
