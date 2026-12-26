@@ -14,7 +14,7 @@ function el(tag, text, cls) {
 
 function link(text, url) {
   const a = el("a", text);
-  if (url.startsWith("https://github.com/caseystubbs/acc-spike-fixture/")) a.href = url;
+  if (/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\/(issues|pull)\/\d+$/.test(url)) a.href = url;
   a.rel = "noopener noreferrer";
   a.target = "_blank";
   return a;
@@ -37,26 +37,62 @@ function draw(data) {
   }
   byId("unknown").hidden = !data.counts.unknown;
   byId("unknown").textContent = `${data.counts.unknown} job(s) with unknown status are not counted above.`;
+  byId("scope").textContent = data.scope || "";
+  byId("warnings").replaceChildren(...(data.warnings || []).map((w) => el("li", w)));
+  byId("warnings").hidden = !(data.warnings && data.warnings.length);
   byId("empty").hidden = !(rows && rows.length === 0);
-  byId("table").hidden = !(rows && rows.length);
   byId("updated").textContent = data.succeeded
     ? `Last successful data: ${when(data.succeeded)}. Next GitHub read after ${when(data.next_read)}.`
     : "No data has been loaded yet.";
-  byId("rows").replaceChildren(...(rows || []).map((r) => {
-    const status = [el("p", r.next)];
-    if (r.note) status.push(el("p", r.note, "note"));
-    status.push(el("p", when(r.updated), "muted"));
-    const links = [link(`Issue #${r.job}`, r.issue_url)];
-    if (r.pr_url) links.push(link(`PR #${r.pr} (${r.head.slice(0, 7)})`, r.pr_url));
-    const tr = el("tr");
-    tr.append(
-      cell("Job", el("p", r.title), el("p", `Issue #${r.job}`, "muted")),
-      cell("Stage", el("span", r.stage, `stage ${r.stage.toLowerCase().replace(/ /g, "-")}`)),
-      cell("Owner", el("span", r.owner)),
-      cell("Status", ...status),
-      cell("Links", ...links));
-    return tr;
-  }));
+  const open = (rows || []).filter((r) => r.stage !== "Merged");
+  const merged = (rows || []).filter((r) => r.stage === "Merged");
+  byId("table").hidden = !open.length;
+  byId("rows").replaceChildren(...lines(open));
+  byId("merged-section").hidden = !merged.length;
+  byId("merged-rows").replaceChildren(...lines(merged));
+}
+
+function lines(rows) {
+  const out = [];
+  let project;
+  for (const r of rows) {
+    if (r.project && r.project !== project) {
+      project = r.project;
+      const head = el("th", project);
+      head.colSpan = 5;
+      const tr = el("tr", undefined, "group");
+      tr.append(head);
+      out.push(tr);
+    }
+    out.push(line(r));
+  }
+  return out;
+}
+
+function line(r) {
+  const status = [el("p", r.next)];
+  if (r.note) status.push(el("p", r.note, "note"));
+  status.push(el("p", r.event ? `${r.event} ${when(r.updated)}` : when(r.updated), "muted"));
+  const task = r.project ? `#${r.job}` : `Issue #${r.job}`;
+  const links = [link(task, r.issue_url)];
+  if (r.pr_url && r.pr_url !== r.issue_url) links.push(link(`PR #${r.pr}${r.head ? ` (${r.head.slice(0, 7)})` : ""}`, r.pr_url));
+  const owner = [el("p", r.owner)];
+  if (r.project) owner.push(el("p", r.agent ? `Last seen: ${r.agent}` : "Agent unverified", "muted"));
+  const tr = el("tr");
+  tr.append(
+    cell("Job", el("p", r.title), el("p", task, "muted")),
+    cell("Stage", el("span", r.stage === "Unknown" && r.project ? "No status" : r.stage,
+      `stage ${r.stage.toLowerCase().replace(/ /g, "-")}`)),
+    cell("Owner", ...owner),
+    cell("Status", ...status),
+    cell("Links", ...links));
+  return tr;
+}
+
+// Sign-in or access was refused: nothing loaded earlier may stay on the page.
+function forget() {
+  last = null;
+  draw({ test_data: false, rows: null, counts: {}, warnings: [], scope: "", succeeded: null });
 }
 
 function showError(text) {
@@ -68,6 +104,11 @@ async function load(force) {
   byId("refresh").disabled = true;
   try {
     const res = await fetch(force ? "/api/status?force=1" : "/api/status", { signal: AbortSignal.timeout(45000) });
+    if (res.status === 401 || res.status === 403) {
+      forget();
+      showError("Access was refused. Reload the page to sign in again.");
+      return;
+    }
     if (!res.ok) throw new Error(String(res.status));
     last = await res.json();
     draw(last);

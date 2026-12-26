@@ -128,9 +128,11 @@ class Reading(unittest.TestCase):
             self.assertTrue(req.full_url.startswith("https://api.github.com/repos/caseystubbs/acc-spike-fixture/"))
             self.assertIsNone(req.get_header("Authorization"))
         source = "".join(p.read_text() for p in (ROOT / "dashboard").rglob("*") if p.suffix in (".py", ".js"))
-        self.assertIsNone(re.search(r"Authorization|TOKEN|getenv|\"POST\"|\"PATCH\"|\"DELETE\"|innerHTML", source))
-        self.assertEqual(source.count("os.environ"), 1)                     # hosted settings only
-        self.assertEqual(set(re.findall(r'env\.get\("(\w+)"', source)), {"PORT", "RAILWAY_PUBLIC_DOMAIN"})
+        self.assertIsNone(re.search(r"getenv|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"|innerHTML|localStorage|sessionStorage", source))
+        self.assertEqual(source.count("os.environ"), 1)                     # settings are read in one place
+        self.assertEqual(set(re.findall(r'"(DASHBOARD_[A-Z_]+|PORT|RAILWAY_[A-Z_]+)"', source)),
+                         {"PORT", "RAILWAY_PUBLIC_DOMAIN", "DASHBOARD_MODE", "DASHBOARD_OWNER", "DASHBOARD_GITHUB_TOKEN",
+                          "DASHBOARD_ACCESS_KEY"})
 
     def test_a_failed_refresh_keeps_the_last_good_picture_and_says_so(self):
         opener, now = Opener(), [1000.0]

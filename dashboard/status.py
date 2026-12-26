@@ -23,13 +23,13 @@ class Invalid(Exception):
     pass
 
 
-def trusted(comment):
+def trusted(comment, owner=OWNER):
     user = comment.get("user") or {}
     app = (comment.get("performed_via_github_app") or {}).get("id")
-    return user.get("login") == OWNER and app in (None, BUILDER_APP, REVIEWER_APP)    # None: typed by the owner
+    return user.get("login") == owner and app in (None, BUILDER_APP, REVIEWER_APP)    # None: typed by the owner
 
 
-def parse_entry(comment, number):
+def parse_entry(comment, number, also=()):
     """The status entry on the first line of a comment, or Invalid with a reason that carries none of the comment."""
     line = str(comment.get("body") or "").split("\n", 1)[0].rstrip("\r")
     try:
@@ -38,7 +38,7 @@ def parse_entry(comment, number):
         raise Invalid("it is not valid JSON") from None
     if type(got) is not dict or set(got) != {"job", "stage", "owner", "next", "pr", "head"}:
         raise Invalid("it does not have exactly job, stage, owner, next, pr and head")
-    if type(got["job"]) is not int or got["job"] != number:
+    if type(got["job"]) is not int or got["job"] not in (number, *also):
         raise Invalid("it names another job")
     if got["stage"] not in STAGES or got["owner"] not in OWNERS:
         raise Invalid("its stage or owner is not a known value")
@@ -61,13 +61,13 @@ def parse_entry(comment, number):
     return got
 
 
-def latest_entry(comments, number):
+def latest_entry(comments, number, owner=OWNER, also=()):
     """Newest trusted status comment. A broken newest one is an error: an older entry is never quietly used instead."""
-    found = [c for c in comments if trusted(c) and str(c.get("body") or "").startswith(MARKER)]
+    found = [c for c in comments if trusted(c, owner) and str(c.get("body") or "").startswith(MARKER)]
     if not found:
         return None, None
     newest = max(found, key=lambda c: (str(c.get("created_at")), c.get("id") or 0))
-    return parse_entry(newest, number), newest
+    return parse_entry(newest, number, also), newest
 
 
 def pr_number(number, comments):
@@ -79,14 +79,14 @@ def pr_number(number, comments):
     return entry["pr"] if entry else None
 
 
-def row(number, issue, comments, pull):
+def row(number, issue, comments, pull, repo_name=REPO, owner=OWNER, also=()):
     """One table row. `pull` is the PR named by the latest entry, or None if it could not be found."""
     title = " ".join(str(issue.get("title") or "").split())[:140]
     out = {"job": number, "title": "(hidden: looked like a secret)" if SECRET.search(title) else title,
            "stage": "Unknown", "owner": "Unknown", "next": "No status has been recorded for this job.", "updated": None,
-           "issue_url": f"https://github.com/{REPO}/issues/{number}", "pr": None, "pr_url": None, "head": None, "note": None}
+           "issue_url": f"https://github.com/{repo_name}/issues/{number}", "pr": None, "pr_url": None, "head": None, "note": None}
     try:
-        entry, comment = latest_entry(comments, number)
+        entry, comment = latest_entry(comments, number, owner, also)
     except Invalid as e:
         out["next"] = f"The latest status entry cannot be used: {e}."
         return out
@@ -96,10 +96,10 @@ def row(number, issue, comments, pull):
     if entry["pr"] is not None:
         repo = (((pull or {}).get("head") or {}).get("repo") or {}).get("full_name")
         live = ((pull or {}).get("head") or {}).get("sha")
-        if not pull or pull.get("number") != entry["pr"] or repo != REPO or type(live) is not str:
+        if not pull or pull.get("number") != entry["pr"] or repo != repo_name or type(live) is not str:
             out["next"] = f"Pull request #{entry['pr']} named by the status entry could not be checked."
             return out
-        out.update(pr=entry["pr"], pr_url=f"https://github.com/{REPO}/pull/{entry['pr']}", head=live)
+        out.update(pr=entry["pr"], pr_url=f"https://github.com/{repo_name}/pull/{entry['pr']}", head=live)
     out.update(stage=entry["stage"], owner=entry["owner"], next=entry["next"])
     if entry["head"] and entry["head"] != out["head"]:
         old, new = entry["head"][:7], out["head"][:7]
@@ -113,6 +113,6 @@ def row(number, issue, comments, pull):
 
 def counts(rows):
     stages = [r["stage"] for r in rows]
-    review, done = stages.count("In review"), stages.count("Completed")
-    unknown = stages.count("Unknown")
-    return {"active": len(rows) - review - done - unknown, "awaiting_review": review, "completed": done, "unknown": unknown}
+    review, done = stages.count("In review"), stages.count("Completed") + stages.count("Merged")
+    unknown, closed = stages.count("Unknown"), stages.count("Closed")
+    return {"active": len(rows) - review - done - unknown - closed, "awaiting_review": review, "completed": done, "unknown": unknown}
