@@ -1,6 +1,6 @@
 # Project Dashboard (issue #58)
 
-A read-only page showing what each tracked development job is doing. It runs on your own computer. It has no buttons that
+A read-only page showing what each tracked development job is doing, on your own computer or as a hosted service. It has no buttons that
 change anything, stores no key, writes nothing to GitHub and uses only the Python 3 standard library.
 
 ## Preview
@@ -16,6 +16,24 @@ Invented example jobs, clearly labelled TEST DATA, without reading GitHub:
 ```bash
 python3 -m dashboard.server --fixture dashboard/fixtures/demo.json
 ```
+
+## Hosted service (Railway, project "Agent Control Center", environment `acc-test`)
+Public and read-only. No variables, secrets, volume, database or dependencies to add.
+
+1. After this is on `main`, create **one new** service from `caseystubbs/acc-spike-fixture`, branch `main`. Leave the other
+   services as they are.
+2. In its settings set the config file to `/dashboard/railway.json` (it names the Dockerfile, start command and health check).
+3. Deploy, generate a Railway domain for it, then **redeploy** so the service receives `RAILWAY_PUBLIC_DOMAIN`. Until then
+   only `/healthz` answers; every page returns 403.
+4. Check: `https://<domain>/healthz` says `ok`; the page shows job 58 with a recent "Last successful data" and no
+   "Out of date" banner.
+
+To take it down, remove that one service's domain or delete the service; nothing else depends on it.
+
+In hosted mode the server listens on `0.0.0.0:$PORT`, answers only for its own domain (and Railway's health check on
+`/healthz`), shows issue #58 only, refuses test data, and visitors cannot force a GitHub read. A custom domain would need
+a code change. GitHub's keyless limit is per network address, and Railway addresses are shared, so others can use it up;
+the page then says it is out of date and keeps the last good data.
 
 ## Tracked jobs
 `jobs.json` lists the issue numbers. Each job is one issue in `caseystubbs/acc-spike-fixture`.
@@ -46,7 +64,7 @@ included). Unknown jobs are counted separately, never as completed.
 
 ## How fresh it is
 The page asks the local server every 60 seconds. Without a key GitHub allows 60 reads an hour, and one job takes three, so
-GitHub is then read about every 4 minutes. **Refresh** reads sooner, at most every 30 seconds; pressing it often can use up
+GitHub is then read about every 4 minutes. **Refresh** (local preview only) reads sooner, at most every 30 seconds; pressing it often can use up
 the hour, and the page then says so and keeps the last good data.
 
 ## Limits

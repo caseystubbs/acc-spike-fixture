@@ -2,7 +2,12 @@
 import http.client
 import io
 import json
+import os
 import re
+import socket
+import subprocess
+import sys
+import time
 import threading
 import unittest
 import urllib.error
@@ -123,7 +128,9 @@ class Reading(unittest.TestCase):
             self.assertTrue(req.full_url.startswith("https://api.github.com/repos/caseystubbs/acc-spike-fixture/"))
             self.assertIsNone(req.get_header("Authorization"))
         source = "".join(p.read_text() for p in (ROOT / "dashboard").rglob("*") if p.suffix in (".py", ".js"))
-        self.assertIsNone(re.search(r"Authorization|TOKEN|environ|getenv|\"POST\"|\"PATCH\"|\"DELETE\"|innerHTML", source))
+        self.assertIsNone(re.search(r"Authorization|TOKEN|getenv|\"POST\"|\"PATCH\"|\"DELETE\"|innerHTML", source))
+        self.assertEqual(source.count("os.environ"), 1)                     # hosted settings only
+        self.assertEqual(set(re.findall(r'env\.get\("(\w+)"', source)), {"PORT", "RAILWAY_PUBLIC_DOMAIN"})
 
     def test_a_failed_refresh_keeps_the_last_good_picture_and_says_so(self):
         opener, now = Opener(), [1000.0]
@@ -194,12 +201,119 @@ class Serving(unittest.TestCase):
     def test_serves_only_its_own_files_to_this_computer_and_only_reads(self):
         for path in ("/", "/app.js", "/style.css", "/api/status", "/api/status?force=1"):
             self.assertEqual(self.ask("GET", path)[0], 200, path)
-        self.assertEqual(self.ask("GET", "/")[1]["Content-Security-Policy"], "default-src 'self'; base-uri 'none'; form-action 'none'")
+        self.assertIn("frame-ancestors 'none'", self.ask("GET", "/")[1]["Content-Security-Policy"])
+        self.assertEqual(self.ask("GET", "/healthz")[2], b"ok")
         for path in ("/jobs.json", "/../server.py", "/static/app.js", "/.git/config"):
             self.assertEqual(self.ask("GET", path)[0], 404, path)
         self.assertEqual(self.ask("GET", "/api/status", host="evil.example")[0], 403)
         for method in ("POST", "PUT", "DELETE"):
             self.assertEqual(self.ask(method, "/api/status")[0], 501)
+
+
+class Hosted(unittest.TestCase):
+    """The public mode over real HTTP, with GitHub replaced."""
+    NAME = "dashboard-example.up.railway.app"
+
+    def serve(self, domain=NAME, opener=None):
+        self.opener, self.now = opener or Opener(), [1000.0]
+        self.board = server.Board(GitHub(self.opener), server.HOSTED_JOBS, clock=lambda: self.now[0])
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.handler(self.board, domain))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.port = httpd.server_address[1]
+
+    def ask(self, path, host=NAME, method="GET"):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.request(method, path, headers={"Host": host})
+        r = c.getresponse()
+        return r.status, r.headers, r.read()
+
+    def test_answers_only_for_its_own_name_and_health_checks_only_on_healthz(self):
+        self.serve()
+        for host in (self.NAME, self.NAME.upper(), self.NAME + ":443"):
+            self.assertEqual(self.ask("/", host)[0], 200, host)
+        for host in ("evil.example", "127.0.0.1", f"localhost:{self.port}", "x." + self.NAME, self.NAME + ".evil.example",
+                     "", self.NAME + ":80"):
+            self.assertEqual(self.ask("/api/status", host)[0], 403, host)
+        self.assertEqual(self.ask("/healthz", server.HEALTH_HOST)[0], 200)
+        self.assertEqual(self.ask("/", server.HEALTH_HOST)[0], 403)
+        self.assertEqual(self.ask("/api/status", server.HEALTH_HOST)[0], 403)
+        self.assertEqual(self.opener.requests, [])                          # none of this reads GitHub
+
+    def test_without_a_domain_only_the_health_check_answers(self):
+        self.serve(domain="")
+        self.assertEqual(self.ask("/healthz", server.HEALTH_HOST)[0], 200)
+        for host in (self.NAME, "", ":443"):
+            self.assertEqual(self.ask("/", host)[0], 403, host)
+
+    def test_visitors_get_the_cache_and_cannot_force_a_read(self):
+        self.serve()
+        first = json.loads(self.ask("/api/status")[2])
+        self.assertEqual((first["test_data"], [r["job"] for r in first["rows"]]), (False, [58]))
+        for _ in range(20):
+            self.now[0] += 5
+            self.ask("/api/status?force=1")
+        self.assertEqual(len(self.opener.requests), 3)
+        self.now[0] += 300
+        self.ask("/api/status")
+        self.assertEqual(len(self.opener.requests), 6)
+
+    def test_a_failed_or_unreadable_read_is_shown_as_stale(self):
+        self.serve()
+        good = json.loads(self.ask("/api/status")[2])
+        for broken in (Opener(fail=(500, {})), Opener(comments=["not a comment"])):
+            self.board.source.opener, self.now[0] = broken, self.now[0] + 1000
+            for _ in range(3):
+                got = json.loads(self.ask("/api/status")[2])
+            self.assertEqual((got["rows"], got["succeeded"]), (good["rows"], good["succeeded"]))
+            self.assertTrue(got["error"])
+            self.assertLessEqual(len(broken.requests), 3)                   # not retried on every view
+
+    def test_nothing_but_get_and_nothing_but_the_page(self):
+        self.serve()
+        for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            self.assertEqual(self.ask("/api/status", method=method)[0], 501)
+        for path in ("/jobs.json", "/fixtures/demo.json", "/server.py", "/..%2fjobs.json"):
+            self.assertEqual(self.ask(path)[0], 404, path)
+        self.assertNotIn("Python", self.ask("/")[1]["Server"])
+
+    def test_settings(self):
+        self.assertEqual(server.hosted_settings({"PORT": "8080", "RAILWAY_PUBLIC_DOMAIN": "A-b.up.railway.app"}),
+                         (8080, "a-b.up.railway.app"))
+        self.assertEqual(server.hosted_settings({"PORT": "8080"}), (8080, ""))
+        for bad in ({}, {"PORT": "x"}, {"PORT": "0"}, {"PORT": "70000"}, {"PORT": "80", "RAILWAY_PUBLIC_DOMAIN": "a b"},
+                    {"PORT": "80", "RAILWAY_PUBLIC_DOMAIN": "*"}, {"PORT": "80", "RAILWAY_PUBLIC_DOMAIN": "a.b/c"}):
+            with self.assertRaises(ValueError, msg=bad):
+                server.hosted_settings(bad)
+
+    def test_the_real_command_listens_on_the_given_port_and_refuses_test_data(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = {**os.environ, "PORT": str(port), "RAILWAY_PUBLIC_DOMAIN": self.NAME, "PYTHONDONTWRITEBYTECODE": "1"}
+        run = [sys.executable, "-m", "dashboard.server", "--hosted"]
+        process = subprocess.Popen(run, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.kill)
+        self.assertIn(f"hosted on port {port}", process.stdout.readline())
+        self.port = port
+        self.assertEqual(self.ask("/healthz", server.HEALTH_HOST)[0], 200)
+        self.assertEqual(self.ask("/")[0], 200)
+        refused = subprocess.run(run + ["--fixture", str(DEMO)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(refused.returncode, 2)
+
+    def test_the_deploy_files_start_hosted_mode_and_add_nothing_else(self):
+        config = json.loads((ROOT / "dashboard/railway.json").read_text())
+        self.assertEqual(config["build"]["dockerfilePath"], "dashboard/Dockerfile")
+        self.assertEqual(config["deploy"]["startCommand"], "python -B -m dashboard.server --hosted")
+        self.assertEqual(config["deploy"]["healthcheckPath"], "/healthz")
+        docker = (ROOT / "dashboard/Dockerfile").read_text()
+        self.assertIn("@sha256:", docker)
+        self.assertIn("USER 10001", docker)
+        self.assertIsNone(re.search(r"\bpip\b|apt-get|\bADD\b|curl", docker))
 
 
 if __name__ == "__main__":

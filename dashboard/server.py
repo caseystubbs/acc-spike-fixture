@@ -1,10 +1,16 @@
-"""Local preview server: `python3 -m dashboard.server`. Listens on this computer only and serves GET only.
+"""Dashboard server, GET only.
+
+`python3 -m dashboard.server`           local preview, listens on this computer only.
+`python3 -m dashboard.server --hosted`  public read-only service: listens on 0.0.0.0:$PORT, answers only for the Railway
+                                        domain it was given, shows only issue #58, and visitors cannot force GitHub reads.
 
 The page asks this server every 60 seconds. GitHub is asked less often when the anonymous hourly limit requires it.
 """
 import argparse
 import json
 import math
+import os
+import re
 import sys
 import threading
 import time
@@ -18,6 +24,9 @@ from dashboard.status import counts, row
 HERE = Path(__file__).resolve().parent
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
 FORCE_AFTER = 30                                                    # the Refresh button cannot ask GitHub more often
+HOSTED_JOBS = [58]                                                  # the only issue a public service may show
+HEALTH_HOST = "healthcheck.railway.app"                             # the Host of Railway's health checks
+DOMAIN = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
 
 
 def iso(seconds):
@@ -68,6 +77,11 @@ class Board:
             self.cost = max(self.cost, self.source.requests - before)
             self.next_try = max(e.reset or 0, now + self.interval())
             return
+        except Exception:  # noqa: BLE001  an unexpected shape must not turn every page view into another GitHub read
+            self.error = "GitHub sent something the dashboard could not read."
+            self.cost = max(self.cost, self.source.requests - before)
+            self.next_try = now + self.interval()
+            return
         self.cost = self.source.requests - before
         self.rows, self.succeeded, self.error = rows, now, None
         self.next_try = now + self.interval()
@@ -85,15 +99,42 @@ class Board:
         return bool(self.error and "limit" in self.error and now < self.next_try)
 
 
-def handler(board):
+def hosted_settings(env):
+    """(port, domain). The domain may be absent before Railway has generated one; then only the health check answers."""
+    port = env.get("PORT", "")
+    if not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
+        raise ValueError("hosted mode needs PORT")
+    domain = env.get("RAILWAY_PUBLIC_DOMAIN", "").lower()
+    if domain and not (len(domain) <= 253 and DOMAIN.fullmatch(domain)):
+        raise ValueError("RAILWAY_PUBLIC_DOMAIN is not a host name")
+    return int(port), domain
+
+
+def handler(board, domain=None):
+    """`domain` None: local mode. A string (possibly empty): hosted mode, answering only for that name."""
+    hosted = domain is not None
+
     class Handler(BaseHTTPRequestHandler):
+        server_version, sys_version = "dashboard", ""
+        timeout = 15                                                  # a stalled client does not hold a thread for ever
+
         def do_GET(self):
-            port = self.server.server_address[1]
-            if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-                return self.send(403, "text/plain", b"forbidden")     # another site pointing its name at this machine
             path, _, query = self.path.partition("?")
+            host = (self.headers.get("Host") or "").lower()
+            if hosted:
+                allowed = {domain, domain + ":443"} if domain else set()
+                if path == "/healthz":
+                    allowed.add(HEALTH_HOST)
+            else:
+                port = self.server.server_address[1]
+                allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if host not in allowed:
+                return self.send(403, "text/plain", b"forbidden")     # another site pointing its name at this server
+            if path == "/healthz":
+                return self.send(200, "text/plain", b"ok")            # the process is up; says nothing about GitHub
             if path == "/api/status":
-                return self.send(200, "application/json", json.dumps(board.snapshot(query == "force=1")).encode())
+                force = query == "force=1" and not hosted             # the public cannot spend the GitHub read limit
+                return self.send(200, "application/json", json.dumps(board.snapshot(force)).encode())
             if path in STATIC:
                 name, kind = STATIC[path]
                 return self.send(200, kind, (HERE / "static" / name).read_bytes())
@@ -104,7 +145,8 @@ def handler(board):
             for key, value in (("Content-Type", kind + "; charset=utf-8"), ("Content-Length", str(len(body))),
                                ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
                                ("Referrer-Policy", "no-referrer"),
-                               ("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'none'")):
+                               ("Content-Security-Policy",
+                                "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")):
                 self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
@@ -115,16 +157,29 @@ def handler(board):
     return Handler
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description="Read-only Project Dashboard, local preview.")
-    p.add_argument("--port", type=int, default=8058)
-    p.add_argument("--fixture", help="show TEST DATA from this file instead of reading GitHub")
+def main(argv=None, env=None):
+    p = argparse.ArgumentParser(description="Read-only Project Dashboard.")
+    p.add_argument("--port", type=int, default=8058, help="local preview only")
+    p.add_argument("--fixture", help="local preview only: show TEST DATA from this file instead of reading GitHub")
+    p.add_argument("--hosted", action="store_true", help="public service: 0.0.0.0, $PORT, $RAILWAY_PUBLIC_DOMAIN")
     a = p.parse_args(argv)
+    address, port, domain = "127.0.0.1", a.port, None
+    if a.hosted:
+        if a.fixture:
+            p.error("test data is never served publicly")
+        try:
+            port, domain = hosted_settings(os.environ if env is None else env)
+        except ValueError as e:
+            p.error(str(e))
+        if tracked_jobs() != HOSTED_JOBS:
+            p.error("the hosted service shows issue #58 only")
+        address = "0.0.0.0"
     source = Fixture(a.fixture) if a.fixture else GitHub()
     board = Board(source, source.numbers if a.fixture else tracked_jobs(), test_data=bool(a.fixture))
-    server = ThreadingHTTPServer(("127.0.0.1", a.port), handler(board))
-    print(f"Project Dashboard on http://127.0.0.1:{server.server_address[1]}/" + (" (TEST DATA)" if a.fixture else ""),
-          flush=True)
+    server = ThreadingHTTPServer((address, port), handler(board, domain))
+    where = (f"hosted on port {server.server_address[1]} for {domain or 'no domain yet (health check only)'}" if a.hosted
+             else f"on http://127.0.0.1:{server.server_address[1]}/")
+    print(f"Project Dashboard {where}" + (" (TEST DATA)" if a.fixture else ""), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
