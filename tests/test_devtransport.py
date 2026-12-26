@@ -326,6 +326,19 @@ class Bounds(World):
         self.denied("TIMEOUT", self.get, deadline=0.4)
         self.assertLess(time.monotonic() - began, 3)
 
+        def headers(h):                                               # the drip can be in the headers too
+            try:
+                for byte in b"HTTP/1.1 200 OK\r\n" + b"x-a: 1\r\n" * 50:
+                    h.wfile.write(bytes([byte]))
+                    h.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+        self.raw(headers)
+        began = time.monotonic()
+        self.denied("TIMEOUT", self.get, deadline=0.4)
+        self.assertLess(time.monotonic() - began, 3)
+
     def test_unreachable_and_oversized_requests(self):
         refused = dt.Http(self.cred(), lambda: http.client.HTTPConnection("127.0.0.1", 1, timeout=2), lambda: NOW)
         self.denied("NETWORK", refused.request, "GET", "/v1/files")

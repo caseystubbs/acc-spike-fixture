@@ -21,7 +21,6 @@ import re
 import socket
 import ssl
 import tarfile
-import threading
 import time
 import urllib.parse
 
@@ -77,6 +76,40 @@ def https_connection():
     return http.client.HTTPSConnection(HOST, timeout=TIMEOUT_SECONDS, context=ssl.create_default_context())
 
 
+class _Deadline(io.RawIOBase):
+    """The socket as http.client sees it, with one deadline for the whole call: every send and receive gets only the time
+    left, so a slow drip cannot outlast it. No timer and no second thread (the coordinator must stay single-threaded)."""
+
+    def __init__(self, sock, seconds):
+        self._sock, self._end = sock, time.monotonic() + seconds
+
+    def expired(self):
+        return time.monotonic() >= self._end
+
+    def _arm(self):
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        self._sock.settimeout(min(TIMEOUT_SECONDS, left))
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        self._arm()
+        return self._sock.recv_into(b)
+
+    def sendall(self, data):
+        self._arm()
+        self._sock.sendall(data)
+
+    def makefile(self, *a, **k):
+        return io.BufferedReader(self)
+
+    def close(self):
+        pass                                                # http.client closes early; the call closes the real socket
+
+
 class Http:
     """One bounded request to the fixed host. `connect()` returns a fresh http.client connection."""
 
@@ -91,21 +124,12 @@ class Http:
         if body is not None:
             _need(len(body) <= MAX_REQUEST, "REQUEST_TOO_LARGE")
             headers["Content-Type"] = content_type
-        conn, timer, late = None, None, threading.Event()
+        conn, sock, bounded = None, None, None
         try:
             conn = self._connect()
             conn.connect()                                  # bounded by the connection's own timeout
             sock = conn.sock
-
-            def cut():                                      # a slow drip passes every per-read timeout: cut the whole call
-                late.set()
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-            timer = threading.Timer(self._deadline, cut)
-            timer.daemon = True
-            timer.start()
+            conn.sock = bounded = _Deadline(sock, self._deadline)
             conn.request(method, path, body=body, headers=headers)
             r = conn.getresponse()
             _need(not 300 <= r.status < 400, "REDIRECT_REFUSED")
@@ -121,16 +145,16 @@ class Http:
                     break
                 out += part
                 _need(len(out) <= limit, "BODY_TOO_LARGE")
-            _need(not late.is_set(), "TIMEOUT")
+            _need(not bounded.expired(), "TIMEOUT")
             _need(r.chunked or r.length == 0, "TRUNCATED_BODY")
             return bytes(out)
         except AdapterDenied:
             raise
         except Exception:  # noqa: BLE001  anything else may quote a header or the URL: fixed code, no chain
-            raise AdapterDenied("TIMEOUT" if late.is_set() else "NETWORK") from None
+            raise AdapterDenied("TIMEOUT" if bounded is not None and bounded.expired() else "NETWORK") from None
         finally:
-            if timer is not None:
-                timer.cancel()
+            if sock is not None:
+                sock.close()
             if conn is not None:
                 conn.close()
 
