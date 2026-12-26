@@ -290,7 +290,9 @@ class Coordinator:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             rows, code = self._gate(allow_halted)
-            if code == "BUSY":
+            # one entry at a time until it is MARKED: once the witness holds it the chain already agrees, but its writer still
+            # has to read back its own entry as the tail, so nothing may be appended behind it
+            if code == "BUSY" or any(r[7] == "PENDING_WITNESS" for r in rows):
                 raise Busy()
             if self.db.execute("SELECT 1 FROM entries WHERE kind=? AND key=?", (kind, key)).fetchone():
                 raise Denied("DUPLICATE_KEY")
