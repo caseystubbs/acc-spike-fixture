@@ -159,6 +159,50 @@ class Store:
                   and json.loads(a["result"]) == result and json.loads(job["data"]).get(kind) == result,
                   "SOURCE_RECEIPT_MISMATCH")
 
+    # -- outbound write intents and receipts ------------------------------------------------------------------------------
+    # One row per (job, step) in the existing attempts table (kind "send", free, so no schema or spend change): the intent is
+    # written before the request, the receipt after the response. A row without a receipt is unknown and is never re-sent.
+
+    def send_intent(self, lease, clock, step, body) -> None:
+        _need(type(step) is str and _IDEM.fullmatch(step) and type(body) is dict, "BAD_ATTEMPT")
+        with self._tx() as db:
+            now = clock.now()
+            self._tick(db, now)
+            self._fence(db, lease, now)
+            self._sends_intact(db, lease.job_id)
+            _need(db.execute("select 1 from attempts where job_id=? and kind='send' and akey=?",
+                             (lease.job_id, step)).fetchone() is None, "ALREADY_RECORDED")
+            db.execute("insert into attempts(job_id, kind, akey, state, provider, reserved, counted, epoch, result) "
+                       "values(?,'send',?,'STARTED','none',0,0,?,?)",
+                       (lease.job_id, step, lease.epoch, json.dumps({"intent": body}, sort_keys=True)))
+
+    def send_receipt(self, lease, clock, step, body) -> None:
+        """Associate the response with its intent: same holder, same epoch, once."""
+        _need(type(body) is dict, "BAD_ATTEMPT")
+        with self._tx() as db:
+            now = clock.now()
+            self._tick(db, now)
+            self._fence(db, lease, now, stop=False)
+            self._sends_intact(db, lease.job_id)
+            a = db.execute("select state, epoch, result from attempts where job_id=? and kind='send' and akey=?",
+                           (lease.job_id, step)).fetchone()
+            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch, "ATTEMPT_NOT_OPEN")
+            db.execute("update attempts set state='DONE', actual=0, result=? where job_id=? and kind='send' and akey=?",
+                       (json.dumps({**json.loads(a["result"]), "receipt": body}, sort_keys=True), lease.job_id, step))
+
+    def send_record(self, job_id, step):
+        """(intent, receipt or None), or None if nothing was ever intended. Records that disagree raise."""
+        with self._tx() as db:
+            self._sends_intact(db, job_id)
+            a = db.execute("select result from attempts where job_id=? and kind='send' and akey=?", (job_id, step)).fetchone()
+        if a is None:
+            return None
+        got = json.loads(a["result"])
+        return got["intent"], got.get("receipt")
+
+    def _sends_intact(self, db, job_id):
+        """Nothing outside this database to compare with. The witnessed store overrides this."""
+
     # -- jobs ----------------------------------------------------------------------------------------------------------
 
     def claim(self, job_id, idem_key, owner, now, *, contract_sha256, timeout_seconds, budget_cents) -> Lease:

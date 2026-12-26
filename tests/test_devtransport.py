@@ -33,8 +33,14 @@ REPO = JC.repository.lower()
 SOURCE = {"README.md": ("100644", b"hello\n"), "fixture/a.py": ("100644", b"A = 1\n"), "run.sh": ("100755", b"#!/bin/sh\n")}
 
 
+PARENT, HEAD = "c" * 40, "d" * 40
+MANIFEST_PATH = f"acc/manifests/{JOB}.json"
+
+
 class FakeGitHub:
-    """The reader port of integration.http over an in-memory commit whose tree and blob ids are computed like git's."""
+    """The reader port of integration.http over an in-memory history whose tree and blob ids are computed like git's: the
+    base is a merge of HEAD into PARENT, HEAD added only the job's manifest, and the gate app's check on HEAD passed.
+    `approve` writes the manifest; tests then change `tree`, `blobs`, `checks` or `commits` to make something disagree."""
 
     def __init__(self, files=None, head=None):
         self.files = dict(files or SOURCE)
@@ -42,7 +48,20 @@ class FakeGitHub:
         self.entries = {p: (m, dt._git_id(b"blob", d)) for p, (m, d) in self.files.items()}
         self.tree = [{"path": p, "mode": m, "type": "blob", "sha": s, "size": len(self.files[p][1])}
                      for p, (m, s) in self.entries.items()]
-        self.tree_sha = dt._tree_id(self.entries)
+        self.parent_tree = list(self.tree)
+        self.parents, self.head_tree, self.manifest_bytes = [PARENT, HEAD], None, None
+        self.checks = [{"id": 5, "name": "acc/gate", "app": {"id": dt.GATE_APP_ID}, "status": "completed",
+                        "conclusion": "success", "head_sha": HEAD}]
+        self.check_total, self.manifests = None, set()
+
+    def approve(self, doc):
+        data = doc if type(doc) is bytes else json.dumps(doc, sort_keys=True).encode()
+        self.tree = [r for r in self.tree if r["path"] != MANIFEST_PATH]
+        self.manifest_bytes, sha = data, dt._git_id(b"blob", data)
+        self.manifests.add(sha)
+        self.tree = self.tree + [{"path": MANIFEST_PATH, "mode": "100644", "type": "blob", "sha": sha, "size": len(data)}]
+        self.tree_sha = dt._tree_id({**self.entries, MANIFEST_PATH: ("100644", sha)})
+        self.parent_sha = dt._tree_id(self.entries)
 
     def json(self, path):
         self.paths.append(path)
@@ -50,13 +69,27 @@ class FakeGitHub:
         if tail == "git/ref/heads/main":
             return {"object": {"sha": self.head}}
         if tail.startswith("git/commits/"):
-            return {"sha": tail.rsplit("/", 1)[1], "tree": {"sha": self.tree_sha}}
+            sha = tail.rsplit("/", 1)[1]
+            tree = {PARENT: self.parent_sha, HEAD: self.head_tree or self.tree_sha}.get(sha, self.tree_sha)
+            return {"sha": sha, "tree": {"sha": tree}, "parents": [{"sha": p} for p in self.parents]}
+        if tail.startswith("commits/"):
+            return {"total_count": len(self.checks) if self.check_total is None else self.check_total,
+                    "check_runs": self.checks}
         if tail.startswith("git/trees/"):
-            return {"truncated": self.truncated, "tree": self.tree + [{"path": "fixture", "type": "tree", "mode": "040000",
-                                                                      "sha": "0" * 40}]}
+            rows = self.parent_tree if self.parent_sha in tail else self.tree
+            return {"truncated": self.truncated, "tree": rows + [{"path": "fixture", "type": "tree", "mode": "040000",
+                                                                 "sha": "0" * 40}]}
         sha = tail.rsplit("/", 1)[1]
-        data = self.blobs.get(sha) or next(d for p, (m, d) in self.files.items() if self.entries[p][1] == sha)
+        data = self.blobs.get(sha)
+        if data is None and sha == dt._git_id(b"blob", self.manifest_bytes):
+            data = self.manifest_bytes
+        if data is None:
+            data = next(d for p, (m, d) in self.files.items() if self.entries[p][1] == sha)
         return {"encoding": "base64", "content": base64.encodebytes(data).decode()}
+
+    def source_reads(self):
+        """Blobs fetched other than the manifest itself."""
+        return [p for p in self.paths if "/git/blobs/" in p and p.rsplit("/", 1)[1] not in self.manifests]
 
 
 class Provider(ThreadingHTTPServer):
@@ -164,10 +197,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def manifest(github, job=JC, paths=None):
-    """What an approver would supply: exact blobs of exact files, for one contract and base."""
-    return {"contract_sha256": job.sha256(), "base_sha": job.base_sha,
-            "files": {p: github.entries[p][1] for p in (paths or github.files)}}
+def manifest(github, job=JC, paths=None, **over):
+    """The approval file: one job, contract, workspace and lease epoch, exact blobs and listed sizes."""
+    rows = {r["path"]: r for r in github.tree if "sha" in r}
+    return {"schema": dt.MANIFEST_SCHEMA, "job": JOB, "repository": REPO, "workspace": WS, "epoch": 1,
+            "contract": dt.contract_digest(job),
+            "files": {p: {"blob": github.entries[p][1], "size": rows.get(p, {}).get("size", 1)}
+                      for p in (paths or github.files)}, **over}
 
 
 class World(unittest.TestCase):
@@ -210,10 +246,17 @@ class World(unittest.TestCase):
         self.path = self.dir / f"j{self.journals}.db"
         return dt.Journal.initialise(self.path)
 
-    def adapter(self, job=JC, cred=None, cap=60, deadline=5, journal=None, approved=None, may_send=lambda: None):
+    def admit(self, job=JC, approved=None, workspace=WS):
+        if approved is not None or self.github.manifest_bytes is None:
+            self.github.approve(approved if approved is not None else manifest(self.github, job))
+        return dt.authenticate(self.github, job, JOB, workspace)
+
+    def adapter(self, job=JC, cred=None, cap=60, deadline=5, journal=None, approved=None, may_send=lambda: None,
+                admitted=None):
         h = dt.Http(cred or self.cred(), self.connect, lambda: self.now, deadline_seconds=deadline)
         return dt.DeveloperAdapter(h, self.github, job, JOB, lambda: self.now, journal=journal or self.journal(),
-                                   manifest=approved or manifest(self.github, job), session_cap_cents=cap,
+                                   admitted=admitted or self.admit(job, approved, (cred or self.cred()).workspace_id),
+                                   session_cap_cents=cap,
                                    waiter=self.waits.append, may_send=may_send)
 
     def started(self, **kw):
@@ -279,7 +322,7 @@ class Success(World):
                                       capture_output=True, text=True).stdout.strip()
             git("init", "-q")
             git("add", "-A")
-            self.assertEqual(git("write-tree"), FakeGitHub(files).tree_sha)
+            self.assertEqual(git("write-tree"), dt._tree_id(FakeGitHub(files).entries))
 
     def test_late_output_listing_is_read_again_a_bounded_number_of_times(self):
         a = self.started()
@@ -327,9 +370,12 @@ class Source(World):
         cases += [(path(p), "SOURCE_BAD_PATH") for p in ("../x", "/etc/passwd", "a/../b", ".git/config", "a//b", "a b", "a\\b")]
         for change, code in cases:
             self.github = FakeGitHub()
-            approved = manifest(self.github)
+            self.github.approve(manifest(self.github))
             change(self.github)
-            self.denied(code, self.adapter(approved=approved).prepare_source, JOB, JC)
+
+            def go():
+                self.adapter().prepare_source(JOB, JC)
+            self.denied(code, go)
         self.assertEqual(self.server.log, [])
 
 
@@ -377,13 +423,101 @@ class Disclosure(World):
 
     def test_the_manifest_must_fit_this_job_and_tree(self):
         good = manifest(self.github)
-        for change in ({"contract_sha256": "0" * 64}, {"base_sha": "0" * 40}, {"files": {}}, {"files": None},
-                       {"files": {"../x": "0" * 40}}, {"extra": 1}):
+        one = good["files"]["README.md"]
+        cases = [({"contract": "0" * 64}, "BAD_MANIFEST_BINDING"), ({"job": "job-8"}, "BAD_MANIFEST_BINDING"),
+                 ({"repository": "other/repo"}, "BAD_MANIFEST_BINDING"), ({"epoch": 0}, "BAD_MANIFEST_BINDING"),
+                 ({"epoch": True}, "BAD_MANIFEST_BINDING"), ({"workspace": "wrkspc_" + "B" * 20}, "BAD_MANIFEST_BINDING"),
+                 ({"extra": 1}, "BAD_MANIFEST_BINDING"), ({"schema": "acc.source.v2"}, "BAD_MANIFEST_BINDING"),
+                 ({"files": {}}, "BAD_SOURCE_MANIFEST"), ({"files": None}, "BAD_SOURCE_MANIFEST"),
+                 ({"files": {"README.md": one["blob"]}}, "BAD_SOURCE_MANIFEST"),
+                 ({"files": {"README.md": {**one, "more": 1}}}, "BAD_SOURCE_MANIFEST"),
+                 ({"files": {"a b": one}}, "BAD_SOURCE_MANIFEST"), ({"files": {"../x": one}}, "SENSITIVE_PATH"), ({"files": {MANIFEST_PATH: one}}, "BAD_SOURCE_MANIFEST"),
+                 ({"files": {"README.md": {**one, "blob": "0" * 40}}}, "MANIFEST_MISMATCH"),
+                 ({"files": {"absent.py": one}}, "MANIFEST_MISMATCH"),
+                 ({"files": {"README.md": {**one, "size": one["size"] + 1}}}, "SOURCE_SIZE_MISMATCH")]
+        for change, code in cases:
+            self.denied(code, self.admit, approved={**good, **change})
+        raw = json.dumps(good).encode()
+        for data in (raw.replace(b'"epoch": 1', b'"epoch": 2, "epoch": 1'), b"[]", b"not json", raw + b" " * 20_000):
             with self.assertRaises(AdapterDenied):
-                self.adapter(approved={**good, **change})
-        for files in ({"fixture/a.py": "0" * 40}, {"absent.py": good["files"]["README.md"]}):
-            self.denied("MANIFEST_MISMATCH", self.adapter(approved={**good, "files": files}).prepare_source, JOB, JC)
+                self.admit(approved=data)
+        self.assertEqual((self.server.log, self.github.source_reads()), ([], []))
+
+    def test_only_the_gate_approved_commit_of_exactly_that_file_is_an_approval(self):
+        def check(**over):
+            return lambda g: g.checks.__setitem__(0, {**g.checks[0], **over})
+
+        def also(**over):
+            return lambda g: g.checks.append({**g.checks[0], "id": 6, **over})
+
+        def extra_file(g):
+            g.parent_tree = g.parent_tree[1:]
+            g.parent_sha = dt._tree_id({p: v for p, v in g.entries.items() if p != g.tree[0]["path"]})
+
+        def already_there(g):
+            g.parent_tree, g.parent_sha = g.tree, g.tree_sha
+
+        def forged(g):
+            g.manifest_bytes, kept = g.manifest_bytes.replace(b'"epoch": 1', b'"epoch": 2'), g.manifest_bytes
+            g.blobs[dt._git_id(b"blob", kept)] = g.manifest_bytes
+            g.manifest_bytes = kept
+
+        def no_manifest(g):
+            g.tree = [r for r in g.tree if r["path"] != MANIFEST_PATH]
+            g.tree_sha = dt._tree_id(g.entries)
+        cases = [(lambda g: setattr(g, "head", "f" * 40), "SOURCE_BASE_MISMATCH"),
+                 (lambda g: setattr(g, "parents", [PARENT]), "UNAPPROVED_BASE"),
+                 (lambda g: setattr(g, "parents", [PARENT, HEAD, HEAD]), "UNAPPROVED_BASE"),
+                 (lambda g: setattr(g, "head_tree", "e" * 40), "UNAPPROVED_BASE"),
+                 (lambda g: g.checks.clear(), "GATE_NOT_PASSED"), (check(app={"id": 1144995}), "GATE_NOT_PASSED"),
+                 (check(app={"id": 1236702}), "GATE_NOT_PASSED"), (check(name="acc/other"), "GATE_NOT_PASSED"),
+                 (check(conclusion="failure"), "GATE_NOT_PASSED"), (check(conclusion="neutral"), "GATE_NOT_PASSED"),
+                 (check(status="in_progress", conclusion=None), "GATE_NOT_PASSED"),
+                 (check(head_sha=PARENT), "GATE_NOT_PASSED"), (also(conclusion="failure"), "GATE_NOT_PASSED"),
+                 (lambda g: setattr(g, "check_total", 2), "GATE_UNKNOWN"),
+                 (lambda g: g.checks.__setitem__(0, {"name": "acc/gate"}), "SOURCE_READ_FAILED"),
+                 (extra_file, "APPROVAL_NOT_SPECIFIC"), (already_there, "APPROVAL_NOT_SPECIFIC"),
+                 (forged, "SOURCE_BLOB_MISMATCH"), (no_manifest, "NO_MANIFEST")]
+        for change, code in cases:
+            self.github = FakeGitHub()
+            self.github.approve(manifest(self.github))
+            change(self.github)
+            self.denied(code, self.admit)
+            self.assertEqual(self.github.source_reads(), [], code)
         self.assertEqual(self.server.log, [])
+
+    def test_the_adapter_takes_only_an_admission_for_this_job_and_workspace(self):
+        good = self.admit()
+        for bad in (manifest(self.github), good.manifest(JC), None, dt.replace(good, job_id="job-8"),
+                    dt.replace(good, contract="0" * 64), dt.replace(good, workspace="wrkspc_" + "B" * 20)):
+            with self.assertRaises(AdapterDenied):
+                dt.DeveloperAdapter(dt.Http(self.cred(), self.connect, lambda: NOW), self.github, JC, JOB, lambda: NOW,
+                                    journal=self.journal(), admitted=bad, session_cap_cents=60, waiter=self.waits.append,
+                                    may_send=lambda: None)
+
+    def test_an_approval_that_no_longer_holds_sends_nothing_and_reads_no_source(self):
+        def moved(g):
+            g.head = "f" * 40
+
+        def another_check(g):
+            g.checks.append({**g.checks[0], "id": 9})
+
+        def withdrawn(g):
+            g.checks[0] = {**g.checks[0], "conclusion": "failure"}
+        for change, code in ((moved, "SOURCE_BASE_MISMATCH"), (another_check, "STALE_MANIFEST"),
+                             (withdrawn, "GATE_NOT_PASSED")):
+            self.github = FakeGitHub()
+            a = self.adapter()
+            change(self.github)
+            self.denied(code, a.prepare_source, JOB, JC)
+            self.assertEqual((self.server.log, self.github.source_reads()), ([], []), code)
+            self.github = FakeGitHub()                                  # and between the upload and the start
+            a = self.adapter()
+            src = a.prepare_source(JOB, JC)
+            self.server.log.clear()
+            change(self.github)
+            self.denied(code, a.start, JOB, JC, source=src)
+            self.assertEqual(self.server.log, [], code)
 
 
 class Receipts(World):
@@ -417,7 +551,8 @@ class Receipts(World):
         j = self.journal()
         src = self.adapter(journal=j).prepare_source(JOB, JC)
         self.server.log.clear()
-        other = self.adapter(journal=j, cred=self.cred(workspace_id="wrkspc_" + "B" * 20))
+        b = "wrkspc_" + "B" * 20
+        other = self.adapter(journal=j, cred=self.cred(workspace_id=b), approved=manifest(self.github, workspace=b))
         self.denied("RECEIPT_MISMATCH", other.start, JOB, JC, source=src)
         fewer = self.adapter(journal=j, approved=manifest(self.github, paths=["README.md"]))
         self.denied("RECEIPT_MISMATCH", fewer.start, JOB, JC, source=src)
@@ -709,7 +844,7 @@ class Strictness(World):
         self.denied("OVER_CREDENTIAL_CAP", self.adapter(cred=self.cred(cap_cents=59)).prepare_source, JOB, JC)
         self.denied("WRONG_JOB", self.adapter().prepare_source, "job-8", JC)
         a = self.adapter()
-        self.assertEqual((self.server.log, self.github.paths), ([], []))
+        self.assertEqual((self.server.log, self.github.source_reads()), ([], []))
         self.now = NOW + 86_400
         self.denied("CREDENTIAL_EXPIRES_TOO_SOON", a.prepare_source, JOB, JC)
         self.denied("CREDENTIAL_EXPIRED", a.http.request, "GET", "/v1/files")
@@ -891,6 +1026,7 @@ class WithRunner(World):
         self.addCleanup(s.close)
         holder = []
         a = self.adapter(may_send=lambda: holder[0].may_send())
+        self.admitted_reads = len(self.github.paths)
         clock = Clock()
         remote, checks = FakeRemote(), FakeChecks(APP)
         with gate_for_test():
@@ -915,15 +1051,16 @@ class WithRunner(World):
 
     def test_the_production_gate_sends_nothing_at_all(self):
         got, s, remote = self.run_job(contextlib.nullcontext)
+        self.assertEqual(self.github.source_reads(), [])
         self.assertEqual((got["outcome"], got["code"]), ("PAUSED", "LIVE_DISABLED"), got)
-        self.assertEqual((self.server.log, self.github.paths), ([], []))      # not even read
+        self.assertEqual((self.server.log, self.github.paths[self.admitted_reads:]), ([], []))   # not even read again
         self.assertEqual((s.spend(JOB)["by_provider"].get("anthropic", 0), remote.count("open_pr")), (0, 0))
 
 
 class Static(unittest.TestCase):
     def test_nothing_imports_it_and_it_reads_no_secret_source(self):
         for p in ROOT.rglob("*.py"):
-            if p.name not in ("devtransport.py", "test_devtransport.py"):
+            if p.name not in ("devtransport.py", "test_devtransport.py", "test_send_journal.py"):
                 self.assertNotIn("devtransport", p.read_text(encoding="utf-8"), p)
         tree = ast.parse((ROOT / "acc" / "devtransport.py").read_text(encoding="utf-8"))
         names = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}

@@ -159,6 +159,8 @@ class Runner:
         if getattr(self.dev, "cumulative_cents", None) is not None:
             open_.append(("settle", "0"))
         try:
+            epoch = getattr(self.dev, "manifest_epoch", None)          # an approval names the one lease epoch it is for
+            _need(epoch is None or epoch == lease.epoch, "MANIFEST_EPOCH_MISMATCH")
             if phase == "upload":
                 open_.append(("source", "1"))
             elif getattr(self.dev, "prepare_source", None) is not None:

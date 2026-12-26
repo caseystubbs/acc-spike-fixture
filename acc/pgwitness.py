@@ -11,6 +11,8 @@ unresolved entries, a restart that finds unresolved entries, a recorded halt row
 (base: the connection is discarded). Accepted witnesses are the test mock and `acc.anchor.VolumeAnchor`; any other transport needs
 its own reviewed wiring. This
 module issues no external effect and does not touch the production effect gate."""
+import hashlib
+import json
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,7 +29,7 @@ create table if not exists whalt(id bigint primary key check(id=1), code text no
 """
 INTEGRITY = frozenset({"WITNESS_UNAVAILABLE", "WITNESS_REJECTED", "WITNESS_READBACK_MISMATCH", "CHAIN_BROKEN",
                        "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", "WITNESS_MISMATCH", "LEDGER_UNWITNESSED", "TOKEN_MISMATCH",
-                       "MARK_FAILED", "TOKEN_OR_START_RECORD_MISMATCH"})
+                       "MARK_FAILED", "TOKEN_OR_START_RECORD_MISMATCH", "JOURNAL_MISMATCH"})
 OPEN = ("DONE",)            # only an actually reconciled terminal outcome is settled; AMBIGUOUS is unresolved and halts a restart
 
 
@@ -87,6 +89,10 @@ class _KeepOpen:
 
     def close(self):
         pass
+
+
+def _send_key(job_id, step, record):
+    return f"{job_id}:{step}:{hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()}"
 
 
 class WitnessedPgStore(pgstore.PgStore):
@@ -271,6 +277,46 @@ class WitnessedPgStore(pgstore.PgStore):
                            (f"{lease.job_id}:{kind}:{key}",)).fetchone()
             _need(w is not None and w["state"] == "DONE" and w["session"] == f"{lease.owner}:{lease.epoch}",
                   "ADMISSION_NOT_WITNESSED")
+
+    # -- outbound write intents and receipts, each bound into the witnessed chain ---------------------------------------
+
+    def send_intent(self, lease, clock, step, body):
+        key = _send_key(lease.job_id, step, {"intent": body})
+        self._witnessed_send("intent", lease, key, lambda: super(WitnessedPgStore, self).send_intent(lease, clock, step, body))
+
+    def send_receipt(self, lease, clock, step, body):
+        def write():
+            super(WitnessedPgStore, self).send_receipt(lease, clock, step, body)
+
+        def key(db):
+            a = db.execute("select result from attempts where job_id=? and kind='send' and akey=?",
+                           (lease.job_id, step)).fetchone()
+            return _send_key(lease.job_id, step, json.loads(a["result"]))
+        self._witnessed_send("receipt", lease, key, write)
+
+    def _witnessed_send(self, kind, lease, key, write):
+        def after(db):
+            self._pend(db, kind, lease.job_id, key(db) if callable(key) else key, 0, f"{lease.owner}:{lease.epoch}")
+
+        def run():
+            with self._gating(after):
+                write()
+        self._guarded(run)
+        self._guarded(self._witness_it, self._pending, "DONE")
+
+    def _sends_intact(self, db, job_id):
+        """The rows and the witnessed chain must say the same, both ways: a row removed, edited or taken back to an earlier
+        state (a partial restore) is a mismatch. A restore of database and witness together is NOT detected here."""
+        want = set()
+        for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send'", (job_id,)).fetchall():
+            got = json.loads(a["result"])
+            want.add(("intent", _send_key(job_id, a["akey"], {"intent": got["intent"]})))
+            if "receipt" in got:
+                want.add(("receipt", _send_key(job_id, a["akey"], got)))
+            _need(("receipt" in got) == (a["state"] == "DONE"), "JOURNAL_MISMATCH")
+        have = {(w["kind"], w["key"]) for w in db.execute(
+            "select kind, key from wlog where job=? and kind in ('intent','receipt')", (job_id,)).fetchall()}
+        _need(want == have, "JOURNAL_MISMATCH")
 
     # -- the witnessed pre-effect operations --------------------------------------------------------------------------
 

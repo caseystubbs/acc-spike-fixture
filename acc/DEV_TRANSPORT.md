@@ -4,8 +4,8 @@ Nothing imports it. No key exists for it here, no provider or GitHub call has be
 effects stay denied. Endpoint shapes come from the provider's public documentation and a fake server, **not from a real call**.
 
 ## What one job does
-1. Takes an **approved manifest** (contract hash, base commit, exact path to git blob) from its caller. It never builds or
-   widens one. Re-hashes the whole tree of `main`, fetches only the approved blobs, measures their real size, and refuses
+1. Takes only an **admission** that `authenticate` established (below), and establishes it again before reading source and
+   before the first resource. Re-hashes the whole tree of `main`, fetches only the approved blobs, measures their real size, and refuses
    sensitive paths, binary or very long-lined content and secret-shaped text before anything is sent.
 2. Read-only preflight in the named workspace, then one upload (removed by the provider after the job timeout plus an hour).
    The receipt (file, archive and probe hashes) and the archive's byte count are written to the journal; `start`
@@ -21,10 +21,44 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
 |---|---|
 | Destination | `api.anthropic.com` over verified TLS. Every request names the workspace; the echo must match. No redirect or proxy setting |
 | Bounds | 60 s per call, 20 s per socket operation (name lookup not covered), 2 MB per response; 100 files, 200 kB each, 1 MB together |
-| Journal | One create-only SQLite file, flushed before each change at the provider. An intent without a result is never sent again. A missing or damaged file stops everything |
+| Journal | `StoreJournal` over the job store, or a create-only SQLite file (tests). An intent is durable before each change at the provider; one without a receipt is never sent again |
 | Credential | Handed in, never read from anywhere. Needs an expiry beyond the job timeout, a limit at least the session cap, and a workspace. Expiry, limit and scope are attestations |
 | Cost | A start counts the whole session cap (at most the runner's 60-cent develop reservation), never less. Unreadable cost is unknown, not zero |
 | Revision | Not supported: a requested revision ends for a person |
+
+## Which files may leave: `authenticate`
+The approval is `acc/manifests/<job>.json`, added to `main` by a pull request that adds only that file:
+
+    {"schema": "acc.source.v1", "job": "job-<n>", "repository": "<owner/name>", "workspace": "<workspace id>",
+     "epoch": 1, "contract": "<contract_digest>", "files": {"<path>": {"blob": "<git blob sha>", "size": <bytes>}}}
+
+It is accepted only if the job's base is the tip of `main` and a two-parent merge whose tree is the merged head's, the only
+change from the first parent is that added file, and every `acc/gate` check of the pinned gate app on the head succeeded. A
+caller's value, a comment or another app's check approves nothing. `contract` covers the contract **except `base_sha`**,
+which a file inside the base cannot name; base and tree come from containment. `epoch` is the one lease epoch it serves, so
+a takeover needs a new approval. Limits: a success check cannot be withdrawn (only a later commit on `main` voids it);
+squash and rebase merges are refused; the gate approves a diff, so whoever issues its receipt must read the file list.
+
+## Write intents and receipts: `StoreJournal`
+One row per job and step in the existing `attempts` table (no schema change, so the database's pinned provenance digest is
+unchanged), free of cost. The intent holds the method, path, byte count and body digest and is written under the lease,
+epoch and stop checks before the request; the receipt is added once by the same holder. On the witnessed store both are
+bound into the witnessed chain, and rows that disagree with it either way are refused (`JOURNAL_MISMATCH`, sticky).
+**The interrupt is the one exception:** its intent is recorded when it can be, and it is sent even when it cannot.
+
+## BLOCKER: no independent non-rollback record or stop
+The anchor is a file on the coordinator's volume. A database restored alone is detected. **Database and anchor restored to
+the same earlier moment are not**, and the same request can then be sent again (`test_send_journal.py` pins this). The
+existing witness branch (#45, held) is written only by the witness identity and is not available to this path. Closing it
+needs a record the coordinator cannot rewind, which means access or infrastructure that is not authorized. Nothing here may
+be activated on the strength of this journal.
+
+## Cleanup (design only, nothing deletes anything)
+Delete only what a receipt names, in the order session, agent, environment, file, each delete with its own intent and
+receipt (`delete.<step>`). A delete whose answer is unknown is read back, never assumed. A create with an intent and no
+receipt has no id: a person lists the workspace by the job's name and metadata; nothing is matched or deleted
+automatically. The upload also expires by itself. Cleanup must run after a stop, so it needs its own admission that only
+ever removes; that does not exist.
 
 ## Must be closed before wiring
 - **The upload is now gated in `runner.py`.** It is reserved, recorded once and never retried. Before the upload and the
@@ -35,10 +69,9 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
   inside one start; `revise` keeps only its reservation check; a stop that lands after that last read, or while bytes are
   being written, is not seen. A crash after the reservation leaves it counted and halts further paid work until a person
   resolves it.
-- **No approver exists yet.** Who produces and authenticates the manifest has to be decided. The secret and path checks are
-  patterns: they can miss a secret and can refuse harmless code. They do not prove the files are safe to disclose.
-- **The journal is a local file.** Restoring it to an earlier moment forgets a send. It needs durable storage, or must move
-  into the coordinator's database. The environment and agent ids are kept there but nothing deletes them yet.
+- **No manifest has been approved, and the coordinator cannot check one yet.** The read token's permission to list check
+  runs is unverified. The secret and path checks are patterns: they do not prove the files are safe to disclose.
+- **Nothing deletes what is created** (design below).
 - Unproven without a real call: response shapes, the workspace header on these endpoints, a zero list cost on a new
   session, and whether file download redirects. Each fails closed. The adapter refuses anything it did not expect.
 - A provider session budget stops new model requests only; the one in flight completes and can pass the cap. Sessions are
