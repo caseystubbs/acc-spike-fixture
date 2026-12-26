@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from acc import anchor, contract, dispatch, events, intake, pgstore, pgwitness
 from acc.agent import AdapterDenied
 from deploy import coordinator
-from integration import config
+from integration import config, http
 from tests import helpers
 from tests import pg_local as pl
 from witness import protocol as wp
@@ -54,6 +54,22 @@ class Queue(unittest.TestCase):
         self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, REPO)], ["job-5"])
         changed = Read([issue(5, body=helpers.issue_body().replace("pure helper", "other helper"))], {5: [assigned(5, job)]})
         self.assertEqual(dispatch.queued(changed, POL, REPO), [])
+
+
+class Transport(unittest.TestCase):
+    def test_the_dispatcher_paths_pass_the_read_only_transport(self):
+        import io, json
+        job, seen = the_job(), []
+
+        def opener(req, timeout):
+            seen.append((req.get_method(), req.full_url))
+            body = [assigned(5, job)] if "/comments?" in req.full_url else [issue(5)]
+            r = io.BytesIO(json.dumps(body).encode())
+            r.status = 200
+            return r
+        read = http.GitHubRead(http.HttpGetTransport("t", opener))
+        self.assertEqual([j for j, _, _ in dispatch.queued(read, POL, config.REPO)], ["job-5"])
+        self.assertEqual([m for m, _ in seen], ["GET", "GET"])
 
 
 class Anchor(unittest.TestCase):
