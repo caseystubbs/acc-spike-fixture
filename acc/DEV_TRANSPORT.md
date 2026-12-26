@@ -13,7 +13,7 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
 3. `start` accepts only that exact receipt. It creates an environment, an agent and a budgeted session **with no message**,
    reads all three back and compares network rules, agent version, tools, mount, metadata, budget and zero cost. A repeated,
    unknown or contradictory tool setting is refused. Only then
-   is the one message sent. The only thing an unverified session can be sent is a stop (below).
+   is the one message sent. An unverified session can be sent nothing but a stop (below).
 4. Every read and download requires the session the journal recorded as verified, checked before any request names it,
    and the provider's metadata must still be this job's. The only event that can be sent later is one interrupt (below).
 
@@ -53,18 +53,31 @@ change after its own read is not seen, and bytes already written cannot be recal
 One row per job and step in the existing `attempts` table (no schema change, so the database's pinned provenance digest is
 unchanged), free of cost. The intent is written under the lease, epoch and stop checks before the request. The receipt is
 added once, by the same holder and epoch, onto the intent that was sent; **it never creates one**. The single local fact
-(`verified`, no request behind it) has its own record shape. A missing, altered or malformed record that is read is a sticky
-`JOURNAL_MISMATCH`: the job's halt, and on the witnessed store, which also binds rows into its chain both ways, the
-store-wide halt. A plain SQLite or PostgreSQL store has nothing to compare with: it sees the loss of the intent being
-admitted or answered, not of an older one.
+(`verified`, no request behind it) has its own record shape.
 
-## The stop (interrupt): best effort, not exactly once
-Each call sends at most one `user.interrupt`; **calls are not deduplicated**, so two calls send two. The provider is not
-proven to treat a repeat as harmless. Its intent is recorded when it can be (once per job, never a receipt) and it is sent
-even when it cannot. The provider must first describe the session as this job's. A session the journal records as another
-is never named. If the journal cannot be read, or has no verified record while the provider says the session is running,
-the provider's description alone suffices. It starts nothing and spends nothing. It cannot help when the answer to the paid
-message was lost: the runner then has no session id to stop, and only the session budget bounds it.
+Every read, write and admission checks all of the job's rows: each field has exactly its type, the state agrees, all share
+one scope, each step follows the answered one before it, and the verified note, the answered session and the event paths
+name one session. A failure is a sticky `JOURNAL_MISMATCH`: the job's halt, and on the witnessed store, which also binds
+rows into its chain both ways, the store-wide halt. **This is consistency, not proof:** a plain SQLite or PostgreSQL store
+accepts a well-formed older or edited value that agrees with the rest, and does not miss the newest rows if they are gone.
+
+## The stop (interrupt): exact session only, best effort
+A stop may name one session: the id the provider returned to this process, or, in a process that did not create it, the
+one id that this approval's session receipt, verified note and message intent each say (on the witnessed store, only what
+the chain holds). No id, or two different ones, is refused (`SESSION_UNKNOWN`, `FOREIGN_SESSION`) and is for a person. The
+provider's description never selects a session; it must also match the job. An unreadable journal does not block the
+process that knows the id. A session this process created but did not verify can be stopped.
+
+Each call sends at most one `user.interrupt`; **calls are not deduplicated**, and the provider is not proven to treat a
+repeat as harmless. Its intent is recorded when it can be and it is sent even when it cannot. It starts and spends nothing,
+and neither confirms a stop nor recalls anything.
+
+When a paid turn may be running and the runner has no saved session id (unknown answer to the paid message or its receipt,
+a failed save, a restart, a cancel or halt), the runner asks the adapter for one stop through the effect gate. Nothing is
+sent if this process knows the message was not written, or the journal shows it was never intended. If a due stop is not
+sent, the job ends `STOP_NOT_SENT`. Unknown spend stays held. **Not covered:** a process that dies is stopped only when
+another resumes the job, which needs an approval that still verifies and the same journal; after a takeover a stale
+process still running stops only for a failure inside its own call; only the session budget bounds the rest.
 
 ## BLOCKER: no independent non-rollback record or stop
 The anchor is a file on the coordinator's volume. A database restored alone is detected. **Database and anchor restored to

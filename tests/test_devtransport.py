@@ -602,15 +602,14 @@ class Confinement(World):
     def test_an_unrecorded_session_is_never_named_in_any_request(self):
         a = self.started()
         fresh = self.adapter()                                                   # no receipt for any session
-        for who, sid in ((a, "sesn_other"), (fresh, SID)):
+        for who, sid, stop in ((a, "sesn_other", "FOREIGN_SESSION"), (fresh, SID, "SESSION_UNKNOWN")):
             self.server.log.clear()
-            for fn in (who.get_session, who.list_events, who.list_files, who.cumulative_cents, who.interrupt):
+            for fn in (who.get_session, who.list_events, who.list_files, who.cumulative_cents):
                 self.denied("FOREIGN_SESSION", fn, sid)
-            self.denied("FOREIGN_SESSION", who.send_events, sid, [{"type": "user.interrupt"}])
+            self.denied(stop, who.interrupt, sid)                 # not even a description of it is asked for
+            self.denied(stop, who.send_events, sid, [{"type": "user.interrupt"}])
             self.assertIsNone(who.settled_cents(sid))
-            # only the stop looks: an idle, unrecorded session is left alone, and another job's recorded one is never named
-            self.assertEqual({(m, p) for m, p, _, _ in self.server.log},
-                             set() if who is a else {("GET", f"/v1/sessions/{sid}")})
+            self.assertEqual(self.server.log, [])
 
     def test_a_recorded_session_now_described_as_another_jobs_gets_no_events_read_or_sent(self):
         a = self.started()
@@ -923,8 +922,12 @@ class Strictness(World):
             self.assertEqual([p for p in self.server.posts() if p.endswith("/events")], [], (path, code))
             if path == ses and code == "WRONG_SESSION":
                 self.denied("WRONG_SESSION", a.interrupt, SID)        # not this job's: never
-            elif "/v1/sessions" in self.server.posts() and not (path == ses and code == "SESSION_MISMATCH"):
-                self.denied("FOREIGN_SESSION", a.interrupt, SID)      # an unverified session that is not running is left alone
+            elif "/v1/sessions" in self.server.posts():
+                self.server.log.clear()
+                a.interrupt(SID)                                      # created by this process: exactly ours to stop
+                self.assertEqual(self.server.posts(), [f"/v1/sessions/{SID}/events"], (path, code))
+            else:
+                self.denied("SESSION_UNKNOWN", a.interrupt, SID)      # none was created
 
     def test_the_stored_upload_must_have_the_exact_size_sent(self):
         for size in (1, None, True, "10240", 10_241):

@@ -456,6 +456,10 @@ class Journal:
 
     note = put
 
+    def identity(self, job):
+        got = (self.get(job, step) for step in ("session", "verified"))
+        return [(g.get("scope"), g.get("value")) for g in got if type(g) is dict]
+
 
 class StoreJournal:
     """The same port over the job store (the witnessed one in the coordinator): the intent is fenced by the lease and epoch,
@@ -486,6 +490,9 @@ class StoreJournal:
     def note(self, job, step, body):
         self.store.send_note(self._lease(job), self.clock, step, body)
 
+    def identity(self, job):
+        return self.store.send_identity(job)
+
 
 def _encode(payload):
     return json.dumps(payload, sort_keys=True).encode()
@@ -505,7 +512,8 @@ class DeveloperAdapter:
         _need(callable(may_send), "NO_SEND_CHECK")
         self.may_send = may_send                               # the runner's `may_send`: None means this change may be sent
         self.cap = min(job.budget_cents, session_cap_cents)    # pass the runner's develop reservation as the session cap
-        self._outputs, self._verified = {}, None
+        self._outputs = {}
+        self._created, self._message, self._stopped = None, None, False   # what only this process knows
         self.binding = {"acc_job": job_id, "acc_repo": job.repository.lower(), "acc_base": job.base_sha,
                         "acc_contract": job.sha256()}
         self._scope = {"contract": job.sha256(), "workspace": http_.cred.workspace_id,
@@ -522,7 +530,7 @@ class DeveloperAdapter:
         got = self.journal.get(self.job_id, step)
         if got is None:
             return None
-        _need(got.get("scope") == self._scope, "RECEIPT_MISMATCH")
+        _need(type(got) is dict and got.get("scope") == self._scope, "RECEIPT_MISMATCH")
         return got.get("value")
 
     def _intend(self, step, method, path, body):
@@ -551,6 +559,8 @@ class DeveloperAdapter:
             except Exception:  # noqa: BLE001  a check that cannot be completed is a refusal
                 ok = False
             _need(ok, "SEND_DENIED")
+            if send[0] == "message":
+                self._message = True                           # from here the paid turn may have been accepted
         return check
 
     def _preflight(self):
@@ -614,6 +624,8 @@ class DeveloperAdapter:
             sent = self._intend(step, "POST", path, _encode(body))
             got = self.http.json("POST", path, body, admit=self._admit(sent))
             _need(_is_id(got.get("id")), "BAD_RESPONSE")
+            if step == "session":
+                self._created = got["id"]                      # known here even if it cannot be recorded
             self._keep(step, got["id"])
             return got["id"]
         env = create("environment", "/v1/environments", {"name": f"acc-{job_id}", "config": spec["environment"]})
@@ -636,8 +648,8 @@ class DeveloperAdapter:
         _need(self._cents(s) == 1, "SESSION_NOT_INERT")        # a reported list cost of exactly zero, plus the margin
         _need(self._record("session") == sid, "JOURNAL_MISMATCH")     # a local fact, only over the recorded session
         self.journal.note(self.job_id, "verified", {"scope": self._scope, "value": sid})
-        self._verified = sid
         events = f"/v1/sessions/{sid}/events"
+        self._message = False                                  # nothing written until the last check passes
         sent = self._intend("message", "POST", events, _encode({"events": first}))
         self.http.json("POST", events, {"events": first}, admit=self._admit(sent))
         self._keep("message", True)                            # the answer, associated with that intent
@@ -715,20 +727,41 @@ class DeveloperAdapter:
         except AdapterDenied:
             return None
 
-    def _stoppable(self, sid):
-        """For a stop only. The provider must describe the session as this job's. The journal says which one was verified; if
-        it cannot be read, or has no such record while that session is running, the provider's description alone suffices,
-        so that a lost record does not leave paid work running."""
-        _need(_is_id(sid), "BAD_SESSION_ID")
-        known, unreadable = None, False
+    def _owned(self):
+        """The session this job may stop: the id the provider returned to this process; else what the journal's records of
+        this approval each say. Never a description alone."""
+        if self._created is not None:
+            return {self._created}
         try:
-            known = self._record("verified")
-        except Exception:  # noqa: BLE001  a damaged or unavailable journal must not block a stop
-            unreadable = True
-        _need(known is None or known == sid or self._verified == sid, "FOREIGN_SESSION")
-        s = self.http.json("GET", f"/v1/sessions/{sid}")
-        self._check_session(s, sid)
-        _need(unreadable or sid in (known, self._verified) or s["status"] in ("running", "rescheduling"), "FOREIGN_SESSION")
+            return {sid for scope, sid in self.journal.identity(self.job_id) if scope == self._scope and _is_id(sid)}
+        except Exception:  # noqa: BLE001  unavailable: then nothing is known
+            return set()
+
+    def _stoppable(self, sid):
+        """For a stop only: exactly the one owned session, and the provider must also describe it as this job's. Unknown or
+        contradictory identity is refused, for a person."""
+        _need(_is_id(sid), "BAD_SESSION_ID")
+        owned = self._owned()
+        _need(owned, "SESSION_UNKNOWN")
+        _need(owned == {sid}, "FOREIGN_SESSION")
+        self._check_session(self.http.json("GET", f"/v1/sessions/{sid}"), sid)
+
+    def stop_unsaved(self):
+        """For the runner, when a paid turn may be running and it has no session id: one best-effort stop of the owned
+        session. Nothing if this process knows the message was not written, or the journal shows it was never intended.
+        Raises when a stop was due and could not be sent. It neither confirms the stop nor recalls anything."""
+        if self._stopped or self._message is False:
+            return
+        if self._message is None:
+            try:
+                if self._record("intent:message") is None:
+                    return
+            except Exception:  # noqa: BLE001  unreadable: it may have been sent
+                pass
+        owned = self._owned()
+        _need(len(owned) == 1, "SESSION_UNKNOWN")
+        self.interrupt(*owned)
+        self._stopped = True
 
     def interrupt(self, sid):               # a stop action: not subject to `may_send`
         self.send_events(sid, [{"type": "user.interrupt"}])

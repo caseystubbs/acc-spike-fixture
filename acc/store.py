@@ -31,6 +31,73 @@ TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN", "PAUSED", "E
 _JOB = re.compile(r"job-[0-9]{1,9}")
 _SHA64 = re.compile(r"[0-9a-f]{64}")
 _IDEM = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+# -- what a send-journal row may hold, exactly ----------------------------------------------------------------------------
+_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")                                   # a provider's or workspace's identifier
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+_EVENTS = re.compile(r"/v1/sessions/([A-Za-z0-9_-]{1,80})/events")
+_PATHS = {"source": "/v1/files", "environment": "/v1/environments", "agent": "/v1/agents", "session": "/v1/sessions",
+          "message": None, "interrupt": None}                              # None: the events of one session
+_AFTER = {"environment": "source", "agent": "environment", "session": "agent", "verified": "session", "message": "verified"}
+
+
+def _is(pattern, v):
+    return type(v) is str and pattern.fullmatch(v) is not None
+
+
+def _keys(v, *names):
+    return type(v) is dict and set(v) == set(names)
+
+
+def _scope_ok(v):
+    return _keys(v, "contract", "workspace", "manifest") and _is(_SHA64, v["contract"]) \
+        and _is(_ID, v["workspace"]) and _is(_SHA64, v["manifest"])
+
+
+def _request_ok(step, v):
+    if not (_keys(v, "method", "path", "body_sha256", "bytes") and v["method"] == "POST" and _is(_SHA64, v["body_sha256"])
+            and type(v["bytes"]) is int and v["bytes"] >= 0 and type(v["path"]) is str):
+        return False
+    return v["path"] == _PATHS[step] if _PATHS[step] else _EVENTS.fullmatch(v["path"]) is not None
+
+
+def _answer_ok(step, v):
+    if step == "source":
+        if not (_keys(v, "receipt", "bytes") and type(v["bytes"]) is int and v["bytes"] > 0):
+            return False
+        r = v["receipt"]
+        return _keys(r, "base_sha", "archive_sha256", "file_id", "probe_path", "probe_sha256", "files") \
+            and _is(_SHA40, r["base_sha"]) and _is(_SHA64, r["archive_sha256"]) and _is(_ID, r["file_id"]) \
+            and type(r["probe_path"]) is str and 0 < len(r["probe_path"]) <= 200 and _is(_SHA64, r["probe_sha256"]) \
+            and type(r["files"]) is int and r["files"] >= 1
+    if step == "message":
+        return v is True
+    return step in ("environment", "agent", "session") and _is(_ID, v)      # a stop has no recorded answer
+
+
+def _send_row(step, state, text):
+    """One row's record if every field has exactly its type and its state agrees, else None."""
+    try:
+        got = json.loads(text)
+        if not (type(got) is dict and _is(_IDEM, got.get("holder"))):
+            return None
+        if step == "verified":
+            v = got.get("local")
+            ok = state == "DONE" and _keys(got, "local", "holder") and _keys(v, "scope", "value") \
+                and _scope_ok(v["scope"]) and _is(_ID, v["value"])
+        else:
+            done = "receipt" in got
+            i = got.get("intent")
+            ok = step in _PATHS and _keys(got, "intent", "holder", *(("receipt",) if done else ())) \
+                and state in (("DONE",) if done else ("STARTED", "AMBIGUOUS")) \
+                and _keys(i, "scope", "value", "request") and i["value"] is True and _scope_ok(i["scope"]) \
+                and _request_ok(step, i["request"])
+            if ok and done:
+                r = got["receipt"]
+                ok = _keys(r, "scope", "value") and r["scope"] == i["scope"] and _answer_ok(step, r["value"])
+        return got if ok else None
+    except Exception:  # noqa: BLE001  unparsable or nested beyond reading
+        return None
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,23}")
 _SCHEMA = """
 create table if not exists meta(key text primary key, value text not null);
@@ -198,6 +265,7 @@ class Store:
                 db.execute("insert into attempts(job_id, kind, akey, state, provider, reserved, counted, epoch, result) "
                            "values(?,'send',?,?,'none',0,0,?,?)",
                            (lease.job_id, step, state, lease.epoch, json.dumps(record, sort_keys=True)))
+                self._shaped(db, lease.job_id)                 # nothing is written that could not be read back
         self._checked(lease.job_id, run)
 
     def send_intent(self, lease, clock, step, body) -> None:
@@ -229,6 +297,7 @@ class Store:
                 _need(intent is None or got["intent"] == intent, "JOURNAL_MISMATCH")
                 db.execute("update attempts set state='DONE', actual=0, result=? where job_id=? and kind='send' and akey=?",
                            (json.dumps({**got, "receipt": body}, sort_keys=True), lease.job_id, step))
+                self._shaped(db, lease.job_id)
         self._checked(lease.job_id, run)
 
     def send_record(self, job_id, step):
@@ -240,24 +309,49 @@ class Store:
         return None if got is None else (got.get("intent"), got.get("receipt", got.get("local")))
 
     def _sends_intact(self, db, job_id):
-        """{step: record} of the job's rows, each well formed. The witnessed store also compares them with its chain."""
+        """{step: record} of the job's rows, checked. The witnessed store also compares them with its chain."""
+        return self._shaped(db, job_id)
+
+    def _shaped(self, db, job_id):
+        """Every row exactly typed, and the rows agreeing: one scope, each step after the answered one before it, one
+        session. This is consistency only: a well-formed older value, or the loss of the newest rows, passes it."""
         out = {}
         for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send'", (job_id,)).fetchall():
-            try:
-                got = json.loads(a["result"])
-                keys = set(got) - {"holder"}
-                if keys == {"local"}:
-                    ok = a["akey"] in LOCAL_STEPS and type(got["local"]) is dict and a["state"] == "DONE"
-                else:
-                    done = keys == {"intent", "receipt"}
-                    ok = (done or keys == {"intent"}) and type(got["intent"]) is dict \
-                        and a["state"] in (("DONE",) if done else ("STARTED", "AMBIGUOUS"))
-                ok = ok and type(got["holder"]) is str
-            except Exception:  # noqa: BLE001  unparsable, not an object or a field missing
-                ok = False
-            _need(ok, "JOURNAL_MISMATCH")
+            got = _send_row(a["akey"], a["state"], a["result"])
+            _need(got is not None, "JOURNAL_MISMATCH")
             out[a["akey"]] = got
+        scopes = [g["local" if "local" in g else "intent"]["scope"] for g in out.values()]
+        _need(all(s == scopes[0] for s in scopes), "JOURNAL_MISMATCH")
+        for step in out:
+            before = _AFTER.get(step)
+            _need(before is None or before in out and (before == "verified" or "receipt" in out[before]), "JOURNAL_MISMATCH")
+        session = out.get("session", {}).get("receipt", {}).get("value")
+        _need("verified" not in out or out["verified"]["local"]["value"] == session, "JOURNAL_MISMATCH")
+        for step in ("message", "interrupt"):
+            if step in out and session is not None:
+                _need(_EVENTS.fullmatch(out[step]["intent"]["request"]["path"]).group(1) == session, "JOURNAL_MISMATCH")
         return out
+
+    def send_identity(self, job_id):
+        """[(scope, session id)] from whichever of the session receipt, the verified note and the message intent are well
+        formed each on its own. Only for choosing what a stop may name: no cross-record check, nothing latched."""
+        out = []
+        with self._tx() as db:
+            for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send' "
+                                "and akey in ('session','verified','message')", (job_id,)).fetchall():
+                got = _send_row(a["akey"], a["state"], a["result"])
+                if got is None or not self._chained(db, job_id, a["akey"], got):
+                    continue
+                if a["akey"] == "message":
+                    i = got["intent"]
+                    out.append((i["scope"], _EVENTS.fullmatch(i["request"]["path"]).group(1)))
+                elif a["akey"] == "verified" or "receipt" in got:
+                    v = got["local" if a["akey"] == "verified" else "receipt"]
+                    out.append((v["scope"], v["value"]))
+        return out
+
+    def _chained(self, db, job_id, step, got):
+        return True                                            # nothing to compare with outside this database
 
     # -- jobs ----------------------------------------------------------------------------------------------------------
 

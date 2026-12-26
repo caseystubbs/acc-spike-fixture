@@ -95,6 +95,14 @@ def _send_key(job_id, step, record):
     return f"{job_id}:{step}:{hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()}"
 
 
+def _chain_keys(job_id, step, got):
+    """The (kind, key) entries the chain must hold for one well-formed row."""
+    if "local" in got:
+        return [("local", _send_key(job_id, step, got))]
+    out = [("intent", _send_key(job_id, step, {"intent": got["intent"], "holder": got["holder"]}))]
+    return out + ([("receipt", _send_key(job_id, step, got))] if "receipt" in got else [])
+
+
 class WitnessedPgStore(pgstore.PgStore):
     def __init__(self, connect, limits, witness, *, provenance_digest=None):
         """With `provenance_digest` the store opens an already migrated database and runs no DDL and writes no limits."""
@@ -320,18 +328,16 @@ class WitnessedPgStore(pgstore.PgStore):
     def _sends_intact(self, db, job_id):
         """The rows and the witnessed chain must say the same, both ways: a row removed, edited or taken back to an earlier
         state (a partial restore) is a mismatch. A restore of database and witness together is NOT detected here."""
-        rows, want = super()._sends_intact(db, job_id), set()
-        for step, got in rows.items():
-            if "local" in got:
-                want.add(("local", _send_key(job_id, step, got)))
-                continue
-            want.add(("intent", _send_key(job_id, step, {"intent": got["intent"], "holder": got["holder"]})))
-            if "receipt" in got:
-                want.add(("receipt", _send_key(job_id, step, got)))
+        rows = super()._sends_intact(db, job_id)
+        want = {k for step, got in rows.items() for k in _chain_keys(job_id, step, got)}
         have = {(w["kind"], w["key"]) for w in db.execute(
             "select kind, key from wlog where job=? and kind in ('intent','receipt','local')", (job_id,)).fetchall()}
         _need(want == have, "JOURNAL_MISMATCH")
         return rows
+
+    def _chained(self, db, job_id, step, got):
+        return all(db.execute("select 1 from wlog where job=? and kind=? and key=?", (job_id, kind, key)).fetchone()
+                   for kind, key in _chain_keys(job_id, step, got))
 
     # -- the witnessed pre-effect operations --------------------------------------------------------------------------
 
