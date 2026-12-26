@@ -358,6 +358,25 @@ class Inc2aTemplate(IntakeTemplate):
             self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH")
 
 
+class RecoveryTemplate(IntakeTemplate):
+    BODIES = {"deploy/coordinator.py": b"x = 2\n", "witnesslink/service.py": b"y = 3\n"}
+
+    def setUp(self):
+        files = {p: ("added", hashlib.sha256(b).hexdigest()) for p, b in self.BODIES.items()}
+        for name, value in (("RECOVERY_FILES", files), ("RECOVERY_BASE", BASE), ("RECOVERY_HEAD", HEAD)):
+            patch = mock.patch.object(v, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_altered_missing_extra_or_wrong_head_is_denied(self):
+        for p in self.BODIES:
+            self.assertEqual(self.decide({**self.BODIES, p: self.BODIES[p] + b" "}).code, "TEMPLATE_BYTES_MISMATCH", p)
+        for paths in (["witnesslink/service.py"], list(self.BODIES) + ["acc/other.py"]):
+            self.assertFalse(self.decide(paths=paths).allowed, paths)
+        with mock.patch.object(v, "RECOVERY_HEAD", OTHER):
+            self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH")
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)
