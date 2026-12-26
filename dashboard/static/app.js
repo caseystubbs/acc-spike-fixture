@@ -72,7 +72,7 @@ function lines(rows) {
 function line(r) {
   const status = [el("p", r.next)];
   if (r.note) status.push(el("p", r.note, "note"));
-  status.push(el("p", when(r.updated), "muted"));
+  status.push(el("p", r.event ? `${r.event} ${when(r.updated)}` : when(r.updated), "muted"));
   const task = r.project ? `#${r.job}` : `Issue #${r.job}`;
   const links = [link(task, r.issue_url)];
   if (r.pr_url && r.pr_url !== r.issue_url) links.push(link(`PR #${r.pr}${r.head ? ` (${r.head.slice(0, 7)})` : ""}`, r.pr_url));
@@ -89,6 +89,12 @@ function line(r) {
   return tr;
 }
 
+// Sign-in or access was refused: nothing loaded earlier may stay on the page.
+function forget() {
+  last = null;
+  draw({ test_data: false, rows: null, counts: {}, warnings: [], scope: "", succeeded: null });
+}
+
 function showError(text) {
   byId("error").hidden = !text;
   byId("error").textContent = text || "";
@@ -98,6 +104,11 @@ async function load(force) {
   byId("refresh").disabled = true;
   try {
     const res = await fetch(force ? "/api/status?force=1" : "/api/status", { signal: AbortSignal.timeout(45000) });
+    if (res.status === 401 || res.status === 403) {
+      forget();
+      showError("Access was refused. Reload the page to sign in again.");
+      return;
+    }
     if (!res.ok) throw new Error(String(res.status));
     last = await res.json();
     draw(last);

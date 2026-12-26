@@ -49,13 +49,23 @@ next read. To go back, remove the four variables and redeploy.
 - Repositories: the owner's, not forks, not archived, pushed in the last 14 days or with open items. In `public` mode
   GitHub must also say each one is public. At most 5 (`public`) or 30 (`private`), most recently pushed first.
 - Items: updated in the last 14 days **and** posted or commented on by the Claude or ChatGPT GitHub app for the owner, or
-  carrying a status entry. Text, branch names and the shared account never count. Pull request reviews are not read.
-- An issue and its pull request (named by its status entry, or by "Closes #n" in the owner's PR) are one row.
-- Stage comes only from a status entry or from GitHub recording a merge. Without one a row says **No status**.
-  "Building" is what was last reported, not proof that a session is running.
-- Anything left out or unreadable is said on the page. If a project cannot be read, its last rows stay, marked out of date.
-- Without a token GitHub allows 60 reads an hour, so `public` mode refreshes about every 10 to 20 minutes, and if GitHub
-  is rate limiting, the last picture stays up until reading resumes.
+  carrying a status entry. Text, branch names and the shared account never identify an agent.
+- An issue and its pull request (named by a status entry on either, or by "Closes #n" in the owner's PR) are one row.
+- Every row shows its last observed event and when. Events are openings, comments, reviews and merges by the owner or a
+  collaborator. Commits are not read as events.
+- A status entry on the issue or its pull request sets the stage. Without one, GitHub's own record does: **Changes
+  requested**, **Approved on GitHub**, **Reviewed**, **In review**, **Draft PR**, **PR open**, or **Open** (no pull
+  request). Verdicts count only for the current head; a dismissed review cancels what that account said before. A current-head
+  verdict newer than a status entry replaces it. GitHub does not record which app wrote a review, so the reviewer's agent
+  is not verified. Review text is never read for meaning.
+- Reviews are read for one open pull request per task, at most 2 per project (`public`) or 10 (`private`); the rest say so.
+- "Building" is what was last reported, not proof that a session is running.
+- Anything left out or unreadable is said on the page.
+- **Nothing stays on screen that is no longer known to be visible.** If the project list cannot be read for any reason, the
+  page is cleared. A project that leaves the list, or answers 403, 404, 410 or 451, is removed at once. Only a temporary
+  failure on a project still in the list keeps its last rows, marked out of date. A refused sign-in clears the browser page.
+- Without a token GitHub allows 60 reads an hour, so `public` mode refreshes about every 10 to 40 minutes. A rate limit
+  on the project list itself leaves the page empty until reading resumes.
 
 ## Hosted service (Railway, project "Agent Control Center", environment `acc-test`)
 Read-only. The default mode needs no variables, secrets, volume, database or dependencies.

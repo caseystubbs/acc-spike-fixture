@@ -76,9 +76,11 @@ class Found(Case):
             ("example-alpha", 1, "Building", "Claude", None),               # an issue before any pull request
             ("example-alpha", 2, "Changes requested", "ChatGPT", 3),        # issue and PR as one task
             ("example-alpha", 5, "Merged", "Claude", 5),
-            ("example-beta", 8, "Unknown", "Claude", 8),                    # agent work, no recorded status
-            ("example-beta", 7, "Building", "Claude", None)])
-        self.assertEqual(got["counts"], {"active": 3, "awaiting_review": 0, "completed": 1, "unknown": 1})
+            ("example-beta", 10, "Changes requested", "Claude", 11),        # ordinary spec, PR and review
+            ("example-beta", 12, "In review", "Claude", 13),                # status entry on the linked PR
+            ("example-beta", 7, "Building", "Claude", None),
+            ("example-beta", 8, "PR open", "Claude", 8)])
+        self.assertEqual(got["counts"], {"active": 5, "awaiting_review": 1, "completed": 1, "unknown": 0})
         self.assertIn("1 recent item(s) with no recorded agent activity are not shown.", got["warnings"])
         notes = {r["job"]: r["note"] for r in got["rows"]}
         self.assertIn("does not show that a session is running", notes[1])
@@ -112,7 +114,7 @@ class Found(Case):
     def test_a_linked_pull_request_carries_its_app_to_the_task(self):
         del self.hub.answers[ALPHA + "/issues/comments"][1]
         row = self.rows()[("example-alpha", 2)]
-        self.assertEqual((row["agent"], row["pr"], row["stage"]), ("Claude", 3, "Unknown"))
+        self.assertEqual((row["agent"], row["pr"], row["stage"]), ("Claude", 3, "PR open"))
 
     def test_approval_holds_only_for_the_head_it_named(self):
         comment = self.hub.answers[ALPHA + "/issues/comments"][1]
@@ -153,6 +155,86 @@ class Found(Case):
         self.assertNotIn("private discussion", json.dumps(list(got.values())))
 
 
+class Evidence(Case):
+    """What a row says when nobody posted a status entry, and how reviews and entries combine."""
+
+    def task(self):
+        return self.rows()[("example-beta", 10)]
+
+    def review(self, **change):
+        return {**DATA["answers"][BETA + "/pulls/11/reviews"][0], **change}
+
+    def reviews(self, *listed):
+        self.hub.answers[BETA + "/pulls/11/reviews"] = list(listed)
+        return self.task()
+
+    def test_an_ordinary_spec_pull_request_and_review_need_no_status_entry(self):
+        row = self.task()
+        self.assertEqual((row["stage"], row["agent"], row["owner"], row["updated"]),
+                         ("Changes requested", "Claude", "Not recorded", "2026-01-18T10:00:00Z"))
+        self.assertEqual(row["event"], "Last event: PR #11 change request by an unverified author.")
+        self.assertIn("identity is not verified", row["note"])
+        self.assertNotIn("example review text", json.dumps(row))
+        only = self.reviews()
+        self.assertEqual((only["stage"], only["event"]), ("PR open", "Last event: PR #11 opened by Claude."))
+
+    def test_reviews_follow_the_current_head_and_dismissals(self):
+        old, later = "0" * 40, "2026-01-18T11:00:00Z"
+        for listed, stage in (
+                ([self.review(state="APPROVED")], "Approved on GitHub"),
+                ([self.review(state="APPROVED", commit_id=old)], "In review"),
+                ([self.review(commit_id=old)], "In review"),
+                ([self.review(state="COMMENTED", body="CHANGES REQUIRED, approved by ChatGPT")], "Reviewed"),
+                ([self.review(state="COMMENTED", commit_id=old)], "In review"),
+                ([self.review(state="DISMISSED")], "PR open"),
+                ([self.review(state="APPROVED"), self.review(state="DISMISSED", submitted_at=later)], "PR open"),
+                ([self.review(), self.review(state="COMMENTED", submitted_at=later)], "Changes requested"),
+                ([self.review(), self.review(state="APPROVED", submitted_at=later)], "Approved on GitHub"),
+                ([self.review(state="APPROVED"), self.review(submitted_at=later, user={"login": "helper"},
+                                                             author_association="COLLABORATOR")], "Changes requested"),
+                ([self.review(user={"login": "stranger"}, author_association="NONE")], "PR open"),
+                ([self.review(state="PENDING")], "PR open")):
+            self.assertEqual(self.reviews(*listed)["stage"], stage, listed)
+
+    def test_an_outsiders_comment_is_not_an_event_and_text_names_no_agent(self):
+        self.hub.answers[BETA + "/issues/comments"].append(
+            {"id": 50, "issue_url": "x/11", "created_at": "2026-01-19T00:00:00Z", "user": {"login": "stranger"},
+             "author_association": "NONE", "body": "Claude is building this now"})
+        row = self.task()
+        self.assertEqual(row["updated"], "2026-01-18T10:00:00Z")
+        self.assertNotIn("building", json.dumps(row).lower())
+
+    def test_a_review_newer_than_a_status_entry_replaces_it_only_on_the_current_head(self):
+        def row(**change):
+            review = self.review(submitted_at="2026-01-18T12:00:00Z", **change)
+            self.hub.answers[BETA + "/pulls/13/reviews"] = [review]
+            client = GitHub(self.hub, base="https://api.github.com")
+            with mock.patch.dict(discover.MAX_REVIEWED, {False: 9}):
+                got = server.Discovery(client, OWNER, False, clock=lambda: NOW).snapshot()
+            return next(r for r in got["rows"] if r["job"] == 12)
+        self.assertEqual(row(commit_id="f" * 40)["stage"], "Changes requested")
+        self.assertEqual(row(commit_id="0" * 40)["stage"], "In review")
+        accepted = self.hub.answers[BETA + "/issues/comments"][-1]
+        accepted["body"] = accepted["body"].replace("In review", "Completed")
+        accepted["performed_via_github_app"] = {"id": status.REVIEWER_APP}
+        self.assertEqual(row(commit_id="f" * 40, state="APPROVED")["stage"], "Completed")
+        accepted["body"] = accepted["body"].replace("Completed", "In review")
+        dismissed = row(commit_id="f" * 40, state="DISMISSED")
+        self.assertEqual((dismissed["stage"], dismissed["next"]), ("In review", "Review the reset screen"))
+        self.assertIn("dismissed", dismissed["note"])
+
+    def test_reviews_are_bounded_and_the_rest_say_so(self):
+        with mock.patch.dict(discover.MAX_REVIEWED, {False: 0}):
+            rows = self.rows()
+        self.assertFalse([p for p in self.hub.paths() if p.endswith("/reviews")])
+        self.assertEqual(rows[("example-beta", 10)]["stage"], "PR open")
+        self.assertIn("not read", rows[("example-beta", 10)]["note"])
+        self.hub.answers[BETA + "/pulls/11/reviews"] = [self.review()] * 300
+        row = self.task()
+        self.assertEqual(row["stage"], "PR open")
+        self.assertIn("Too many reviews", row["note"])
+
+
 class Limits(Case):
     def test_more_repositories_or_pages_than_the_budget_are_reported_as_partial(self):
         base = self.hub.answers[LIST][0]
@@ -162,7 +244,7 @@ class Limits(Case):
         cap = discover.MAX_REPOS[False]
         self.assertIn(f"{150 - cap} more active project(s) were not read.", got["warnings"])
         self.assertIn("A busy project was read only in part.", got["warnings"])
-        self.assertLessEqual(len(self.hub.requests), discover.MAX_LIST_PAGES + cap * 3 * (discover.MAX_PAGES + 1))
+        self.assertLessEqual(len(self.hub.requests), discover.MAX_LIST_PAGES + cap * (3 * (discover.MAX_PAGES + 1) + discover.MAX_REVIEWED[False] * discover.MAX_PAGES))
 
     def test_quiet_repositories_without_open_items_are_not_read(self):
         self.hub.answers[LIST][1].update(pushed_at="2025-01-01T00:00:00Z", open_issues_count=0)
@@ -176,8 +258,8 @@ class Limits(Case):
         hub.open = (lambda real: lambda req, timeout: _no_limit(real(req, timeout)))(hub.open)
         board.snapshot()
         cost = len(hub.requests)
-        self.assertEqual(cost, 7)
-        self.assertEqual(board.interval(), 525)
+        self.assertEqual(cost, 10)                  # the list, three reads per project, three pull requests' reviews
+        self.assertEqual(board.interval(), 750)
         for _ in range(50):
             self.now[0] += 1
             board.snapshot()
@@ -190,41 +272,93 @@ def _no_limit(response):
 
 
 class Failures(Case):
-    def test_a_project_that_fails_keeps_its_last_rows_marked_and_the_rest_update(self):
+    def test_a_transient_project_failure_keeps_its_eligible_rows_marked_and_the_rest_update(self):
         board = self.board()
         board.snapshot()
-        for failure in (404, 403, 500):
-            self.hub.fail = {BETA + "/issues": failure}
-            self.now[0] += 4000
-            got = board.snapshot()
-            beta = [r for r in got["rows"] if r["project"] == "example-beta"]
-            self.assertEqual({r["note"] for r in beta}, {"Out of date: this project could not be read."}, failure)
-            self.assertEqual(len(got["rows"]), 5)
-            self.assertIn("1 project(s) could not be read.", got["warnings"])
-
-    def test_a_repository_that_stops_being_public_disappears_at_once(self):
-        board = self.board()
-        board.snapshot()
-        self.hub.answers[LIST][1].update(private=True, visibility="private")
         self.hub.fail = {BETA + "/issues": 500}
         self.now[0] += 4000
-        self.assertNotIn("example-beta", json.dumps(board.snapshot()))
+        got = board.snapshot()
+        beta = [r for r in got["rows"] if r["project"] == "example-beta"]
+        self.assertEqual((len(got["rows"]), len(beta)), (7, 4))
+        self.assertEqual({r["note"] for r in beta}, {"Out of date: this project could not be read."})
+        self.assertIn("1 project(s) could not be read.", got["warnings"])
 
-    def test_rate_limits_keep_the_last_picture_and_a_revoked_token_removes_it(self):
+    def test_losing_access_to_a_project_removes_its_cached_rows(self):
+        for private in (False, True):
+            for failure in (403, 404, 410, 451):
+                for path in ("/issues", "/pulls", "/pulls/8/reviews"):
+                    self.now[0] = NOW
+                    self.hub.fail = {}
+                    board = self.board(private)
+                    board.snapshot()
+                    self.hub.fail = {BETA + path: failure}
+                    self.now[0] += 4000
+                    got = board.snapshot()
+                    self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"}, (private, failure, path))
+
+    def test_a_lost_project_stays_removed_when_a_later_read_is_rate_limited(self):
+        board = self.board()
+        board.snapshot()
+        self.hub.answers[LIST][0]["pushed_at"], self.hub.answers[LIST][1]["pushed_at"] = (
+            "2026-01-18T00:00:00Z", "2026-01-19T00:00:00Z")                      # beta is read first
+        self.hub.fail = {BETA + "/issues": 403, ALPHA + "/issues": (429, {"Retry-After": "30"})}
+        self.now[0] += 4000
+        got = board.snapshot()
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"})
+
+    def test_a_project_that_stops_being_public_is_gone_even_if_the_next_read_is_rate_limited(self):
+        for change in ({"private": True, "visibility": "private"}, {"visibility": "internal"}, {"private": None},
+                       {"archived": True}):
+            self.now[0] = NOW
+            self.hub = Hub()
+            board = self.board()
+            board.snapshot()
+            self.hub.answers[LIST][1].update(change)
+            self.hub.fail = {ALPHA + "/issues": (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0"})}
+            self.now[0] += 4000
+            with mock.patch("dashboard.github.time.time", lambda: self.now[0]):
+                self.hub.fail = {ALPHA + "/issues": (429, {"Retry-After": "30"})}
+                got = board.snapshot()
+            self.assertIn("limit", got["error"])
+            self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"}, change)
+            self.assertNotIn("example-beta", json.dumps(got))
+            self.assertNotIn("example-beta", json.dumps(board.snapshot()))          # and from the cache itself
+
+    def test_when_the_project_list_cannot_be_read_nothing_is_shown(self):
+        failures = (401, 403, 404, 500, (429, {"Retry-After": "30"}),
+                    (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0"}))
+        for private, path in ((False, LIST), (True, "/user/repos")):
+            for failure in failures:
+                self.now[0] = NOW
+                self.hub.fail = {}
+                board = self.board(private)
+                self.assertEqual(len(board.snapshot()["rows"]), 7)
+                self.hub.fail = {path: failure}
+                self.now[0] += 4000
+                got = board.snapshot()
+                self.assertEqual((got["rows"], got["succeeded"], got["warnings"]), (None, None, []), (private, failure))
+                self.assertTrue(got["error"])
+
+    def test_rate_limits_after_the_list_keep_eligible_rows_and_a_revoked_token_removes_them(self):
         board = self.board(private=True)
         good = board.snapshot()
-        for failure in ((403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(NOW + 9000)}),
+        for failure in ((403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(NOW + 90000)}),
                         (429, {"Retry-After": "30"})):
             self.hub.fail = {ALPHA + "/issues": failure}
-            self.now[0] += 10000
+            self.now[0] += 100000
             with mock.patch("dashboard.github.time.time", lambda: self.now[0]):
                 got = board.snapshot()
             self.assertEqual((got["rows"], got["succeeded"]), (good["rows"], good["succeeded"]))
             self.assertIn("limit", got["error"])
-        self.hub.fail = {"/user/repos": 401}
+        self.hub.fail = {ALPHA + "/issues": 401}
         self.now[0] += 100000
         got = board.snapshot()
         self.assertEqual((got["rows"], got["succeeded"], got["warnings"]), (None, None, []))
+
+    def test_the_page_forgets_everything_when_access_is_refused(self):
+        script = (ROOT / "dashboard/static/app.js").read_text()
+        self.assertRegex(script, r"res\.status === 401 \|\| res\.status === 403\) \{\s*forget\(\);")
+        self.assertRegex(script, r"function forget\(\) \{\s*last = null;\s*draw\(\{[^}]*rows: null")
 
     def test_private_mode_sends_the_token_in_gets_only_and_never_returns_it(self):
         got = self.board(private=True).snapshot()

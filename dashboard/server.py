@@ -100,7 +100,7 @@ class Board:
             rows = self.read()
         except FetchError as e:
             if e.denied:                                      # access was withdrawn: stop showing what it gave
-                self.rows, self.succeeded, self.warnings = None, None, ()
+                self.clear()
             self.error = str(e)
             self.cost = max(self.cost, self.source.requests - before)
             self.next_try = max(e.reset or 0, now + self.interval())
@@ -113,6 +113,9 @@ class Board:
         self.cost = self.source.requests - before
         self.rows, self.succeeded, self.error = rows, now, None
         self.next_try = now + self.interval()
+
+    def clear(self):
+        self.rows, self.succeeded, self.warnings = None, None, ()
 
     def read(self):
         return [row(n, *self.source.job(n)) for n in self.jobs]
@@ -139,8 +142,12 @@ class Discovery(Board):
         self.scope = f"Recent agent work, last 14 days: {'private and public' if private else 'public'} repositories of {owner}"
 
     def read(self):
-        rows, self.warnings = discover(self.source, self.owner, self.private, self.clock(), self.rows)
+        rows, self.warnings = discover(self.source, self.owner, self.private, self.clock(), self)
         return rows
+
+    def keep(self, test):
+        if self.rows is not None:
+            self.rows = [r for r in self.rows if test(r["project"])]
 
 
 def signed_in(header, key):
