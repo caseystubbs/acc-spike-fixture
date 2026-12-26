@@ -326,6 +326,21 @@ WITNESS_FILES = MappingProxyType({
 })
 
 
+# Sixth reviewed template (the source upload goes behind the runner's effect gate, PR #52). Exact set, this base and head only,
+# and the exact raw diff.
+SOURCE_BASE = "cecae3839b61448dc7effbf8db1da04315b018a8"
+SOURCE_HEAD = "f365d477bd11d57fd13c55a36f606af481c231ec"
+SOURCE_DIFF_SHA256 = "bb667e2f83f640d4f6d70614b57b158a465147980566f94914ce4ff98b5fccd2"
+SOURCE_FILES = MappingProxyType({
+    "acc/DEV_TRANSPORT.md": ("modified", "194101264e5b4bb64bba9dfd0a8681c1b89631cc8d7d92bd6553b153f062f6ba"),
+    "acc/devtransport.py": ("modified", "882f160eccdc2b95a3530617584a555c6cf7c9fc475bf691af63d96ffcd8d7fd"),
+    "acc/pgwitness.py": ("modified", "b9130f640f82247cdd33efe2c7ecb5ad74c35473720775e42a996e07fdc0d0ed"),
+    "acc/runner.py": ("modified", "14014068a1e2f1dbba12695318ca28f9ab3ca2c41c53685aca668c233f540b6f"),
+    "tests/test_devtransport.py": ("modified", "46e15b616d01231ea1accbbcd330121e1f684420f763ee34d67dbe57ee691015"),
+    "tests/test_source_gate.py": ("added", "b00ff609ee7df5608aa762bc8fcf74685034b627cf30753ec6faa0b48f84da64"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -350,7 +365,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(WITNESS_FILES):
+    if set(parsed) == set(SOURCE_FILES):
+        files, refs = SOURCE_FILES, (SOURCE_BASE, SOURCE_HEAD)
+    elif set(parsed) == set(WITNESS_FILES):
         files, refs = WITNESS_FILES, (WITNESS_BASE, WITNESS_HEAD)
     elif set(parsed) == set(INC2A_FILES):
         files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
@@ -395,12 +412,14 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
+    if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
     # Re-read: base, head and state must not move between the reads above.
     base2, head2 = _check_pr(transport.get_pr(REPO, number), number)
     if (base2, head2) != (base, head) or transport.get_main_sha(REPO) != base:
