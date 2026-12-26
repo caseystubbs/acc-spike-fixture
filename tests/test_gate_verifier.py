@@ -358,6 +358,81 @@ class Inc2aTemplate(IntakeTemplate):
             self.assertEqual(self.decide().code, "TEMPLATE_REFS_MISMATCH")
 
 
+class WitnessTemplate(unittest.TestCase):
+    """The witness-log template: modified and added files, exact refs, bytes and raw diff. Bodies and refs are stand-ins."""
+    BODIES = {"acc/pgwitness.py": b"a = 1\n", "tests/test_witness_concurrency.py": b"b = 1\n", "witness/protocol.py": b"c = 1\n"}
+    ROWS = [("acc/pgwitness.py", "modified"), ("tests/test_witness_concurrency.py", "added"), ("witness/protocol.py", "modified")]
+
+    @staticmethod
+    def diff(rows):
+        make = {"modified": mod_file, "added": new_file, "removed": del_file}
+        return "".join(make[s](p) for p, s in rows).encode()
+
+    def setUp(self):
+        files = {p: (s, hashlib.sha256(self.BODIES[p]).hexdigest()) for p, s in self.ROWS}
+        for name, value in (("WITNESS_FILES", files), ("WITNESS_BASE", BASE), ("WITNESS_HEAD", HEAD),
+                            ("WITNESS_DIFF_SHA256", hashlib.sha256(self.diff(self.ROWS)).hexdigest())):
+            patch = mock.patch.object(v, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def decide(self, bodies=None, rows=None, diff=None, receipt=None, main=BASE, **pr):
+        rows = rows or self.ROWS
+        diff = diff or self.diff(rows)
+        t = MockTransport(diff, [{"filename": p, "status": s} for p, s in rows], number=48, main=main, **pr)
+        t.blobs = dict(bodies or self.BODIES)
+        if receipt is None:
+            receipt = receipts(make_receipt(48, "REVIEWED_TEMPLATE", diff, rows))
+        return v.verify_bootstrap(t, receipt, 48)
+
+    def denied(self, code, **kw):
+        d = self.decide(**kw)
+        self.assertEqual((d.allowed, d.code), (False, code), kw)
+
+    def test_the_exact_change_is_allowed(self):
+        d = self.decide()
+        self.assertEqual((d.allowed, d.code, d.cls), (True, "OFFLINE_RECEIPT_MATCH", "REVIEWED_TEMPLATE"))
+
+    def test_changed_bytes_or_an_unreadable_file_are_denied(self):
+        for p in self.BODIES:
+            self.denied("TEMPLATE_BYTES_MISMATCH", bodies={**self.BODIES, p: self.BODIES[p] + b" "})
+            self.denied("TEMPLATE_UNREADABLE", bodies={**self.BODIES, p: b""})
+
+    def test_a_different_raw_diff_is_denied_even_with_a_receipt_for_it(self):
+        self.denied("TEMPLATE_DIFF_MISMATCH", diff=self.diff(self.ROWS).replace(b"+y\n", b"+z\n", 1))
+
+    def test_wrong_head_base_or_status(self):
+        with mock.patch.object(v, "WITNESS_HEAD", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        with mock.patch.object(v, "WITNESS_BASE", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        self.denied("BASE_NOT_CURRENT", main=OTHER)
+        self.denied("BASE_REF", base_ref="claude/other")
+        flipped = [(p, "added") for p, _ in self.ROWS]
+        self.denied("TEMPLATE_FILES_MISMATCH", rows=flipped)
+
+    def test_missing_extra_and_mixed_sets_are_denied(self):
+        for drop in range(3):
+            rows = self.ROWS[:drop] + self.ROWS[drop + 1:]
+            self.assertFalse(self.decide(rows=rows).allowed, rows)
+        for extra in (("acc/other.py", "added"), ("gate/verifier.py", "modified"), (v.SPIKE, "removed")):
+            self.assertFalse(self.decide(rows=self.ROWS + [extra]).allowed, extra)
+        self.denied("TEMPLATE_FILES_MISMATCH", rows=self.ROWS + [("spike/review_pr.py", "modified")])
+        self.denied("WORKFLOW_PROHIBITED", rows=self.ROWS + [(".github/workflows/x.yml", "added")])
+        self.denied("UNEXPECTED_FILES", rows=[self.ROWS[0]])                  # a modification alone stays denied
+
+    def test_receipt_and_draft_conditions(self):
+        self.denied("NO_TRUSTED_RECEIPT", receipt=v.TrustedReceipts.empty())
+        diff = self.diff(self.ROWS)
+        for over, code in ((dict(kind="STACK"), "CLASS_MISMATCH"), (dict(head=OTHER), "RECEIPT_REFS_MISMATCH"),
+                           (dict(base=OTHER), "RECEIPT_REFS_MISMATCH"), (dict(diff=diff + b"x"), "RECEIPT_DIFF_MISMATCH"),
+                           (dict(file_list=self.ROWS[:2]), "RECEIPT_FILES_MISMATCH"), (dict(number=49), "NO_TRUSTED_RECEIPT")):
+            args = {"number": 48, "kind": "REVIEWED_TEMPLATE", "diff": diff, "file_list": self.ROWS, **over}
+            self.denied(code, receipt=receipts(make_receipt(**args)))
+        for pr in (dict(draft=True), dict(state="closed"), dict(merged=True)):
+            self.denied("PR_NOT_OPEN", **pr)
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)

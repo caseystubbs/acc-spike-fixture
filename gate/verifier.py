@@ -315,6 +315,17 @@ INC2A_FILES = MappingProxyType({
 })
 
 
+# Fifth reviewed template (witness log: one unmarked entry at a time). Exact set, this base and head only, and the exact raw diff.
+WITNESS_BASE = "1a61b81211d90c5af98402c6a8c97d82b110550f"
+WITNESS_HEAD = "fed057384bae333e66cc678497c01e5b7abb2c92"
+WITNESS_DIFF_SHA256 = "4f03d00f9f9c06c91ccb7d2e252152e70930fb834e02bef8ee5ab7f44d6414d4"
+WITNESS_FILES = MappingProxyType({
+    "acc/pgwitness.py": ("modified", "a9afeacf39582c875f7f40a79be3bc0177e27022ca29ffcfbd496882f2e071a8"),
+    "tests/test_witness_concurrency.py": ("added", "52b22c9aed01d89727873cd359d9a2a915fc2abe2bcbbebdac472bcbda529215"),
+    "witness/protocol.py": ("modified", "ad18374ed4aa4fa640e97267fa7f76d105c982ce74148c9fc27449b955ff9cca"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -339,7 +350,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(INC2A_FILES):
+    if set(parsed) == set(WITNESS_FILES):
+        files, refs = WITNESS_FILES, (WITNESS_BASE, WITNESS_HEAD)
+    elif set(parsed) == set(INC2A_FILES):
         files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
     elif set(parsed) == set(INTAKE_FILES):
         files, refs = INTAKE_FILES, (INTAKE_BASE, INTAKE_HEAD)
@@ -382,10 +395,12 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
+    if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
     # Re-read: base, head and state must not move between the reads above.
     base2, head2 = _check_pr(transport.get_pr(REPO, number), number)
     if (base2, head2) != (base, head) or transport.get_main_sha(REPO) != base:
