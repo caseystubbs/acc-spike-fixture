@@ -444,6 +444,50 @@ class SourceGateTemplate(WitnessTemplate):
     BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
 
 
+class DashboardTemplate(WitnessTemplate):
+    """The dashboard template: thirteen added files, exact refs, bytes and raw diff. Bodies and refs are stand-ins."""
+    PREFIX, NUMBER = "DASHBOARD", 59
+    ROWS = [(p, "added") for p in (
+            "dashboard/Dockerfile",
+            "dashboard/README.md",
+            "dashboard/__init__.py",
+            "dashboard/fixtures/demo.json",
+            "dashboard/github.py",
+            "dashboard/jobs.json",
+            "dashboard/railway.json",
+            "dashboard/server.py",
+            "dashboard/static/app.js",
+            "dashboard/static/index.html",
+            "dashboard/static/style.css",
+            "dashboard/status.py",
+            "tests/test_dashboard.py")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+    def test_a_different_raw_diff_is_denied_even_with_a_receipt_for_it(self):     # added files only: no "+y" to change
+        changed = self.diff(self.ROWS).replace(b"+x = 1\n", b"+z = 1\n", 1)
+        self.assertNotEqual(changed, self.diff(self.ROWS))
+        self.denied("TEMPLATE_DIFF_MISMATCH", diff=changed)
+
+    def test_wrong_head_base_or_status(self):
+        with mock.patch.object(v, "DASHBOARD_HEAD", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        with mock.patch.object(v, "DASHBOARD_BASE", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        self.denied("BASE_NOT_CURRENT", main=OTHER)
+        self.denied("BASE_REF", base_ref="claude/other")
+        self.denied("TEMPLATE_FILES_MISMATCH", rows=[(p, "modified") for p, _ in self.ROWS])
+
+    def test_missing_extra_and_mixed_sets_are_denied(self):
+        for drop in range(len(self.ROWS)):
+            self.assertFalse(self.decide(rows=self.ROWS[:drop] + self.ROWS[drop + 1:],
+                                         receipt=receipts(make_receipt(self.NUMBER, "REVIEWED_TEMPLATE", self.diff(self.ROWS),
+                                                                       self.ROWS))).allowed, drop)
+        for extra in (("dashboard/extra.py", "added"), ("acc/other.py", "added"), ("gate/verifier.py", "modified")):
+            self.denied("UNEXPECTED_FILES", rows=self.ROWS + [extra])
+        self.denied("WORKFLOW_PROHIBITED", rows=self.ROWS + [(".github/workflows/x.yml", "added")])
+        self.denied("UNEXPECTED_FILES", rows=[("dashboard/extra.py", "added")])   # no path is allowed by prefix
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)

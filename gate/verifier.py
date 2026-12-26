@@ -342,6 +342,28 @@ SOURCE_FILES = MappingProxyType({
 })
 
 
+# Seventh reviewed template (the read-only Project Dashboard, PR #59). Exact set of added files, this base and head only, and the
+# exact raw diff. No other file under dashboard/ is allowed by this or by any class.
+DASHBOARD_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
+DASHBOARD_HEAD = "3a10e770c9600fdbe4f956c52c91cf6766e750c1"
+DASHBOARD_DIFF_SHA256 = "1c066d84d97299c4f1a86373f3ae3137d099517652bc04f8ae2daf7c13e8621c"
+DASHBOARD_FILES = MappingProxyType({
+    "dashboard/Dockerfile": ("added", "7640784e99917525fdc0dc2740bc1b7849271505af103e4c13fb0d7ffcbf5a6d"),
+    "dashboard/README.md": ("added", "6ca424e1a3ee91b4a8a1203df983e6648900fa17afc7ef35f7ad08f1064f2330"),
+    "dashboard/__init__.py": ("added", "095d07ef164902890beb205cd94c688ad45ec52d62836805ee329bcafb231ab4"),
+    "dashboard/fixtures/demo.json": ("added", "873ae99c7df4f9ddddf2d001accd4f977f31fd976cf8479584ad59822a0a67fd"),
+    "dashboard/github.py": ("added", "ebb2f2cb5c3290d32fbe1f1d82da80157ee76ba78257f88432babd5e86b4d7c6"),
+    "dashboard/jobs.json": ("added", "cff42c258f98d082737e1023ef3ef1c2ef8b823bf40479d87a1a2d92c4766de8"),
+    "dashboard/railway.json": ("added", "a6b6f2a387d76df46ec1123bd397deca10ac763066032f6187ca444db837a69f"),
+    "dashboard/server.py": ("added", "c0b139ab48a8ac55c5368d5f07a475ea0b17f74b1d850753393ea174f193cd31"),
+    "dashboard/static/app.js": ("added", "0a76d8feac449dbaf60624b5dff54b3c83f4190b07f0b81ed1b1103e844c7211"),
+    "dashboard/static/index.html": ("added", "4f726e42faef2034d51652d0e34b36b0dc9c0889df64a70be153b7a8c5040d04"),
+    "dashboard/static/style.css": ("added", "f8823fd860597303aff11557fadf24fea0e4373d09f646495fd085c49aa4540c"),
+    "dashboard/status.py": ("added", "14d0e823ff78ba458dd29b6076bb5bb7a706d1407ceb87f6908b9361da8f465c"),
+    "tests/test_dashboard.py": ("added", "2760688fcb268009f83b6d2d52114aa8df57aabaa637e17097e929dd5cb092b7"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -366,7 +388,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(SOURCE_FILES):
+    if set(parsed) == set(DASHBOARD_FILES):
+        files, refs = DASHBOARD_FILES, (DASHBOARD_BASE, DASHBOARD_HEAD)
+    elif set(parsed) == set(SOURCE_FILES):
         files, refs = SOURCE_FILES, (SOURCE_BASE, SOURCE_HEAD)
     elif set(parsed) == set(WITNESS_FILES):
         files, refs = WITNESS_FILES, (WITNESS_BASE, WITNESS_HEAD)
@@ -413,13 +437,15 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
     if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(DASHBOARD_FILES) and hashlib.sha256(raw).hexdigest() != DASHBOARD_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")
     # Re-read: base, head and state must not move between the reads above.
     base2, head2 = _check_pr(transport.get_pr(REPO, number), number)
