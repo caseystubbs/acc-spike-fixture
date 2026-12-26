@@ -1,0 +1,12 @@
+# Private coordinator. Base: python 3.13.18-slim pinned by image-index digest. No secrets baked in. Runs as root because a
+# Railway volume is mounted root-owned; the service has no public endpoint.
+FROM --platform=linux/amd64 python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY deploy/requirements-coordinator.txt ./
+RUN pip install --require-hashes --only-binary=:all: -r requirements-coordinator.txt
+COPY acc/ acc/
+COPY integration/ integration/
+COPY witness/ witness/
+COPY deploy/ deploy/
+CMD ["python", "-B", "-m", "deploy.coordinator", "serve"]

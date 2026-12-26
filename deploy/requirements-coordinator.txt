@@ -1,0 +1,5 @@
+# Coordinator database driver, exact versions and hashes (linux x86_64, CPython 3.13 wheels). Never auto-updated.
+psycopg==3.3.11 \
+    --hash=sha256:df7bcaeacddfe33dd05bf8d83b1ea575af3a1f79346f6a675f5f78d32eccc94e
+psycopg-binary==3.3.11 \
+    --hash=sha256:d641d30966b584e9569cb9b05caa15d00d5555e976adef2235e6cbd3f4b573ee
