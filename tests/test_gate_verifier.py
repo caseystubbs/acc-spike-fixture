@@ -444,6 +444,15 @@ class SourceGateTemplate(WitnessTemplate):
     BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
 
 
+class JournalTemplate(WitnessTemplate):
+    """The manifest-and-journal template (seven paths), same conditions as the witness one."""
+    PREFIX, NUMBER = "JOURNAL", 54
+    ROWS = [("acc/DEV_TRANSPORT.md", "modified"), ("acc/devtransport.py", "modified"), ("acc/pgwitness.py", "modified"),
+            ("acc/runner.py", "modified"), ("acc/store.py", "modified"), ("tests/test_devtransport.py", "modified"),
+            ("tests/test_send_journal.py", "added")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+
 class Receipts(unittest.TestCase):
     def deny(self, t, r, code, n=12):
         d = v.verify_bootstrap(t, r, n)
