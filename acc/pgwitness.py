@@ -171,8 +171,12 @@ class WitnessedPgStore(pgstore.PgStore):
                 self._latch(d.code)
             raise
 
-    def _pend(self, db, kind, job, key, cents, session):
+    def _pend(self, db, kind, job, key, cents, session, *, stop=False):
+        """One entry at a time until it is MARKED (not merely witnessed): its writer must still read it back as the tail, so
+        another writer is refused, retryably and with nothing reserved. A stop fact (`stop`) is never refused; if it lands
+        inside another write, that writer fails closed."""
         rows = self._rows(db)
+        _need(stop or not any(r[7] == "PENDING_WITNESS" for r in rows), "WITNESS_BUSY")
         gen = len(rows) + 1
         prev = rows[-1][6] if rows else wp.GENESIS
         digest = wp.entry_hash(prev, gen, kind, job, key, cents, session)
@@ -238,7 +242,7 @@ class WitnessedPgStore(pgstore.PgStore):
         _need(self._started and isinstance(code, str) and code.isidentifier(), "BAD_ARGUMENTS")
         with pgstore.PgStore._tx(self) as db:
             db.execute("insert into whalt values(1, %s) on conflict do nothing" % ("'OPERATOR_" + code + "'",))
-            self._pend(db, "halt", job, f"halt:{code}", 0, "-")
+            self._pend(db, "halt", job, f"halt:{code}", 0, "-", stop=True)
         try:
             self._witness_it(self._pending, "DONE")
         except AdapterDenied:
@@ -314,7 +318,7 @@ class WitnessedPgStore(pgstore.PgStore):
                     w = None
                 ok = wp.check_consistency(self._rows(db), w) is None
             if ok:
-                self._pend(db, kind, job, key, 0, session)
+                self._pend(db, kind, job, key, 0, session, stop=True)
                 box.append(self._pending)
             else:
                 box.append(None)
