@@ -1,0 +1,35 @@
+name: acc-p1f-preflight
+# Free and repeatable: no message is ever sent to a model. Checks the existing keys, models, App permissions and an inert session.
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: acc-p1f-preflight
+jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: acc-trusted
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: app token (proves the App can still be scoped to contents and pull requests)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.ACC_APP_ID }}
+          private-key: ${{ secrets.ACC_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: test container
+        run: docker run --rm --network none python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 python -c "print('ok')"
+      - name: providers
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: python -B -m p1f.controller preflight
