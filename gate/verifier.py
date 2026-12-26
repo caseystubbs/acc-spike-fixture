@@ -367,20 +367,20 @@ DASHBOARD_FILES = MappingProxyType({
 # Eighth reviewed template (dashboard project discovery, PR #62). Exactly these modified and added files, this base and head only,
 # and the exact raw diff. No path under dashboard/ or tests/ is allowed by prefix.
 DISCOVERY_BASE = "4947623cb2f1dd4b13c6d1e5fea46e9af8534995"
-DISCOVERY_HEAD = "18009f39472e767390f7fca72d6b100e3f23cc98"
-DISCOVERY_DIFF_SHA256 = "476c3ebdffae79b5fbef0360fa65f9974fd598a76da6c6e39b3da990bd65dd67"
+DISCOVERY_HEAD = "b75325e9c8ba839b989a136f35aae242f7ef7680"
+DISCOVERY_DIFF_SHA256 = "1e12f33d09f1a478099d074e7c1de80afd9eb1d9a6897fcba2c13e655527913b"
 DISCOVERY_FILES = MappingProxyType({
-    "dashboard/README.md": ("modified", "b27c3771f44c0d82f33aeed919eaae6eda5cd353a2eccca155d9551f97c61119"),
-    "dashboard/discover.py": ("added", "950916224b9d698e9dcde987207c14e886323f1d1d5b39628633a804207aa58c"),
-    "dashboard/fixtures/discovery.json": ("added", "c77cfa99a25e3bfb69ae79fd14ad7ef5b20cfa8ec0afeeda5eb192b510f444a9"),
-    "dashboard/github.py": ("modified", "5f9faed4562a16ee4dbfef5fc6438b22290321f07cd6297b8c48f7a4b98ddecf"),
-    "dashboard/server.py": ("modified", "e63ee1810fdfe7f65b7ea8c3f64e96d960be85d11bab1702c26126bc8a2c3937"),
-    "dashboard/static/app.js": ("modified", "2a5ddb4258b05761f59e89cba62de3328475bdeb05821653f055ca2914f0f4a8"),
+    "dashboard/README.md": ("modified", "7946b09de604ec82e7b054676b8cfb114144cf088f9723fc3edd8517073eed0d"),
+    "dashboard/discover.py": ("added", "333c5dc25c6681d8358ccd2c2d448dde3504b04c2b7170f27baa4389ac47ca44"),
+    "dashboard/fixtures/discovery.json": ("added", "e22ba3042e34e66237ca1847e5e75bd122679090fb0206bfae98f05c07c272f5"),
+    "dashboard/github.py": ("modified", "4db7dae60d5292d80877d719061243063cc0aa8ecbc7088000fadb1201fdee92"),
+    "dashboard/server.py": ("modified", "5ebc874016f2d6f45e6d234914b21fdc606b64ffd12d18970cd8145d48f89628"),
+    "dashboard/static/app.js": ("modified", "85830d41df26e89e5adb2de46ab96df00064dbb3a2b3d0bcc24e5c4c8520f117"),
     "dashboard/static/index.html": ("modified", "00238ac86623f0f55f7a5a7fd8fcab69c31020850245636c41e3b3fe4eebef5b"),
     "dashboard/static/style.css": ("modified", "6bb217e0e5fbe601435f7ed7675f088f8d53e1e9c348f727b4b85c0ea5c579a8"),
-    "dashboard/status.py": ("modified", "db9dfac0f1e1d0f53adb584c48ddbe851317526885dc072c9981a3d616562589"),
+    "dashboard/status.py": ("modified", "41eba81dce479ddd0c59783914017df40362d2e96f6bd6ea7fc61181d63439fc"),
     "tests/test_dashboard.py": ("modified", "74f9bcbcd1ac2d42675139cf29f693b9b868008c8f4b2a69aafd3c7c666f6db8"),
-    "tests/test_dashboard_discovery.py": ("added", "d4db56d73587b4ee9136667ee720f7fa477dd227f57895b38adcb482684da6cd"),
+    "tests/test_dashboard_discovery.py": ("added", "82a605baa90c36415c1c32171571873fcf63104bb92dc8655cc75e1b51199102"),
 })
 
 
