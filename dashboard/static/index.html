@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Project Dashboard</h1>
+      <button id="refresh" type="button">Refresh</button>
+    </header>
+    <p id="testdata" class="banner test" hidden>TEST DATA. These jobs are examples, not real work.</p>
+    <p id="error" class="banner error" role="alert" hidden></p>
+    <p id="updated" class="muted">Loading…</p>
+    <ul class="counts">
+      <li><strong id="active">–</strong><span>Active</span></li>
+      <li><strong id="awaiting">–</strong><span>Awaiting review</span></li>
+      <li><strong id="completed">–</strong><span>Completed</span></li>
+    </ul>
+    <p id="unknown" class="muted" hidden></p>
+    <p id="empty" class="muted" hidden>No jobs are tracked yet.</p>
+    <table id="table" hidden>
+      <thead><tr><th>Job</th><th>Stage</th><th>Owner</th><th>Last status / next action</th><th>Links</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
