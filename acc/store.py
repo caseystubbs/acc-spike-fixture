@@ -26,10 +26,78 @@ from . import broker
 from .agent import AdapterDenied, _need
 
 LEASE_SECONDS = 120
+LOCAL_STEPS = frozenset({"verified"})       # send-journal facts that no request and no answer stand behind
 TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "NEEDS_HUMAN", "PAUSED", "EXPIRED"})
 _JOB = re.compile(r"job-[0-9]{1,9}")
 _SHA64 = re.compile(r"[0-9a-f]{64}")
 _IDEM = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+
+# -- what a send-journal row may hold, exactly ----------------------------------------------------------------------------
+_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")                                   # a provider's or workspace's identifier
+_SHA40 = re.compile(r"[0-9a-f]{40}")
+_EVENTS = re.compile(r"/v1/sessions/([A-Za-z0-9_-]{1,80})/events")
+_PATHS = {"source": "/v1/files", "environment": "/v1/environments", "agent": "/v1/agents", "session": "/v1/sessions",
+          "message": None, "interrupt": None}                              # None: the events of one session
+_AFTER = {"environment": "source", "agent": "environment", "session": "agent", "verified": "session", "message": "verified"}
+
+
+def _is(pattern, v):
+    return type(v) is str and pattern.fullmatch(v) is not None
+
+
+def _keys(v, *names):
+    return type(v) is dict and set(v) == set(names)
+
+
+def _scope_ok(v):
+    return _keys(v, "contract", "workspace", "manifest") and _is(_SHA64, v["contract"]) \
+        and _is(_ID, v["workspace"]) and _is(_SHA64, v["manifest"])
+
+
+def _request_ok(step, v):
+    if not (_keys(v, "method", "path", "body_sha256", "bytes") and v["method"] == "POST" and _is(_SHA64, v["body_sha256"])
+            and type(v["bytes"]) is int and v["bytes"] >= 0 and type(v["path"]) is str):
+        return False
+    return v["path"] == _PATHS[step] if _PATHS[step] else _EVENTS.fullmatch(v["path"]) is not None
+
+
+def _answer_ok(step, v):
+    if step == "source":
+        if not (_keys(v, "receipt", "bytes") and type(v["bytes"]) is int and v["bytes"] > 0):
+            return False
+        r = v["receipt"]
+        return _keys(r, "base_sha", "archive_sha256", "file_id", "probe_path", "probe_sha256", "files") \
+            and _is(_SHA40, r["base_sha"]) and _is(_SHA64, r["archive_sha256"]) and _is(_ID, r["file_id"]) \
+            and type(r["probe_path"]) is str and 0 < len(r["probe_path"]) <= 200 and _is(_SHA64, r["probe_sha256"]) \
+            and type(r["files"]) is int and r["files"] >= 1
+    if step == "message":
+        return v is True
+    return step in ("environment", "agent", "session") and _is(_ID, v)      # a stop has no recorded answer
+
+
+def _send_row(step, state, text):
+    """One row's record if every field has exactly its type and its state agrees, else None."""
+    try:
+        got = json.loads(text)
+        if not (type(got) is dict and _is(_IDEM, got.get("holder"))):
+            return None
+        if step == "verified":
+            v = got.get("local")
+            ok = state == "DONE" and _keys(got, "local", "holder") and _keys(v, "scope", "value") \
+                and _scope_ok(v["scope"]) and _is(_ID, v["value"])
+        else:
+            done = "receipt" in got
+            i = got.get("intent")
+            ok = step in _PATHS and _keys(got, "intent", "holder", *(("receipt",) if done else ())) \
+                and state in (("DONE",) if done else ("STARTED", "AMBIGUOUS")) \
+                and _keys(i, "scope", "value", "request") and i["value"] is True and _scope_ok(i["scope"]) \
+                and _request_ok(step, i["request"])
+            if ok and done:
+                r = got["receipt"]
+                ok = _keys(r, "scope", "value") and r["scope"] == i["scope"] and _answer_ok(step, r["value"])
+        return got if ok else None
+    except Exception:  # noqa: BLE001  unparsable or nested beyond reading
+        return None
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,23}")
 _SCHEMA = """
 create table if not exists meta(key text primary key, value text not null);
@@ -134,15 +202,18 @@ class Store:
 
     # -- admission of an external change --------------------------------------------------------------------------------
 
-    def admit(self, lease, clock, open_, done=()):
+    def admit(self, lease, clock, open_, done=(), send=None):
         """One transaction under the writer lock, immediately before an external change: the trusted clock is read only after
         the lock (and, on the witnessed store, the witness) has been waited for; then the lease and its fence, the halt,
         cancellation and deadline; then exactly these records. `open_` is (kind, key) of attempts STARTED in this epoch;
-        `done` is (kind, key, result) of attempts finished in this epoch with exactly that result, also in the checkpoint."""
-        with self._tx() as db:
-            self._admit_rows(db, lease, clock, open_, done)
+        `done` is (kind, key, result) of attempts finished in this epoch with exactly that result, also in the checkpoint;
+        `send` is (step, intent) of the one request about to be written, whose intent must be open exactly as given."""
+        def run():
+            with self._tx() as db:
+                self._admit_rows(db, lease, clock, open_, done, send)
+        self._checked(lease.job_id, run)
 
-    def _admit_rows(self, db, lease, clock, open_, done):
+    def _admit_rows(self, db, lease, clock, open_, done, send=None):
         now = clock.now()
         self._tick(db, now)
         job = self._fence(db, lease, now)
@@ -158,6 +229,129 @@ class Store:
             _need(a is not None and a["state"] == "DONE" and a["epoch"] == lease.epoch and a["result"] is not None
                   and json.loads(a["result"]) == result and json.loads(job["data"]).get(kind) == result,
                   "SOURCE_RECEIPT_MISMATCH")
+        if send is not None:
+            step, body = send
+            self._sends_intact(db, lease.job_id)
+            a = row("send", step)
+            _need(a is not None and a["state"] == "STARTED" and a["epoch"] == lease.epoch
+                  and json.loads(a["result"]) == {"intent": body, "holder": lease.owner}, "JOURNAL_MISMATCH")
+
+    # -- outbound write intents and receipts ------------------------------------------------------------------------------
+    # One row per (job, step) in the existing attempts table (kind "send", free, so no schema or spend change): the intent is
+    # written before the request, the receipt after the response. A row without a receipt is unknown and is never re-sent.
+    # A local fact (LOCAL_STEPS) has no request and its own shape. A missing or malformed record is a sticky stop.
+
+    def _checked(self, job_id, fn):
+        try:
+            return fn()
+        except AdapterDenied as d:
+            if d.code == "JOURNAL_MISMATCH":
+                self._journal_fault(job_id)                        # after the failed transaction has rolled back
+            raise
+
+    def _journal_fault(self, job_id):
+        with self._tx() as db:
+            db.execute("update jobs set halt=coalesce(halt,'JOURNAL_MISMATCH') where job_id=?", (job_id,))
+
+    def _add_send(self, lease, clock, step, state, record):
+        def run():
+            with self._tx() as db:
+                now = clock.now()
+                self._tick(db, now)
+                self._fence(db, lease, now)
+                self._sends_intact(db, lease.job_id)
+                _need(db.execute("select 1 from attempts where job_id=? and kind='send' and akey=?",
+                                 (lease.job_id, step)).fetchone() is None, "ALREADY_RECORDED")
+                db.execute("insert into attempts(job_id, kind, akey, state, provider, reserved, counted, epoch, result) "
+                           "values(?,'send',?,?,'none',0,0,?,?)",
+                           (lease.job_id, step, state, lease.epoch, json.dumps(record, sort_keys=True)))
+                self._shaped(db, lease.job_id)                 # nothing is written that could not be read back
+        self._checked(lease.job_id, run)
+
+    def send_intent(self, lease, clock, step, body) -> None:
+        _need(type(step) is str and _IDEM.fullmatch(step) and step not in LOCAL_STEPS and type(body) is dict, "BAD_ATTEMPT")
+        self._add_send(lease, clock, step, "STARTED", {"intent": body, "holder": lease.owner})
+
+    def send_note(self, lease, clock, step, body) -> None:
+        """A fact established here, with no request of its own. It never stands for a provider's answer."""
+        _need(step in LOCAL_STEPS and type(body) is dict, "BAD_ATTEMPT")
+        self._add_send(lease, clock, step, "DONE", {"local": body, "holder": lease.owner})
+
+    def send_receipt(self, lease, clock, step, body, intent=None) -> None:
+        """Associate the response with its intent: same holder, same epoch, once, and (`intent`) the one that was sent. An
+        answer never creates the intent it lacks."""
+        _need(type(body) is dict, "BAD_ATTEMPT")
+
+        def run():
+            with self._tx() as db:
+                now = clock.now()
+                self._tick(db, now)
+                self._fence(db, lease, now, stop=False)
+                self._sends_intact(db, lease.job_id)
+                a = db.execute("select state, epoch, result from attempts where job_id=? and kind='send' and akey=?",
+                               (lease.job_id, step)).fetchone()
+                _need(a is not None, "JOURNAL_MISMATCH")
+                got = json.loads(a["result"])
+                _need(a["state"] == "STARTED" and a["epoch"] == lease.epoch and got["holder"] == lease.owner,
+                      "ATTEMPT_NOT_OPEN")
+                _need(intent is None or got["intent"] == intent, "JOURNAL_MISMATCH")
+                db.execute("update attempts set state='DONE', actual=0, result=? where job_id=? and kind='send' and akey=?",
+                           (json.dumps({**got, "receipt": body}, sort_keys=True), lease.job_id, step))
+                self._shaped(db, lease.job_id)
+        self._checked(lease.job_id, run)
+
+    def send_record(self, job_id, step):
+        """(intent or None, receipt or local fact or None), or None if nothing was ever written. Bad records raise."""
+        def run():
+            with self._tx() as db:
+                return self._sends_intact(db, job_id).get(step)
+        got = self._checked(job_id, run)
+        return None if got is None else (got.get("intent"), got.get("receipt", got.get("local")))
+
+    def _sends_intact(self, db, job_id):
+        """{step: record} of the job's rows, checked. The witnessed store also compares them with its chain."""
+        return self._shaped(db, job_id)
+
+    def _shaped(self, db, job_id):
+        """Every row exactly typed, and the rows agreeing: one scope, each step after the answered one before it, one
+        session. This is consistency only: a well-formed older value, or the loss of the newest rows, passes it."""
+        out = {}
+        for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send'", (job_id,)).fetchall():
+            got = _send_row(a["akey"], a["state"], a["result"])
+            _need(got is not None, "JOURNAL_MISMATCH")
+            out[a["akey"]] = got
+        scopes = [g["local" if "local" in g else "intent"]["scope"] for g in out.values()]
+        _need(all(s == scopes[0] for s in scopes), "JOURNAL_MISMATCH")
+        for step in out:
+            before = _AFTER.get(step)
+            _need(before is None or before in out and (before == "verified" or "receipt" in out[before]), "JOURNAL_MISMATCH")
+        session = out.get("session", {}).get("receipt", {}).get("value")
+        _need("verified" not in out or out["verified"]["local"]["value"] == session, "JOURNAL_MISMATCH")
+        for step in ("message", "interrupt"):
+            if step in out and session is not None:
+                _need(_EVENTS.fullmatch(out[step]["intent"]["request"]["path"]).group(1) == session, "JOURNAL_MISMATCH")
+        return out
+
+    def send_identity(self, job_id):
+        """[(scope, session id)] from whichever of the session receipt, the verified note and the message intent are well
+        formed each on its own. Only for choosing what a stop may name: no cross-record check, nothing latched."""
+        out = []
+        with self._tx() as db:
+            for a in db.execute("select akey, state, result from attempts where job_id=? and kind='send' "
+                                "and akey in ('session','verified','message')", (job_id,)).fetchall():
+                got = _send_row(a["akey"], a["state"], a["result"])
+                if got is None or not self._chained(db, job_id, a["akey"], got):
+                    continue
+                if a["akey"] == "message":
+                    i = got["intent"]
+                    out.append((i["scope"], _EVENTS.fullmatch(i["request"]["path"]).group(1)))
+                elif a["akey"] == "verified" or "receipt" in got:
+                    v = got["local" if a["akey"] == "verified" else "receipt"]
+                    out.append((v["scope"], v["value"]))
+        return out
+
+    def _chained(self, db, job_id, step, got):
+        return True                                            # nothing to compare with outside this database
 
     # -- jobs ----------------------------------------------------------------------------------------------------------
 

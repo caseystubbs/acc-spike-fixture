@@ -139,17 +139,19 @@ class Runner:
     def cancel(self, job_id):
         self.store.cancel(job_id)
 
-    def may_send(self):
+    def may_send(self, send=None):
         """For a developer adapter that makes several provider changes in one operation: None only if the effect gate and
         `_moment` admit one now, otherwise a fixed code. Ask it immediately before the bytes of each change are written."""
         if self._sending is None:
             return "NOT_ADMITTED"
+        if send is None and getattr(self.dev, "manifest_epoch", None) is not None:
+            return "NO_SEND_INTENT"                                # an adapter with a journal must name the recorded request
         try:
-            return self.effects.call("provider_developer", self._moment, *self._sending)
+            return self.effects.call("provider_developer", self._moment, *self._sending, send)
         except activation.EffectDenied as x:
             return x.code
 
-    def _moment(self, phase, source):
+    def _moment(self, phase, source, send=None):
         """One durable admission (`Store.admit`) for this phase: the upload needs its own open record, the paid start needs the
         exact recorded receipt, and both need the open paid reservations. Anything unreadable raises, which denies."""
         lease = self._lease
@@ -159,6 +161,8 @@ class Runner:
         if getattr(self.dev, "cumulative_cents", None) is not None:
             open_.append(("settle", "0"))
         try:
+            epoch = getattr(self.dev, "manifest_epoch", None)          # an approval names the one lease epoch it is for
+            _need(epoch is None or epoch == lease.epoch, "MANIFEST_EPOCH_MISMATCH")
             if phase == "upload":
                 open_.append(("source", "1"))
             elif getattr(self.dev, "prepare_source", None) is not None:
@@ -166,7 +170,7 @@ class Runner:
                 review.source_digest(source)
                 _need(source["base_sha"] == self._job.base_sha, "SOURCE_RECEIPT_MISMATCH")
                 done.append(("source", "1", source))
-            self.store.admit(lease, self.clock, open_, done)
+            self.store.admit(lease, self.clock, open_, done, send=send)
         except AdapterDenied as d:
             return d.code
         return None
@@ -207,12 +211,27 @@ class Runner:
         try:
             d = self.store.job(job_id)["data"]
             sid, key = d.get("session_id"), str(d.get("revisions", 0))
+            if not sid:
+                self._stop_unsaved()
+                return
             a = self.store.get_attempt(job_id, "settle", key)
-            if not sid or a is None or a["state"] != "STARTED" or a["epoch"] != lease.epoch:
+            if a is None or a["state"] != "STARTED" or a["epoch"] != lease.epoch:
                 return                                           # nothing running that is ours, or already resolved once
             self._abandon(lease, job_id, sid, key, True, None)
         except Exception:  # noqa: BLE001  the stop code being reported must survive a failed cleanup
             pass
+
+    def _stop_unsaved(self):
+        """A paid turn may be running whose session id was never saved. Only the developer adapter can say which one, exactly
+        or not at all. One best-effort stop through the gate. False if it was due and not sent."""
+        stop = getattr(self.dev, "stop_unsaved", None)
+        if stop is None:
+            return True
+        try:
+            self.effects.call("provider_developer", stop)
+        except Exception:  # noqa: BLE001  refused, unknown or failed: a person has to look
+            return False
+        return True
 
     def _reserve_settle(self, lease, key):
         """Reserve the settle cost with the paid turn, before the session can exist. Returns True when reserved."""
@@ -243,7 +262,7 @@ class Runner:
         try:
             prior = self._existing(job_id, "develop", "1")
         except _Unfinished:
-            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT")
+            return ("NEEDS_HUMAN", "AMBIGUOUS_ATTEMPT" if self._stop_unsaved() else "STOP_NOT_SENT")
         if prior is None:
             held = self._reserve_settle(lease, "0")
             try:
@@ -265,11 +284,16 @@ class Runner:
             except activation.EffectDenied as x:                 # the gate guarantees nothing was issued: close both at zero cost
                 return self._not_issued(lease, held, x)
             except Exception:  # noqa: BLE001
+                stopped = self._stop_unsaved()                   # first: it must not depend on the store accepting more
                 self.store.mark_ambiguous(lease, self.clock.now(), "develop", "1")
-                return ("NEEDS_HUMAN", "DEVELOP_AMBIGUOUS")
-            fin = self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"session_id": sid, "source": d.get("source")},
-                                            actual_cents=got.get("cost_cents"))
-            self._save(lease, d, step="COLLECT", session_id=sid)
+                return ("NEEDS_HUMAN", "DEVELOP_AMBIGUOUS" if stopped else "STOP_NOT_SENT")
+            try:
+                fin = self.store.finish_attempt(lease, self.clock.now(), "develop", "1", result={"session_id": sid, "source": d.get("source")},
+                                                actual_cents=got.get("cost_cents"))
+                self._save(lease, d, step="COLLECT", session_id=sid)
+            except Exception:
+                self._stop_unsaved()                             # running, and its id did not get saved
+                raise
             return self._cost_stop(fin)
         self._save(lease, d, step="COLLECT", session_id=prior["session_id"])
         return None
