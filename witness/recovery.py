@@ -16,6 +16,7 @@ The adapter cannot prove that an implementation is honest: a production implemen
 from dataclasses import dataclass
 
 from .protocol import WitnessRejected, WitnessUnavailable
+from .wire import held
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,10 @@ class RecoveryWitness:
             raise WitnessUnavailable()                       # either side rolled back, ahead, damaged or malformed
         return external
 
+    def held(self):
+        """Is there a hold on the independent chain, read now. Unavailable is not "no"."""
+        return held(self.independent())
+
     def recover(self, grant):
         """Ask the witness service to use a recovery grant; only it can check one."""
         self._call(self._external.recover, grant)
@@ -75,8 +80,12 @@ class RecoveryWitness:
     def anchored(self):
         return self._anchor.read_all()
 
+    def note(self, gen, digest):
+        """Adoption only: copy into the anchor an entry already read back from the independent chain."""
+        self._anchor.append(gen, digest)
+
     def mirror(self, gen, digest):
-        """Adoption only: an entry the database and anchor already hold, added to the independent chain."""
+        """Adoption only: an entry the database already holds, added to the independent chain."""
         self.attest()
         self._call(self._external.append, gen, digest)
 

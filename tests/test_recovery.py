@@ -14,8 +14,13 @@ from tests import chain_mock
 from tests import test_dispatch as td
 from witness import protocol as wp
 from witness import wire
+from witnesslink import service
 
 NOW = 1_800_000_000
+
+
+class Death(BaseException):
+    """The process dies here: nothing after this line runs, and its database connection is gone."""
 
 
 @unittest.skipUnless(td.REAL and td.pl.shared(), "UNRUN: needs ACC_PG_DRIVER=psycopg and a local PostgreSQL")
@@ -328,6 +333,288 @@ class Recovery(td.Harness):
         self.sql("insert into coord.whalt values(1,'X')")
         refused("LEDGER_NOT_CLEAN")
         self.assertEqual(self.chain.entries, [])
+
+    # -- the final adoption entry ---------------------------------------------------------------------------------------------
+
+    def adopter(self):
+        return self.store(self.connect("acc_runtime"))
+
+    def bind_sends(self):
+        """Count the writes of the final entry, whatever becomes of them."""
+        sends, real, n = [], self.chain.append, len(self.sql("select 1 from coord.wlog")) + 1
+
+        def append(gen, digest):
+            if gen == n:
+                sends.append(gen)
+            real(gen, digest)
+        self.chain.append = append
+        return sends
+
+    def interrupted_at(self, boundary):
+        """Run `adopt` on a deployed-style ledger and stop it at one boundary of the final entry."""
+        self.as_deployed()
+        sends = self.bind_sends()
+        n = len(self.sql("select 1 from coord.wlog")) + 1
+        append, read, note = self.chain.append, self.chain.read_all, anchor.VolumeAnchor.append
+        s = self.adopter()
+
+        def die(*a):
+            raise Death()
+        if boundary == "committed, not sent":
+            self.chain.append = lambda gen, digest: die() if gen == n else append(gen, digest)
+        elif boundary == "sent, not read back":
+            def sent(gen, digest):
+                append(gen, digest)
+                if gen == n:
+                    die()
+            self.chain.append = sent
+        elif boundary == "read back, anchor not written":
+            anchor.VolumeAnchor.append = lambda a, gen, digest: die()
+        elif boundary == "anchor written, not marked":
+            def noted(a, gen, digest):
+                note(a, gen, digest)
+                die()
+            anchor.VolumeAnchor.append = noted
+        elif boundary in ("mark fails", "commit uncertain"):
+            def kill():
+                self.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname='%s' and usename='acc_runtime'"
+                         % self.db, db="postgres")
+            if boundary == "mark fails":
+                def noted(a, gen, digest):
+                    note(a, gen, digest)
+                    kill()
+                anchor.VolumeAnchor.append = noted
+            else:
+                execute, marked = s._db.execute, []
+
+                def killing(sql, args=()):
+                    if sql == "commit" and marked:
+                        kill()
+                    r = execute(sql, args)
+                    if sql.startswith("update wlog set state='DONE'"):
+                        marked.append(1)
+                    return r
+                s._db.execute = killing
+        try:
+            with self.assertRaises((Death, AdapterDenied)):
+                s.adopt()
+        finally:
+            anchor.VolumeAnchor.append, self.chain.append = note, append
+        s.close()
+        return n, sends
+
+    BOUNDARIES = {"committed, not sent": 0, "sent, not read back": 1, "read back, anchor not written": 1,
+                  "anchor written, not marked": 1, "mark fails": 1, "commit uncertain": 1}
+
+    def reconciles(self, boundary, sent_before):
+        n, sends = self.interrupted_at(boundary)
+        self.assertEqual(len(sends), sent_before)
+        before = self.sql("select gen, hash, state from coord.wlog order by gen")
+        self.assertEqual(before[-1][2], "PENDING_WITNESS")
+        self.assert_admits_nothing(self.open(), "ADOPTION_UNFINISHED")
+        self.assertEqual(self.sql("select count(*) from coord.whalt")[0][0], 0)          # not latched: it can be finished
+        again = self.bind_sends_at(n)
+        self.adopter().adopt()
+        self.assertEqual(len(again), 1 - sent_before)                   # sent only if the chain showed it was never received
+        after = self.sql("select gen, hash, state from coord.wlog order by gen")
+        self.assertEqual(after, before[:-1] + [(n, before[-1][1], "DONE")])                 # nothing reset or added
+        self.assertEqual(self.chain.entries, [(g, h) for g, h, _ in after])
+        s, halt = self.open()
+        self.assertIsNone(halt)
+        self.assertTrue(s.is_cancelled("job-45"))
+        self.denied("DUPLICATE_START", self.claim, s, "job-44")
+
+    def bind_sends_at(self, n):
+        sends, real = [], self.chain.append
+
+        def append(gen, digest):
+            if gen == n:
+                sends.append(gen)
+            real(gen, digest)
+        self.chain.append = append
+        return sends
+
+    def test_interrupted_after_the_commit_before_the_send(self):
+        self.reconciles("committed, not sent", 0)
+
+    def test_interrupted_after_the_send_before_the_read_back(self):
+        self.reconciles("sent, not read back", 1)
+
+    def test_interrupted_after_the_read_back_before_the_anchor(self):
+        self.reconciles("read back, anchor not written", 1)
+
+    def test_interrupted_after_the_anchor_before_the_mark(self):
+        self.reconciles("anchor written, not marked", 1)
+
+    def test_the_mark_itself_fails(self):
+        self.reconciles("mark fails", 1)
+
+    def test_the_final_commit_is_uncertain(self):
+        self.reconciles("commit uncertain", 1)
+
+    def test_an_uncertain_answer_is_settled_only_by_reading(self):
+        self.as_deployed()
+        n = len(self.sql("select 1 from coord.wlog")) + 1
+        real_read, real_append = self.chain.read_all, self.chain.append
+        for fault in ("refused", "dropped"):                             # not applied, whatever the writer was told
+            self.chain.append = lambda g, d, fault=fault: self.faulty(fault, real_append, g, d, n)
+            self.denied("ADOPTION_UNFINISHED", self.adopter().adopt)
+            self.assertEqual(len(self.chain.entries), n - 1)
+        reads = []
+
+        def blind(gen, digest):
+            real_append(gen, digest)
+            if gen == n:
+                self.chain.down = True                                   # applied; the writer cannot see it
+        self.chain.append = blind
+        self.denied("ADOPTION_UNFINISHED", self.adopter().adopt)
+        self.chain.down = False
+        sends = self.bind_sends_at(n)
+        self.adopter().adopt()
+        self.assertEqual((sends, len(self.chain.entries)), ([], n))
+        self.denied("ALREADY_ADOPTED", self.adopter().adopt)
+
+    def faulty(self, fault, real, gen, digest, n):
+        if gen == n:
+            self.chain.fail_append = fault
+        try:
+            real(gen, digest)
+        finally:
+            self.chain.fail_append = None
+
+    def test_a_lost_answer_is_resolved_in_the_same_run(self):
+        self.as_deployed()
+        n = len(self.sql("select 1 from coord.wlog")) + 1
+        real = self.chain.append
+        self.chain.append = lambda g, d: self.faulty("lost", real, g, d, n)
+        self.adopter().adopt()
+        self.assertEqual(self.sql("select state from coord.wlog order by gen desc limit 1")[0][0], "DONE")
+        self.assertEqual(len(self.chain.entries), n)
+
+    def test_reconciliation_refuses_a_chain_or_anchor_that_is_not_this_ledgers(self):
+        n, _ = self.interrupted_at("committed, not sent")
+        sends = self.bind_sends_at(n)
+        self.chain.entries.append((n, "d" * 64))
+        self.denied("ADOPTION_CONFLICT", self.adopter().adopt)
+        self.chain.entries.pop()
+        short = self.chain.entries.pop()
+        self.denied("ADOPTION_CONFLICT", self.adopter().adopt)
+        self.chain.entries.append(short)
+        with open(self.anchor, "rb") as f:
+            good = f.read()
+        with open(self.anchor, "wb") as f:
+            f.write(good.split(b"\n")[0] + b"\n")
+        self.denied("ANCHOR_DISAGREES", self.adopter().adopt)
+        self.assertEqual(self.sql("select state from coord.wlog order by gen desc limit 1")[0][0], "PENDING_WITNESS")
+        self.assertEqual(sends, [n])                                     # the anchor was judged after the one send
+        with open(self.anchor, "wb") as f:
+            f.write(good)
+        self.adopter().adopt()
+        self.assertEqual(sends, [n])
+
+    def test_two_reconciliations_at_once_send_the_entry_once(self):
+        n, _ = self.interrupted_at("committed, not sent")
+        sends, got = self.bind_sends_at(n), []
+        stores = [self.adopter(), self.adopter()]
+
+        def go(s):
+            try:
+                s.adopt()
+                got.append("ok")
+            except AdapterDenied as e:
+                got.append(e.code)
+        ts = [threading.Thread(target=go, args=(s,)) for s in stores]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(sends, [n])
+        self.assertIn(sorted(got), (["ALREADY_ADOPTED", "ok"], ["ok", "ok"]))
+
+    # -- holds ----------------------------------------------------------------------------------------------------------------
+
+    def running_job(self):
+        s, _ = self.open()
+        lease = s.claim("job-1", "k1", "w", NOW, contract_sha256="c" * 64, timeout_seconds=3600, budget_cents=150)
+        s.attempt(lease, NOW, "develop", "1", provider="anthropic", cents=60)
+        self.assertIsNone(s.check(lease, NOW))
+        return s, lease
+
+    def test_a_hold_stops_a_running_job_and_every_later_admission_and_keeps_its_cost(self):
+        s, lease = self.running_job()
+        self.assertTrue(service.hold(self.chain))
+        self.assertEqual(s.check(lease, NOW), "OPERATOR_HOLD")          # the step check of running work
+        self.denied("OPERATOR_HOLD", s.attempt, lease, NOW, "review", "1", provider="openai", cents=10)
+        self.denied("OPERATOR_HOLD", self.claim, s, "job-2")
+        s.finish_attempt(lease, NOW, "develop", "1", result={"ok": True}, actual_cents=25)     # what ran is still recorded
+        self.assertEqual(s.spend()["total_cents"], 25)
+        with self.assertRaises(AdapterDenied):
+            s.seal()
+        s.close()
+        self.assert_admits_nothing(self.open(), "OPERATOR_HOLD")
+
+    def test_a_hold_denies_the_very_next_admission_by_name(self):
+        s, lease = self.running_job()
+        self.assertTrue(service.hold(self.chain))
+        self.denied("OPERATOR_HOLD", s.attempt, lease, NOW, "review", "1", provider="openai", cents=10)
+        self.assertEqual(s.integrity_halt(), "OPERATOR_HOLD")
+        self.assertEqual(s.spend()["total_cents"], 60)
+
+    def test_a_hold_that_lands_during_an_admission_refuses_it(self):
+        s, _ = self.open()
+        lease = self.claim(s)
+        real, calls = self.chain.append, []
+
+        def append(gen, digest):
+            calls.append(gen)
+            if len(calls) == 2:                                          # between the attempt entry and its effect start
+                self.chain.append = real
+                service.hold(self.chain)
+            real(gen, digest)
+        self.chain.append = append
+        with self.assertRaises(AdapterDenied):
+            s.attempt(lease, NOW, "develop", "1", provider="anthropic", cents=60)
+        self.assertNotIn("EFFECT_STARTED", [r[0] for r in self.sql("select state from coord.wlog")])
+        self.assertEqual(s.spend()["total_cents"], 60)
+
+    def test_no_restore_and_no_grant_gets_past_a_hold(self):
+        s, _ = self.open()
+        self.claim(s)
+        snap = self.snapshot()
+        s = self.store_session_of(s)
+        self.chain.down = True
+        self.denied("STOP_NOT_DURABLE", s.cancel, "job-1")
+        with self.assertRaises(wp.WitnessUnavailable):
+            service.hold(self.chain)                                    # no false "held" during an outage
+        s.close()
+        self.chain.down = False
+        self.restore(snap)                                              # the refused cancel is gone
+        self.assertTrue(service.hold(self.chain))                       # the operator repeats the stop as a hold
+        for grant in (None, self.grant()):
+            s, halt = coordinator.open_store(self.connect("acc_runtime"), self.anchor, self.digest, self.chain, grant)
+            self.addCleanup(s.close)
+            self.assertEqual(halt, "OPERATOR_HOLD")
+        self.restore(snap)
+        self.assert_admits_nothing(self.open(), "OPERATOR_HOLD")
+
+    def test_a_hold_is_recorded_once_follows_a_racing_writer_and_is_read_not_assumed(self):
+        real = self.chain.append
+
+        def raced(gen, digest):
+            self.chain.append = real
+            real(gen, "e" * 64)                                          # someone else takes the generation
+            real(gen, digest)
+        self.chain.append = raced
+        n = len(self.chain.entries)
+        self.assertTrue(service.hold(self.chain))
+        self.assertEqual(len(self.chain.entries), n + 2)
+        self.assertTrue(service.hold(self.chain))
+        self.assertEqual(len(self.chain.entries), n + 2)
+        del self.chain.entries[n:]
+        self.chain.fail_append = "dropped"
+        self.assertFalse(service.hold(self.chain))
+        self.chain.fail_append = "lost"
+        self.assertTrue(service.hold(self.chain))
 
     # -- the witness itself ------------------------------------------------------------------------------------------------
 

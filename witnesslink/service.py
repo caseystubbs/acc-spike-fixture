@@ -3,6 +3,7 @@ append, recover), one request at a time. It signs nothing on request and cannot 
 exactly head+1 on the pinned chain. Listens on the private network only; never give it a public domain.
 
 `python -B -m witnesslink.service serve`   run the service
+`python -B -m witnesslink.service hold`    operator, inside this service's environment: stop all admission, for good
 `python -B -m witnesslink.service grant GEN HEAD_SHA256 MINUTES`   the recovery authority signs one grant, offline"""
 import errno
 import hmac
@@ -14,7 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from witness import wire
-from witness.protocol import WitnessRejected, WitnessUnavailable
+from witness.protocol import GENESIS, WitnessRejected, WitnessUnavailable
 
 
 class Service:
@@ -55,8 +56,8 @@ class Service:
             if op == "recover" and set(req) == {"op", "grant"}:
                 target = wire.grant_target(self._r, req["grant"], self.clock())
                 have = self.chain.read_all()
-                if target is None or not have or have[-1] != target:
-                    return 409, {"error": "REJECTED"}                     # forged, expired, or for another head (used before)
+                if target is None or not have or have[-1] != target or wire.held(have):
+                    return 409, {"error": "REJECTED"}                     # forged, expired, used, or a hold stands
                 self.chain.attest()
                 self.chain.append(target[0] + 1, wire.recover_digest(*target))
                 return 200, {}
@@ -111,7 +112,23 @@ def server(service, host, port):
     return Bound((host, port), Handler)
 
 
-def github_service(env):
+def hold(chain, tries=5):
+    """True once a hold is read back from the chain. A writer that takes the generation first is followed, at most `tries` times;
+    what was written is decided by reading, never assumed."""
+    chain.attest()
+    for _ in range(tries):
+        have = chain.read_all()
+        if wire.held(have):
+            return True
+        head = have[-1][1] if have else GENESIS
+        try:
+            chain.append(len(have) + 1, wire.hold_digest(len(have), head))
+        except (WitnessRejected, WitnessUnavailable):
+            pass
+    return wire.held(chain.read_all())
+
+
+def github_chain(env):
     """The real wiring. The App C key never leaves this process; signing code is imported only here."""
     from integration import config, http
     from signing import tokens as st
@@ -119,14 +136,24 @@ def github_service(env):
     from .github_chain import APP_C_ID, GitHubChain, WriteTransport
     clock = lambda: int(time.time())
     client = st.InstallationClient("C", APP_C_ID, 194973690, env["ACC_APP_C_PRIVATE_KEY"].encode(), st.BoundedTransport(), clock)
-    chain = GitHubChain(http.GitHubRead(http.HttpGetTransport(env["ACC_READONLY_TOKEN"])), WriteTransport(),
-                        client.verify_installation,
-                        lambda: client.mint_token().authorization_header()["Authorization"][len("Bearer "):], clock)
     assert config.APP_C_PERMISSIONS == {"contents": "write", "metadata": "read"}
-    return Service(chain, wire.key(env["ACC_WITNESS_KEY"]), wire.key(env["ACC_RECOVERY_KEY"]))
+    return GitHubChain(http.GitHubRead(http.HttpGetTransport(env["ACC_READONLY_TOKEN"])), WriteTransport(),
+                        client.verify_installation,
+                       lambda: client.mint_token().authorization_header()["Authorization"][len("Bearer "):], clock)
+
+
+def github_service(env):
+    return Service(github_chain(env), wire.key(env["ACC_WITNESS_KEY"]), wire.key(env["ACC_RECOVERY_KEY"]))
 
 
 def main(argv, env):
+    if argv[1:] == ["hold"]:
+        try:
+            done = hold(github_chain(env))
+        except Exception:  # noqa: BLE001  whatever failed, the operator must not think the hold stands
+            done = False
+        print("acc-witness: hold recorded" if done else "acc-witness: hold NOT recorded")
+        return 0 if done else 1
     try:
         if argv[1:] == ["serve"]:
             svc, port = github_service(env), int(env.get("PORT", "8080"))
@@ -144,7 +171,7 @@ def main(argv, env):
                 raise ValueError("BAD_TTL")
             print(wire.sign_grant(wire.key(env["ACC_RECOVERY_KEY"]), gen, head, int(time.time()) + minutes * 60))
             return 0
-        print("usage: python -m witnesslink.service serve | grant GEN HEAD MINUTES")
+        print("usage: python -m witnesslink.service serve | hold | grant GEN HEAD MINUTES")
         return 2
     except KeyError as e:
         print(f"acc-witness: missing setting {e.args[0]}")

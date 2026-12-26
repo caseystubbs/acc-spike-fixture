@@ -265,6 +265,37 @@ class Authentication(unittest.TestCase):
         self.assertNotIn(env["ACC_RECOVERY_KEY"], out.getvalue())
 
 
+class Hold(unittest.TestCase):
+    def test_the_hold_command_writes_one_recognised_entry_that_no_grant_passes(self):
+        w = World(self)
+        c = w.client()
+        c.append(1, H1)
+        real, service.github_chain = service.github_chain, lambda env: w.chain
+        self.addCleanup(setattr, service, "github_chain", real)
+        for _ in range(2):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(service.main(["s", "hold"], {}), 0)
+            self.assertEqual(out.getvalue(), "acc-witness: hold recorded\n")
+        entries = c.read_all()
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(wire.held(entries))
+        with self.assertRaises(wp.WitnessRejected):
+            c.recover(wire.sign_grant(chain_mock.RECOVERY_KEY, *entries[-1], int(time.time()) + 60))
+        self.assertEqual(len(c.read_all()), 2)
+
+    def test_the_hold_command_never_claims_what_it_could_not_read_back(self):
+        w = World(self)
+        real, service.github_chain = service.github_chain, lambda env: w.chain
+        self.addCleanup(setattr, service, "github_chain", real)
+        w.identity_ok = False
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(service.main(["s", "hold"], {}), 1)
+        self.assertEqual(out.getvalue(), "acc-witness: hold NOT recorded\n")
+        self.assertEqual(w.gh.writes, [])
+
+
 class GitHubSide(unittest.TestCase):
     def setUp(self):
         self.w = World(self)
@@ -442,6 +473,51 @@ class AppIdentity(unittest.TestCase):
             with self.assertRaises(sjwt.SigningError):
                 svc.chain.identity()
             installation[field] = old
+
+
+@unittest.skipUnless(__import__("importlib").util.find_spec("cryptography"), "UNRUN: needs cryptography")
+class TokenFailures(unittest.TestCase):
+    """The real signing wiring in front of the fake GitHub: a bad token answer writes nothing and says nothing."""
+
+    def test_each_write_needs_a_fresh_exact_token(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        from signing import tokens as st
+        pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+        w, asked, answer = World(self), [], {}
+        real = service.github_chain({"ACC_APP_C_PRIVATE_KEY": pem, "ACC_READONLY_TOKEN": "t"})
+        client = real.identity.__self__
+
+        def opener(req, timeout):
+            asked.append(req.get_method())
+            d = {"app_id": gc.APP_C_ID, "id": 194973690, "permissions": {"contents": "write", "metadata": "read"},
+                 "repository_selection": "selected", "suspended_at": None}
+            if req.get_method() == "POST":
+                d = {"token": "ghs_FAKE_MARKER", "expires_at": gc._iso(int(time.time()) + 3000),
+                     "permissions": d["permissions"], "repository_selection": "selected",
+                     "repositories": [{"full_name": "caseystubbs/acc-spike-fixture"}], **answer}
+            return Response(201 if req.get_method() == "POST" else 200, d)
+        client._t = st.BoundedTransport(opener)
+        w.chain.identity, w.chain.bearer = real.identity, real.bearer
+        c = w.client()
+        c.append(1, H1)
+        c.append(2, H2)
+        self.assertEqual(asked.count("POST"), 2)                                       # never reused
+        self.assertEqual({a for _, a in w.gh.writes}, {"Bearer ghs_FAKE_MARKER"})
+        written = len(w.gh.writes)
+        for bad in ({"permissions": {"contents": "write", "metadata": "read", "workflows": "write"}},
+                    {"repository_selection": "all"}, {"expires_at": gc._iso(int(time.time()) + 30)},
+                    {"expires_at": gc._iso(int(time.time()) + 90_000)}, {"token": ""}):
+            answer.clear()
+            answer.update(bad)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                with self.assertRaises(wp.WitnessUnavailable):
+                    c.append(3, H1)
+            self.assertNotIn("MARKER", out.getvalue())
+        self.assertEqual(len(w.gh.writes), written)
 
 
 if __name__ == "__main__":

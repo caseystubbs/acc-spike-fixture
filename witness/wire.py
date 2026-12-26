@@ -10,7 +10,7 @@ import hashlib
 import hmac
 import re
 
-from .protocol import entry_hash
+from .protocol import GENESIS, entry_hash
 
 PATH = "/v1"
 SKEW = 60
@@ -32,6 +32,21 @@ def mac(k, *parts, body=b""):
 def recover_digest(gen, head_hash):
     """The one entry a grant adds after entry `gen`: the same hash the store computes for its "recover" row."""
     return entry_hash(head_hash, gen + 1, "recover", "-", f"recover:{gen}", 0, "-")
+
+
+def hold_digest(gen, head_hash):
+    """The global hold entry after entry `gen`. It is in no database, so every ledger is behind the chain from then on."""
+    return entry_hash(head_hash, gen + 1, "halt", "-", f"hold:{gen}", 0, "-")
+
+
+def held(entries):
+    """True if any entry of this chain is a hold. Permanent: nothing releases one."""
+    prev = GENESIS
+    for gen, digest in entries:
+        if digest == hold_digest(gen - 1, prev):
+            return True
+        prev = digest
+    return False
 
 
 def sign_grant(recovery_key, gen, head_hash, expires):

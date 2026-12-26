@@ -12,7 +12,8 @@ unresolved entries, a restart that finds unresolved entries, a recorded halt row
 
 "recover" (the witness service accepted a recovery grant for an unsealed but fully resolved session). Adoption (`adopt`) puts an
 existing ledger's own hashes on the empty chain before its "bind"; nothing is reset or renumbered. A stop that is not on the chain
-is reported STOP_NOT_DURABLE, never as done.
+is reported STOP_NOT_DURABLE, never as done. A hold (`witness.wire.hold_digest`) is written to the chain by the witness service,
+past the ledger: so no gated write can pass it, `check` looks for it between steps, and no grant passes it.
 
 Admission after a start: a test mock accepts the caller's attestation. Anything else is admitted only through
 `witness.recovery.RecoveryWitness`; `acc.anchor.VolumeAnchor` alone never admits. The chain carries, besides the entries above,
@@ -36,7 +37,7 @@ create table if not exists whalt(id bigint primary key check(id=1), code text no
 """
 INTEGRITY = frozenset({"WITNESS_UNAVAILABLE", "WITNESS_REJECTED", "WITNESS_READBACK_MISMATCH", "CHAIN_BROKEN",
                        "WITNESS_AHEAD_OR_LEDGER_ROLLED_BACK", "WITNESS_MISMATCH", "LEDGER_UNWITNESSED", "TOKEN_MISMATCH",
-                       "MARK_FAILED", "TOKEN_OR_START_RECORD_MISMATCH"})
+                       "MARK_FAILED", "TOKEN_OR_START_RECORD_MISMATCH", "OPERATOR_HOLD"})
 OPEN = ("DONE",)            # only an actually reconciled terminal outcome is settled; AMBIGUOUS is unresolved and halts a restart
 
 
@@ -168,7 +169,25 @@ class WitnessedPgStore(pgstore.PgStore):
             w = None
         code = wp.check_consistency(rows, w)
         _need(code != "BUSY", "WITNESS_BUSY")                      # another entry is mid-witness: denied, not halted
+        if code and type(self._w) is recovery.RecoveryWitness:     # a hold puts the chain past the ledger: say which it is
+            try:
+                _need(not self._w.held(), "OPERATOR_HOLD")
+            except wp.WitnessUnavailable:
+                pass
         _need(code is None, code)
+
+    def check(self, lease, now):
+        """The stop check between steps of a running job. With a real witness it also asks for a hold, so that running work is
+        stopped, and interrupted by the runner, without waiting for its next write."""
+        code = super().check(lease, now)
+        if code is None and type(self._w) is recovery.RecoveryWitness:
+            try:
+                if self._w.held():
+                    self._latch("OPERATOR_HOLD")
+                    return "OPERATOR_HOLD"
+            except wp.WitnessUnavailable:
+                return "WITNESS_UNAVAILABLE"                       # no independent answer: not clear to continue
+        return code
 
     def _latch(self, code):
         """Durable, sticky and never cleared by code. Own transaction (the failed one has rolled back)."""
@@ -274,8 +293,14 @@ class WitnessedPgStore(pgstore.PgStore):
                 w = self._w.independent()
             except wp.WitnessUnavailable:
                 return "WITNESS_UNAVAILABLE"                    # not evidence of anything: denied now, may be read later
-            if not any(r[1] == "bind" and r[3] == f"bind:{self._provenance}" for r in rows):
+            bound = [r for r in rows if r[1] == "bind" and r[3] == f"bind:{self._provenance}"]
+            if not bound:
                 return "WITNESS_NOT_BOUND"                      # nothing written: adoption may still be in progress
+            if bound[0][7] != "DONE":
+                return "ADOPTION_UNFINISHED"                    # nothing written: only `adopt` may reconcile it
+            if wire.held(w):
+                db.execute("insert into whalt values(1, 'OPERATOR_HOLD') on conflict do nothing")
+                return "OPERATOR_HOLD"
             self.head = w[-1] if w else None                    # what a recovery authority has to name
             gen = len(rows)
             if len(w) == gen + 1 and w[-1] == (gen + 1, wire.recover_digest(gen, rows[-1][6])):
@@ -311,26 +336,64 @@ class WitnessedPgStore(pgstore.PgStore):
     def adopt(self):
         """Once per database, by an operator: put this ledger's own entries on the empty independent chain, then "bind" it to the
         database's provenance. Nothing is deleted, renumbered or reset, so every reservation, cancellation and finished job
-        stays. It can be run again after an interruption. It trusts the database as it is now: that it has not been restored
-        before this moment has to be checked from outside."""
+        stays. Run it again after any interruption: it continues from what the independent chain shows. It trusts the database as
+        it is now: that it has not been restored before this moment has to be checked from outside."""
         _need(type(self._w) is recovery.RecoveryWitness and self._provenance, "REAL_WITNESS_NOT_ENABLED")
         with pgstore.PgStore._tx(self) as db:                   # the writer lock is held throughout
             rows = self._rows(db)
-            _need(not any(r[1] == "bind" for r in rows), "ALREADY_ADOPTED")
-            _need(db.execute("select 1 from whalt").fetchone() is None and all(r[7] == "DONE" for r in rows), "LEDGER_NOT_CLEAN")
-            _need(db.execute("select count(*) as n from cancels").fetchone()["n"] == sum(r[1] == "cancel" for r in rows),
-                  "LEDGER_NOT_CLEAN")
+            bound = [r for r in rows if r[1] == "bind"]
+            _need(not bound or bound[0][7] == "PENDING_WITNESS", "ALREADY_ADOPTED")
+            if not bound:
+                self._clean(db, rows)
+                try:
+                    self._w.attest()
+                    local, have = self._w.anchored(), self._w.independent()
+                    _need(wp.check_consistency(rows, local) is None, "ANCHOR_DISAGREES")
+                    _need(have == local[:len(have)], "WITNESS_NOT_EMPTY")
+                    for gen, digest in local[len(have):]:
+                        self._w.mirror(gen, digest)
+                except (wp.WitnessUnavailable, wp.WitnessRejected):
+                    raise AdapterDenied("WITNESS_UNAVAILABLE") from None
+                self._pend(db, "bind", "-", f"bind:{self._provenance}", 0, "-")       # committed before it is sent
+        self._finish_adoption()
+
+    def _clean(self, db, rows):
+        _need(db.execute("select 1 from whalt").fetchone() is None and all(r[7] == "DONE" for r in rows), "LEDGER_NOT_CLEAN")
+        _need(db.execute("select count(*) as n from cancels").fetchone()["n"] == sum(r[1] == "cancel" for r in rows),
+              "LEDGER_NOT_CLEAN")
+
+    def _finish_adoption(self):
+        """The one adoption write whose outcome the database already counts on. The independent chain is read first: the entry
+        is sent only if it is absent, at most once per run, as a compare-and-swap on its own generation, so it cannot land twice
+        or anywhere else. The row is marked only once the chain reads back exactly equal to the ledger. Nothing is latched: an
+        unfinished adoption admits nothing, and the writer lock keeps a second run waiting."""
+        with pgstore.PgStore._tx(self) as db:
+            rows = self._rows(db)
+            last = rows[-1]
+            _need(not any(r[1] == "bind" and r[7] == "DONE" for r in rows), "ALREADY_ADOPTED")     # another run finished it
+            _need(last[1] == "bind" and last[3] == f"bind:{self._provenance}" and last[7] == "PENDING_WITNESS", "LEDGER_NOT_CLEAN")
+            self._clean(db, rows[:-1])
+            gen, digest = last[0], last[6]
             try:
                 self._w.attest()
-                local, have = self._w.anchored(), self._w.independent()
-                _need(wp.check_consistency(rows, local) is None, "ANCHOR_DISAGREES")
-                _need(have == local[:len(have)], "WITNESS_NOT_EMPTY")
-                for gen, digest in local[len(have):]:
-                    self._w.mirror(gen, digest)
+                have = self._w.independent()
+                code = wp.check_consistency(rows, have)
+                _need(code in (None, "BUSY"), "ADOPTION_CONFLICT")      # not this ledger's chain: nothing is sent
+                if code == "BUSY":
+                    try:
+                        self._w.mirror(gen, digest)
+                    except (wp.WitnessUnavailable, wp.WitnessRejected):
+                        pass                                             # unknown: only the next read decides
+                    have = self._w.independent()
+                _need(wp.check_consistency(rows, have) is None, "ADOPTION_UNFINISHED")
+                local = self._w.anchored()
+                if local == have[:-1]:
+                    self._w.note(gen, digest)
+                else:
+                    _need(local == have, "ANCHOR_DISAGREES")
             except (wp.WitnessUnavailable, wp.WitnessRejected):
-                raise AdapterDenied("WITNESS_UNAVAILABLE") from None
-            self._pend(db, "bind", "-", f"bind:{self._provenance}", 0, "-")
-        self._guarded(self._witness_it, self._pending, "DONE")
+                raise AdapterDenied("ADOPTION_UNFINISHED") from None
+            db.execute("update wlog set state='DONE' where gen=? and state='PENDING_WITNESS'", (gen,))
 
     def seal(self):
         """Clean end of a session, so that the next start may be admitted. Refused if anything is halted, inconsistent or
