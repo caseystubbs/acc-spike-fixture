@@ -8,9 +8,11 @@ effects stay denied. Endpoint shapes come from the provider's public documentati
    widens one. Re-hashes the whole tree of `main`, fetches only the approved blobs, measures their real size, and refuses
    sensitive paths, binary or very long-lined content and secret-shaped text before anything is sent.
 2. Read-only preflight in the named workspace, then one upload (removed by the provider after the job timeout plus an hour).
-   The receipt (file, archive and probe hashes) is written to the journal.
+   The receipt (file, archive and probe hashes) and the archive's byte count are written to the journal; `start`
+   requires that exact id and size back. That is metadata only and does not prove the stored content.
 3. `start` accepts only that exact receipt. It creates an environment, an agent and a budgeted session **with no message**,
-   reads all three back and compares network rules, agent version, tools, mount, metadata, budget and zero cost. Only then
+   reads all three back and compares network rules, agent version, tools, mount, metadata, budget and zero cost. A repeated,
+   unknown or contradictory tool setting is refused. Only then
    is the one message sent. Nothing unverified is ever interrupted.
 4. Every read, download and interrupt requires the session the journal recorded as verified, checked before any request
    names it, and the provider's metadata must still be this job's. The only event that can be sent later is one interrupt.

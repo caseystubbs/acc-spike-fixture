@@ -46,6 +46,7 @@ _PLAIN = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 _SENSITIVE = re.compile(r"(?i)(^\.|secret|credential|passw|private|token|id_[rd]sa|id_ed25519|"
                         r"\.(pem|key|p12|pfx|jks|keystore|der|crt|env|zip|gz|tgz|tar|bz2|xz|7z|bin|exe|so|pyc|db|sqlite3?)$)")
 MAX_LINE = 2_000
+_TOOLS = ("bash", "edit", "read", "write", "glob", "grep", "web_fetch", "web_search")
 
 
 def _need(ok, code):
@@ -395,7 +396,7 @@ class DeveloperAdapter:
         self._job(job_id, job)
         done = self._record("source")
         if done is not None:
-            return dict(done)
+            return dict(done["receipt"])
         _need(self._record("intent:source") is None, "UNRESOLVED_SOURCE")
         files = read_source(self.github, job.repository.lower(), job.base_sha, self.approved)
         data = archive(files)
@@ -413,7 +414,7 @@ class DeveloperAdapter:
         _need(_is_id(got.get("id")) and got.get("size_bytes") == len(data), "BAD_RESPONSE")
         receipt = {"base_sha": job.base_sha, "archive_sha256": hashlib.sha256(data).hexdigest(), "file_id": got["id"],
                    "probe_path": probe, "probe_sha256": hashlib.sha256(files[probe][1]).hexdigest(), "files": len(files)}
-        self._keep("source", receipt)
+        self._keep("source", {"receipt": receipt, "bytes": len(data)})   # the runner takes the receipt's keys only
         return dict(receipt)
 
     def start(self, job_id, job, source=None):
@@ -421,7 +422,8 @@ class DeveloperAdapter:
         them exactly, and only then send the one message that starts paid work. The returned cost is the whole session cap:
         spend is not yet known, so the worst case stays counted."""
         self._job(job_id, job)
-        receipt = self._record("source")
+        stored = self._record("source") or {}
+        receipt = stored.get("receipt")
         _need(receipt is not None and type(source) is dict and source == receipt
               and type(source.get("files")) is int, "SOURCE_RECEIPT_MISMATCH")
         _need(self._record("intent:environment") is None, "ALREADY_STARTED")
@@ -432,7 +434,8 @@ class DeveloperAdapter:
         first = spec["session"].pop("initial_events")          # held back until everything below has been checked
         self._preflight()
         held = self.http.json("GET", f"/v1/files/{receipt['file_id']}", beta=False)
-        _need(held.get("id") == receipt["file_id"] and type(held.get("size_bytes")) is int and held["size_bytes"] > 0,
+        size = held.get("size_bytes")                          # metadata only: it does not prove the stored content
+        _need(held.get("id") == receipt["file_id"] and type(size) is int and size == stored.get("bytes"),
               "SOURCE_RECEIPT_MISMATCH")
 
         def create(step, path, body):
@@ -484,11 +487,17 @@ class DeveloperAdapter:
               and sorted(str(t.get("type")) for t in tools) == ["agent_toolset_20260401", "custom"], "AGENT_MISMATCH")
         for t in tools:
             if t["type"] == "custom":
-                _need({k: t.get(k) for k in ("type", "name", "description", "input_schema")} == agent.GUIDANCE_TOOL,
-                      "AGENT_MISMATCH")
-            else:
-                off = {c.get("name") for c in t.get("configs") or [] if type(c) is dict and c.get("enabled") is False}
-                _need({"web_fetch", "web_search"} <= off, "AGENT_MISMATCH")
+                _need(t == agent.GUIDANCE_TOOL, "AGENT_MISMATCH")
+                continue
+            configs = t.get("configs")
+            _need(set(t) <= {"type", "configs", "default_config"} and type(configs) is list, "AGENT_MISMATCH")
+            state = {}
+            for c in configs:                                  # one plain entry per tool: nothing to resolve by order
+                _need(type(c) is dict and set(c) <= {"name", "type", "enabled", "permission_policy"}
+                      and c.get("name") in _TOOLS and c["name"] not in state and c.get("type", c["name"]) == c["name"]
+                      and type(c.get("enabled")) is bool, "AGENT_MISMATCH")
+                state[c["name"]] = c["enabled"]
+            _need(state.get("web_fetch") is False and state.get("web_search") is False, "AGENT_MISMATCH")
 
     def _check_session(self, s, sid):
         _need(s.get("id") == sid and s.get("metadata") == self.binding, "WRONG_SESSION")

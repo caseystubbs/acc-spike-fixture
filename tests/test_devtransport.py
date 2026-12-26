@@ -649,6 +649,45 @@ class Strictness(World):
             self.assertEqual([p for p in self.server.posts() if p.endswith("/events")], [], (path, code))
             self.denied("FOREIGN_SESSION", a.interrupt, SID)          # an unverified session is left alone
 
+    def test_the_stored_upload_must_have_the_exact_size_sent(self):
+        for size in (1, None, True, "10240", 10_241):
+            a = self.adapter()
+            src = a.prepare_source(JOB, JC)
+            self.server.log.clear()
+            self.server.override = {("GET", f"/v1/files/{FID}"):
+                                    lambda h, size=size: h.send(200, json.dumps({"id": FID, "size_bytes": size}).encode())}
+            self.denied("SOURCE_RECEIPT_MISMATCH", a.start, JOB, JC, source=src)
+            self.assertEqual(self.server.posts(), [])                     # nothing created, no message
+
+    def test_contradictory_or_unclear_tool_settings_send_no_message(self):
+        def edits(tools):
+            box = tools[0]
+            on = [{"name": n, "enabled": True} for n in ("web_fetch", "web_search")]
+            return [("both", lambda: box["configs"].extend(on)),
+                    ("on first", lambda: box["configs"].__setitem__(slice(0, 0), on[:1])),
+                    ("twice off", lambda: box["configs"].append({"name": "web_fetch", "enabled": False})),
+                    ("unknown tool", lambda: box["configs"].append({"name": "browse", "enabled": True})),
+                    ("type differs", lambda: box["configs"][0].__setitem__("type", "bash")),
+                    ("not a bool", lambda: box["configs"][0].__setitem__("enabled", 0)),
+                    ("extra field", lambda: box["configs"][0].__setitem__("override", True)),
+                    ("toolset field", lambda: box.__setitem__("extra_configs", on)),
+                    ("custom field", lambda: tools[1].__setitem__("configs", on))]
+        count = len(edits([{"configs": [{}]}, {}]))
+        for path, pick in (("/v1/agents/agent_1", lambda o: o["tools"]), (f"/v1/sessions/{SID}", lambda o: o["agent"]["tools"])):
+            for i in range(count):
+                self.server.override, self.server.ran = {}, False
+                a = self.adapter()
+                src = a.prepare_source(JOB, JC)
+
+                def reply(h, path=path, pick=pick, i=i):
+                    out = json.loads(json.dumps(h.server.reply("GET", path, "", b"")))
+                    edits(pick(out))[i][1]()
+                    h.send(200, json.dumps(out).encode())
+                self.server.override = {("GET", path): reply}
+                self.server.log.clear()
+                self.denied("AGENT_MISMATCH", a.start, JOB, JC, source=src)
+                self.assertEqual([p for p in self.server.posts() if p.endswith("/events")], [], (path, i))
+
     def test_usage_that_is_not_exactly_known_is_not_zero(self):
         a = self.started()
         for bad in (None, "", "-1", "1.5", "007", 20, "1e3"):
