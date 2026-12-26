@@ -4,7 +4,7 @@ exactly head+1 on the pinned chain. Listens on the private network only; never g
 
 `python -B -m witnesslink.service serve`   run the service
 `python -B -m witnesslink.service hold`    operator, inside this service's environment: stop all admission, for good
-`python -B -m witnesslink.service grant GEN HEAD_SHA256 MINUTES`   the recovery authority signs one grant, offline"""
+Recovery grants are off: the real wiring has no recovery key, so `recover` is always refused."""
 import errno
 import hmac
 import json
@@ -20,7 +20,7 @@ from witness.protocol import GENESIS, WitnessRejected, WitnessUnavailable
 
 class Service:
     def __init__(self, chain, client_key, recovery_key, clock=time.time):
-        if client_key == recovery_key:
+        if client_key == recovery_key:                        # recovery_key None: no grant is ever accepted
             raise ValueError("KEYS_NOT_SEPARATE")
         self.chain, self._k, self._r, self.clock, self._seen = chain, client_key, recovery_key, clock, {}
 
@@ -53,6 +53,8 @@ class Service:
                     return 409, {"error": "REJECTED"}                     # a recovery entry only ever comes from a grant
                 self.chain.append(req["gen"], req["digest"])
                 return 200, {}
+            if op == "recover" and self._r is None:
+                return 409, {"error": "REJECTED"}
             if op == "recover" and set(req) == {"op", "grant"}:
                 target = wire.grant_target(self._r, req["grant"], self.clock())
                 have = self.chain.read_all()
@@ -143,7 +145,9 @@ def github_chain(env):
 
 
 def github_service(env):
-    return Service(github_chain(env), wire.key(env["ACC_WITNESS_KEY"]), wire.key(env["ACC_RECOVERY_KEY"]))
+    """Recovery grants are off: nothing here can tell that no unrecorded stop is outstanding, so no setting turns them on and
+    an unsealed session stays stopped."""
+    return Service(github_chain(env), wire.key(env["ACC_WITNESS_KEY"]), None)
 
 
 def main(argv, env):
@@ -152,7 +156,7 @@ def main(argv, env):
             done = hold(github_chain(env))
         except Exception:  # noqa: BLE001  whatever failed, the operator must not think the hold stands
             done = False
-        print("acc-witness: hold recorded" if done else "acc-witness: hold NOT recorded")
+        print("acc-witness: hold recorded" if done else "acc-witness: hold UNKNOWN, not read back: treat the stop as unrecorded")
         return 0 if done else 1
     try:
         if argv[1:] == ["serve"]:
@@ -165,13 +169,7 @@ def main(argv, env):
                 srv = server(svc, "0.0.0.0", port)
             print("acc-witness: serving", flush=True)
             srv.serve_forever()
-        if len(argv) == 5 and argv[1] == "grant":
-            gen, head, minutes = int(argv[2]), argv[3], int(argv[4])
-            if not (0 < minutes * 60 <= wire.GRANT_MAX_TTL):
-                raise ValueError("BAD_TTL")
-            print(wire.sign_grant(wire.key(env["ACC_RECOVERY_KEY"]), gen, head, int(time.time()) + minutes * 60))
-            return 0
-        print("usage: python -m witnesslink.service serve | hold | grant GEN HEAD MINUTES")
+        print("usage: python -m witnesslink.service serve | hold")
         return 2
     except KeyError as e:
         print(f"acc-witness: missing setting {e.args[0]}")

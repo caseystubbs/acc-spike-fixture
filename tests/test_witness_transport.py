@@ -254,15 +254,24 @@ class Authentication(unittest.TestCase):
             with self.assertRaises(coordinator.AdapterDenied):
                 coordinator.independent_witness({**base, **extra})
 
-    def test_the_grant_command_signs_only_short_lived_head_bound_grants(self):
-        env = {"ACC_RECOVERY_KEY": chain_mock.RECOVERY_KEY.hex()}
+    @unittest.skipUnless(__import__("importlib").util.find_spec("cryptography"), "UNRUN: needs cryptography")
+    def test_no_setting_turns_recovery_grants_on(self):
+        key = chain_mock.RECOVERY_KEY
+        w = World(self)
+        env = {"ACC_APP_C_PRIVATE_KEY": "unused until a token is minted", "ACC_READONLY_TOKEN": "t",
+               "ACC_WITNESS_KEY": KEY.hex(), "ACC_RECOVERY_KEY": key.hex()}
+        real, service.github_chain = service.github_chain, lambda e: w.chain
+        self.addCleanup(setattr, service, "github_chain", real)
+        svc = service.github_service(env)
+        w.chain.append(1, H1)
+        grant = wire.sign_grant(key, 1, H1, int(time.time()) + 60)
+        status, _ = svc.answer(json.dumps({"op": "recover", "grant": grant}).encode())
+        self.assertEqual((status, len(w.chain.read_all())), (409, 1))
+        self.assertIsNotNone(service.github_service({k: v for k, v in env.items() if k != "ACC_RECOVERY_KEY"}))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(service.main(["s", "grant", "4", H1, "10"], env), 0)
-            self.assertEqual(service.main(["s", "grant", "4", H1, "61"], env), 1)
-        grant = out.getvalue().split()[0]
-        self.assertEqual(wire.grant_target(chain_mock.RECOVERY_KEY, grant, time.time()), (4, H1))
-        self.assertNotIn(env["ACC_RECOVERY_KEY"], out.getvalue())
+            self.assertEqual(service.main(["s", "grant", "4", H1, "10"], env), 2)
+        self.assertEqual(out.getvalue(), "usage: python -m witnesslink.service serve | hold\n")
 
 
 class Hold(unittest.TestCase):
@@ -292,7 +301,7 @@ class Hold(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(service.main(["s", "hold"], {}), 1)
-        self.assertEqual(out.getvalue(), "acc-witness: hold NOT recorded\n")
+        self.assertEqual(out.getvalue(), "acc-witness: hold UNKNOWN, not read back: treat the stop as unrecorded\n")
         self.assertEqual(w.gh.writes, [])
 
 
@@ -459,8 +468,7 @@ class AppIdentity(unittest.TestCase):
         from signing import tokens as st
         pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
-        env = {"ACC_APP_C_PRIVATE_KEY": pem, "ACC_READONLY_TOKEN": "t", "ACC_WITNESS_KEY": KEY.hex(),
-               "ACC_RECOVERY_KEY": chain_mock.RECOVERY_KEY.hex()}
+        env = {"ACC_APP_C_PRIVATE_KEY": pem, "ACC_READONLY_TOKEN": "t", "ACC_WITNESS_KEY": KEY.hex()}
         svc = service.github_service(env)
         installation = {"app_id": gc.APP_C_ID, "id": 194973690, "permissions": {"contents": "write", "metadata": "read"},
                         "repository_selection": "selected", "suspended_at": None}

@@ -1,6 +1,43 @@
 # Recovery witness: adoption and activation plan
 
 Nothing here has been run against a live service. Each step needs the supervisor, and the credential steps need Casey's approval first.
+The token rollover is independent of the recovery witness and comes first.
+
+## Token rollover (`acc-test`, code already deployed)
+Project `1348ccee-ff9d-4712-b696-f2660dcfb0c7`, environment `acc-test`. **Any check that does not match: stop, change nothing
+more.** An expired token is not an emergency: gate and coordinator then deny everything.
+
+Never use **Rollback** during or after this: Railway restores the old variables with it, including the old token. Do not merge to
+`main`, edit other variables, or touch Postgres or the volume.
+
+**0. Preconditions (read only)**
+- Branch heads: `main` `1a61b81211d90c5af98402c6a8c97d82b110550f`; `claude/p3e-template-pr34` `095928de0fd4d004c316d2650ad2c94846ddae55`;
+  `claude/p1i-witness-genesis` `b1e94fa84d63d645629467133b3af66c846944d9`.
+- Newest deployments: gate `3230edbe9bdbe8c7e17f69464e1c1940cbe4ad53`, coordinator `1a61b812...`, both `SUCCESS`. No staged changes.
+
+**1. Pin the gate source** (today a variable deploy could build `095928de`, three commits behind what runs). Fast-forward only:
+
+    gh api -X PATCH repos/caseystubbs/acc-spike-fixture/git/refs/heads/claude/p3e-template-pr34 \
+      -f sha=3230edbe9bdbe8c7e17f69464e1c1940cbe4ad53 -F force=false
+
+This also adds those commits to open PR #35 and may deploy the same code. Pass: the branch head, the gate's configured
+`source.commitSha` and its newest deployment are all `3230edbe...`, and its next run prints a result for each open PR. If the
+configured commit does not move, use "Deploy Latest Commit" and read again. Still not: stop.
+
+**2. Renew** (Casey): regenerate the existing fine-grained token, same repository and same read permissions, 7 days. The old value
+stops at once; gate and coordinator deny until updated. Paste the value only into Railway's variable field.
+
+**3. Update one service at a time.** Set `ACC_READONLY_TOKEN`, check the staged changes hold that one variable of that one
+service, deploy, verify, then the next.
+
+| Service | Pass | Otherwise |
+|---|---|---|
+| `acc-approval-gate` | deployment commit `3230edbe...`; next run lists per-PR codes such as `NO_TRUSTED_RECEIPT`, not `HALTED_OR_UNREADABLE` | remove its deployment: without the required check nothing merges |
+| `acc-coordinator` | commit `1a61b812...`; logs `paused=True counted_cents=0` and `started halt=none effects=denied issues=44`; no `read failed` for 5 minutes | remove its deployment; leave database and volume |
+| `acc-state-witness` | commit `b1e94fa8...`; identity `OK`, `token_scope` `OK`, membership `UNSET`, exit 1 (expected) | leave it stopped |
+
+The unused `ACC_READONLY_TOKEN_1` on the gate keeps the dead value. These three services list no AI provider key, so this and the
+unpaid smoke cannot cause a provider effect.
 
 ## Before merging
 Merging to `main` rebuilds `acc-coordinator`, and the new code **refuses to start** (`RECOVERY_WITNESS_NOT_CONFIGURED`) until the
@@ -11,16 +48,14 @@ No new service, App, key pair, grant or ruleset.
 
 | Where | Change |
 |---|---|
-| `acc-state-witness` variables | keep `ACC_APP_C_PRIVATE_KEY`; add `ACC_WITNESS_KEY`, `ACC_RECOVERY_KEY` (two different random values of 64 hex characters); `PORT=8080` |
+| `acc-state-witness` variables | keep `ACC_APP_C_PRIVATE_KEY`; add `ACC_WITNESS_KEY` (a random value of 64 hex characters; the only new secret); `PORT=8080` |
 | `acc-state-witness` `ACC_READONLY_TOKEN` | recorded as expiring 2026-12-26: renew it, same repository and read permissions |
 | `acc-state-witness` settings | source `main`, `deploy/Dockerfile.witness`, remove the old start command, restart on failure, **no public domain** |
 | `acc-coordinator` variables | add `ACC_WITNESS_URL=http://acc-state-witness.railway.internal:8080` and `ACC_WITNESS_KEY` (same value as above) |
-| `acc-coordinator` settings | draining time 60 seconds, so that a stop can seal the session |
-| Recovery authority | Casey keeps a copy of `ACC_RECOVERY_KEY`. The coordinator never gets it, or the App C key; it refuses to start if it sees either |
+| `acc-coordinator` settings | draining time 60 seconds, **required**: Railway's default is 0, which kills the process before it can seal, and an unsealed session is permanent. Read back `drainingSeconds` before adopting |
 
-New authority created: the holder of `ACC_WITNESS_KEY` can ask for the next entry on `acc-state`, and nothing else. The holder of
-`ACC_RECOVERY_KEY` can unseal one exact, fully resolved head. Anyone with a shell in the witness service can place a hold
-(they already have the App C key there).
+New authority created: the holder of `ACC_WITNESS_KEY` can ask for the next entry on `acc-state`, and nothing else. Anyone with a
+shell in the witness service can place a hold (they already have the App C key there).
 
 ## Adoption of the deployed database
 1. Stop the coordinator. Back up the database and the anchor file.
@@ -38,31 +73,30 @@ New authority created: the holder of `ACC_WITNESS_KEY` can ask for the next entr
    would append rows the chain does not have, and the new code would then refuse the database.
 
 ## Stops
+Use the first two now; they need nothing new. Neither lives in the coordinator's database or volumes, so a restore cannot undo it.
+
 | Stop | How | What it covers |
 |---|---|---|
-| **Hold** (everything, for good) | In a shell **inside the witness service**: `python -B -m witnesslink.service hold` | Every later claim, attempt and effect admission, and running work at its next step check. No database or anchor restore removes it, and no grant passes it |
-| One job, before it starts | Close its GitHub issue | The dispatcher never starts a closed job. It does **not** stop a running one, and reopening undoes it |
-| `cancel` / `halt` inside the coordinator | code only; there is no command | Durable only if the witness recorded it, otherwise `STOP_NOT_DURABLE` |
+| One job, not started | Owner closes its GitHub issue | A closed issue is never queued. It does **not** stop a running job; reopening undoes it |
+| Everything, now | Owner removes the `acc-coordinator` deployment in Railway | Stops the process. Needs no GitHub. A later deploy or restart undoes it |
+| **Hold** (only once the witness service is activated) | In a shell **inside the witness service**: `python -B -m witnesslink.service hold` | Every later claim, attempt and effect admission, and running work at its next step check. No restore removes it and nothing releases it |
 
-The hold is authenticated by access to the witness service's own environment (the App C identity is checked live). It needs no
-coordinator, database or new key. It prints `hold recorded` only after reading the entry back; **`hold NOT recorded` means there
-is no hold.** There is no release: lifting one would need its own reviewed design.
+`hold recorded` means it was read back. **Any other result is UNKNOWN**: the entry may or may not be on the chain. It is not
+proof of no hold and not proof of a hold. Until a read shows it, use the other two stops and start nothing. Shell access to the
+witness service has not been verified.
 
-**Boundary that remains.** While GitHub or the witness service is unreachable, no stop can be recorded anywhere independent. New
-admissions are then denied, because each needs a witness write and a running job's step check fails closed. But a stop asked for
-then exists, at most, in the coordinator's database, and a restore of its volumes can lose it. Software cannot detect that
-afterwards. **So effects stay denied** (the effect gate is unconditional), and this must be settled before any live operation.
+**Boundary that remains.** While GitHub or the witness service is unreachable, nothing independent can record a stop. New
+admissions are denied meanwhile, but if the owner then forgets to repeat the stop, a later clean start can run that work.
+**So effects stay denied** (the effect gate is unconditional).
 
-## Recovery after a crash
-`serve` prints `UNSEALED_SESSION` and `recovery head GEN HASH`. A grant is refused when the chain cannot be read, holds a hold,
-or has moved. **Sign nothing if any stop may have been asked for and not recorded** (an outage, a refused cancel, a failed hold,
-or not knowing): record a hold instead. Otherwise, with the old process confirmed gone, the authority signs on their own machine,
-with `ACC_RECOVERY_KEY` in the environment:
+## After a crash, or any doubt
+**There are no recovery grants.** The service is wired without a recovery key and refuses every `recover`; no setting turns it
+on. `serve` answering `UNSEALED_SESSION`, a latched halt or an unsettled entry therefore stops the witnessed ledger for good.
+Reopening it needs a new reviewed change.
 
-    python -B -m witnesslink.service grant GEN HASH 15
-
-Set the output as `ACC_RECOVERY_GRANT` on the coordinator and restart. The grant works for that head only, once, for at most an
-hour. Ledger rows, reservations and cancellations are kept.
+**After any database or volume restore, paired or not: do not start the coordinator.** Remove its deployment first. Today's
+coordinator (before this change) has no independent history at all, so a paired restore of its database and anchor is not
+detectable.
 
 ## What has no recovery (by design, not solved here)
 - A latched halt (`whalt`), including one caused by a single timed-out append, and any unsettled outcome, stay denied for good.
