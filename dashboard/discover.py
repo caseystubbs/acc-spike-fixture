@@ -39,7 +39,10 @@ def pages(client, path, limit, stop=None):
 
 
 def repositories(client, owner, private, cutoff):
-    """(names to read, every verified name, warnings). A repository that is not positively public is left out."""
+    """(eligible names, every verified name, list complete). A repository that is not positively public is left out.
+
+    Eligible: verified, pushed inside the window or with open issues or pull requests. Most recently pushed first.
+    """
     path = "/user/repos?affiliation=owner&sort=pushed" if private else f"/users/{owner}/repos?type=owner&sort=pushed"
     listed, complete = pages(client, path, MAX_LIST_PAGES)
     verified = []
@@ -52,13 +55,10 @@ def repositories(client, owner, private, cutoff):
         if not private and not (r.get("private") is False and r.get("visibility") == "public"):
             continue
         verified.append(r)
-    wanted = [r for r in verified
-              if str(r.get("pushed_at") or "") >= cutoff or (r.get("open_issues_count") or 0) > 0]
-    wanted.sort(key=lambda r: str(r.get("pushed_at") or ""), reverse=True)
-    warnings = [] if complete else ["The repository list is longer than the dashboard reads."]
-    if len(wanted) > MAX_REPOS[private]:
-        warnings.append(f"{len(wanted) - MAX_REPOS[private]} more active project(s) were not read.")
-    return [r["name"] for r in wanted[:MAX_REPOS[private]]], {r["name"] for r in verified}, warnings
+    eligible = [r for r in verified
+                if str(r.get("pushed_at") or "") >= cutoff or (r.get("open_issues_count") or 0) > 0]
+    eligible.sort(key=lambda r: str(r.get("pushed_at") or ""), reverse=True)
+    return list(dict.fromkeys(r["name"] for r in eligible)), {r["name"] for r in verified}, complete
 
 
 def agent_of(item, owner):
@@ -235,6 +235,8 @@ def project(client, owner, name, cutoff, now, private):
         if happened:
             built.update(updated=happened[-1][0], event=f"Last event: {happened[-1][1]}.")
         rows.append(built)
+    if any(r["note"] and ("Reviews were not read" in r["note"] or "Too many reviews" in r["note"]) for r in rows):
+        warnings.append("Some pull request reviews were not read.")
     return rows, warnings, unattributed
 
 
@@ -301,49 +303,86 @@ def _time(text, fallback):
         return fallback
 
 
+def shown(name):
+    return "(hidden)" if SECRET.search(name) else name
+
+
 def discover(client, owner, private, now_seconds, cache):
     """(rows, warnings). `cache` holds the last rows; anything no longer known to be allowed is removed from it at once.
 
     `cache.clear()` empties it and `cache.keep(test)` drops the projects that fail the test, so a later failure in the
-    same read cannot bring them back.
+    same read cannot bring them back. `cache.publish(inventory, coverage)` records which eligible projects were covered,
+    also when the read stops early.
     """
     now = datetime.fromtimestamp(now_seconds, timezone.utc)
     cutoff = iso(now - timedelta(days=WINDOW_DAYS))
     try:
-        names, verified, warnings = repositories(client, owner, private, cutoff)
+        eligible, verified, complete = repositories(client, owner, private, cutoff)
     except Exception:
         cache.clear()                               # without the list, no project is known to be visible any more
         raise
     cache.keep(lambda name: name in verified)
+    names, cap = eligible[:MAX_REPOS[private]], MAX_REPOS[private]
+    state = dict.fromkeys(eligible, "not read")
+    reason = dict.fromkeys(eligible[cap:], "Over the number of projects read at once.")
+    refused, warnings = set(), []
+    if not complete:
+        warnings.append("Coverage is incomplete: the repository list is longer than the dashboard reads.")
+    if len(eligible) > cap:
+        warnings.append(f"Coverage is incomplete: {len(eligible) - cap} eligible project(s) are over the limit and not read.")
+
+    def publish(rows):
+        inventory = [{"name": shown(n), "state": state[n], "reason": reason.get(n)}
+                     for n in sorted(eligible, key=str.lower) if n not in refused]     # a refused project is not named
+        states = list(state.values())
+        cache.publish(inventory, {
+            "found": len(verified), "list_complete": complete, "eligible": len(eligible), "read": states.count("read"),
+            "partial": states.count("partial"), "not_read": states.count("not read"),
+            "with_tasks": len({r.get("project") for r in rows or []})})
+
     rows, failed, unattributed = [], 0, 0
-    for name in names:
-        try:
-            found, notes, skipped = project(client, owner, name, cutoff, now, private)
-        except FetchError as e:
-            if e.lost:
-                cache.keep(lambda other: other != name)
-            if e.reset or e.denied:
-                raise
-            failed += 1
-            rows += [{**r, "note": "Out of date: this project could not be read."}
-                     for r in (cache.rows or []) if r.get("project") == name]
-            continue
-        except Exception:  # noqa: BLE001  one malformed project does not hide the others
-            cache.keep(lambda other: other != name)
-            failed += 1
-            continue
-        rows += found
-        unattributed += skipped
-        warnings += [n for n in notes if n not in warnings]
+    try:
+        for name in names:
+            try:
+                found, notes, skipped = project(client, owner, name, cutoff, now, private)
+            except FetchError as e:
+                if e.lost:
+                    cache.keep(lambda other: other != shown(name))
+                    if e.status != 410:                # 410: a feature is switched off, the project is still visible
+                        refused.add(name)
+                if e.reset or e.denied:
+                    raise
+                failed += 1
+                reason[name] = "GitHub refused to show it." if e.lost else "It could not be read."
+                rows += [{**r, "note": "Out of date: this project could not be read."}
+                         for r in (cache.rows or []) if r.get("project") == shown(name)]
+                continue
+            except Exception:  # noqa: BLE001  one malformed project does not hide the others
+                cache.keep(lambda other: other != shown(name))
+                reason[name] = "GitHub sent something unreadable."
+                failed += 1
+                continue
+            state[name] = "partial" if notes else "read"
+            rows += found
+            unattributed += skipped
+            warnings += [n for n in notes if n not in warnings]
+    except FetchError:
+        for name in names:                             # this attempt's results are discarded, so nothing counts as read
+            state[name] = "not read"
+            reason.setdefault(name, "Reading stopped before this refresh finished.")
+        publish(cache.rows)
+        raise
     if failed:
         warnings.append(f"{failed} project(s) could not be read.")
+    if refused:
+        warnings.append(f"{len(refused)} project(s) refused access and are not named.")
     if unattributed:
         warnings.append(f"{unattributed} recent item(s) with no recorded agent activity are not shown.")
+    for r in rows:
+        r["project"] = shown(r["project"])
     rows.sort(key=lambda r: str(r["updated"]), reverse=True)
     rows.sort(key=lambda r: r["project"].lower())
     if len(rows) > MAX_ROWS:
         warnings.append("Only the first 200 tasks are shown.")
-    for r in rows:
-        if SECRET.search(r["project"]):
-            r["project"] = "(hidden)"
+    publish(rows[:MAX_ROWS])
     return rows[:MAX_ROWS], warnings

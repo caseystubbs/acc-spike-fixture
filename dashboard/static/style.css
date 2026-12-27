@@ -41,5 +41,8 @@ h2 { font-size: 1.1rem; margin: 28px 0 4px; }
   td:last-child { border-bottom: 0; }
   .group { border: 0; background: none; margin-bottom: 4px; padding: 0; }
   .group th { display: block; border: 0; padding: 12px 0 4px; }
+  .empty-project { border: 0; background: none; padding: 0; }
+  .empty-project td { display: block; border: 0; padding: 0 0 8px; }
+  .empty-project td::before { content: none; }
   td::before { content: attr(data-label); color: var(--muted); font-size: .8rem; }
 }

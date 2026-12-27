@@ -40,16 +40,55 @@ function draw(data) {
   byId("scope").textContent = data.scope || "";
   byId("warnings").replaceChildren(...(data.warnings || []).map((w) => el("li", w)));
   byId("warnings").hidden = !(data.warnings && data.warnings.length);
-  byId("empty").hidden = !(rows && rows.length === 0);
   byId("updated").textContent = data.succeeded
     ? `Last successful data: ${when(data.succeeded)}. Next GitHub read after ${when(data.next_read)}.`
     : "No data has been loaded yet.";
+  const inventory = data.inventory || [];
+  const c = data.coverage;
+  byId("coverage").hidden = !c;
+  byId("coverage").textContent = c ? `Projects: ${c.eligible} active of ${c.found}${c.list_complete ? "" : "+"} found. `
+    + `${c.read} read, ${c.partial} partly read, ${c.not_read} not read. ${c.with_tasks} with recent agent work.` : "";
   const open = (rows || []).filter((r) => r.stage !== "Merged");
   const merged = (rows || []).filter((r) => r.stage === "Merged");
-  byId("table").hidden = !open.length;
-  byId("rows").replaceChildren(...lines(open));
+  byId("empty").hidden = !(rows && rows.length === 0 && !inventory.length);
+  byId("table").hidden = !(open.length || inventory.length);
+  byId("rows").replaceChildren(...(inventory.length ? projects(inventory, open, merged) : lines(open)));
   byId("merged-section").hidden = !merged.length;
   byId("merged-rows").replaceChildren(...lines(merged));
+}
+
+function group(text) {
+  const head = el("th", text);
+  head.colSpan = 5;
+  const tr = el("tr", undefined, "group");
+  tr.append(head);
+  return tr;
+}
+
+// Every active project gets a heading, with or without work to list under it.
+function projects(inventory, open, merged) {
+  const out = [];
+  for (const p of inventory) {
+    const rows = open.filter((r) => r.project === p.name);
+    const done = merged.some((r) => r.project === p.name);
+    out.push(group(p.name), ...rows.map(line));
+    let text = p.state === "not read" ? `Unknown: not read. ${p.reason || ""}`
+      : p.state === "partial" ? "Partly read: there may be more."
+      : "";
+    if (!rows.length && p.state !== "not read") {
+      text = `${done ? "No open agent tasks; see Recently merged." : "No verified recent agent activity."} ${text}`;
+    } else if (rows.length && p.state === "not read") {
+      text = `Not read this time. ${p.reason || ""} Rows above are from an earlier read.`;
+    }
+    if (text.trim()) {
+      const td = el("td", text.trim(), "muted");
+      td.colSpan = 5;
+      const tr = el("tr", undefined, "empty-project");
+      tr.append(td);
+      out.push(tr);
+    }
+  }
+  return out;
 }
 
 function lines(rows) {
@@ -58,11 +97,7 @@ function lines(rows) {
   for (const r of rows) {
     if (r.project && r.project !== project) {
       project = r.project;
-      const head = el("th", project);
-      head.colSpan = 5;
-      const tr = el("tr", undefined, "group");
-      tr.append(head);
-      out.push(tr);
+      out.push(group(project));
     }
     out.push(line(r));
   }
@@ -92,7 +127,7 @@ function line(r) {
 // Sign-in or access was refused: nothing loaded earlier may stay on the page.
 function forget() {
   last = null;
-  draw({ test_data: false, rows: null, counts: {}, warnings: [], scope: "", succeeded: null });
+  draw({ test_data: false, rows: null, counts: {}, warnings: [], scope: "", succeeded: null, inventory: null, coverage: null });
 }
 
 function showError(text) {

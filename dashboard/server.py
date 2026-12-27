@@ -79,6 +79,7 @@ class FakeGitHub:
 class Board:
     scope = "Tracked jobs in caseystubbs/acc-spike-fixture"
     warnings = ()
+    inventory = coverage = None
 
     """The last complete good picture, plus whether the latest attempt to renew it failed."""
 
@@ -116,6 +117,7 @@ class Board:
 
     def clear(self):
         self.rows, self.succeeded, self.warnings = None, None, ()
+        self.inventory = self.coverage = None
 
     def read(self):
         return [row(n, *self.source.job(n)) for n in self.jobs]
@@ -125,7 +127,8 @@ class Board:
             now = self.clock()
             if now >= self.next_try or (force and now - (self.attempted or 0) >= FORCE_AFTER and not self.limited(now)):
                 self.refresh()
-            return {"test_data": self.test_data, "scope": self.scope, "warnings": list(self.warnings), "rows": self.rows, "counts": counts(self.rows or []),
+            return {"test_data": self.test_data, "scope": self.scope, "warnings": list(self.warnings),
+                    "inventory": self.inventory, "coverage": self.coverage, "rows": self.rows, "counts": counts(self.rows or []),
                     "succeeded": iso(self.succeeded) if self.succeeded else None, "error": self.error,
                     "next_read": iso(self.next_try)}
 
@@ -148,6 +151,11 @@ class Discovery(Board):
     def keep(self, test):
         if self.rows is not None:
             self.rows = [r for r in self.rows if test(r["project"])]
+        if self.inventory is not None:
+            self.inventory = [p for p in self.inventory if test(p["name"])]
+
+    def publish(self, inventory, coverage):
+        self.inventory, self.coverage = inventory, coverage
 
 
 def signed_in(header, key):
