@@ -1,0 +1,13 @@
+# The witness service. No public domain. Secrets arrive as variables at run time; none is baked in.
+FROM --platform=linux/amd64 python:3.13.18-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements-signing.txt ./
+RUN pip install --require-hashes --only-binary=:all: -r requirements-signing.txt
+COPY integration/ integration/
+COPY signing/ signing/
+COPY witness/ witness/
+COPY witnesslink/ witnesslink/
+RUN useradd --system --uid 10001 --no-create-home acc
+USER 10001
+CMD ["python", "-B", "-m", "witnesslink.service", "serve"]

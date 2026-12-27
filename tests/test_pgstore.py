@@ -28,7 +28,8 @@ class PgCase(unittest.TestCase):
         if not _server():
             self.skipTest("local PostgreSQL unavailable: conformance UNRUN")
         PgCase.n += 1
-        self.db = f"t{os.getpid()}_{PgCase.n}"
+        # random: "discover -s tests" without "-t ." imports this module twice, with two counters
+        self.db = f"t{os.urandom(6).hex()}_{PgCase.n}"
         admin = pl.Connection(_server())
         admin.run(f"create database {self.db};", expect_rows=False)
         admin.close()
@@ -334,7 +335,7 @@ class Provenance(PgCase):
         self.assertEqual((again["counts"]["jobs"], again["counts"]["attempts"], again["clock_high_water"]), (1, 1, 1001))
         self.assertEqual(pgstore.read_provenance(self.connect)["digest"], first["digest"])
         PgCase.n += 1
-        db2 = f"t{os.getpid()}_{PgCase.n}"
+        db2 = f"t{os.urandom(6).hex()}_{PgCase.n}"
         admin = pl.Connection(_server())
         admin.run(f"create database {db2};", expect_rows=False)
         admin.close()
