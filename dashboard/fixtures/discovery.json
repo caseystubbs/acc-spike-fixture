@@ -55,6 +55,19 @@
     "disabled": false,
     "pushed_at": "2026-01-19T10:00:00Z",
     "open_issues_count": 3
+   },
+   {
+    "name": "example-gamma",
+    "owner": {
+     "login": "example-owner"
+    },
+    "private": false,
+    "visibility": "public",
+    "fork": false,
+    "archived": false,
+    "disabled": false,
+    "pushed_at": "2026-01-16T10:00:00Z",
+    "open_issues_count": 0
    }
   ],
   "/repos/example-owner/example-alpha/issues": [

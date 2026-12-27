@@ -15,9 +15,10 @@ MAX_BYTES, MAX_PAGES = 5_000_000, 5
 class FetchError(Exception):
     """Fixed text, safe to show."""
 
-    def __init__(self, message, reset=None, denied=False, lost=False):
+    def __init__(self, message, reset=None, denied=False, lost=False, status=None):
         super().__init__(message)
         self.reset, self.denied, self.lost = reset, denied, lost       # lost: access to what was asked for is gone
+        self.status = status
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -51,7 +52,7 @@ class GitHub:
                 wait = _int(e.headers.get("Retry-After")) or 60
                 raise FetchError("GitHub asked for a pause in reading (rate limit).", int(time.time()) + wait) from None
             raise FetchError(f"GitHub answered HTTP {e.code}.", denied=e.code == 401,
-                             lost=e.code in (401, 403, 404, 410, 451)) from None
+                             lost=e.code in (401, 403, 404, 410, 451), status=e.code) from None
         except Exception:  # noqa: BLE001
             raise FetchError("GitHub could not be reached or sent an unreadable answer.") from None
 

@@ -15,7 +15,7 @@ STAGES = ("Queued", "Building", "In review", "Changes requested", "Approved", "C
 OWNERS = ("Claude", "ChatGPT", "Casey", "none")
 ACCEPTANCE = ("Approved", "Completed")
 SHA = re.compile(r"[0-9a-f]{40}")
-SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{16}|github_pat_|sk-[A-Za-z0-9_-]{16}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{12}")
+SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{16}|github_pat_|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{12}")
 MAX_NEXT = 160
 
 

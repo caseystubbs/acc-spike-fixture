@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "dashboard/fixtures/discovery.json"
 DATA = json.loads(DEMO.read_text())
 OWNER, NOW = DATA["owner"], DATA["now"]
-ALPHA, BETA = f"/repos/{OWNER}/example-alpha", f"/repos/{OWNER}/example-beta"
+ALPHA, BETA, GAMMA = (f"/repos/{OWNER}/example-{n}" for n in ("alpha", "beta", "gamma"))
 LIST = f"/users/{OWNER}/repos"
 TOKEN = "github_" + "pat_" + "T" * 30
 KEY = "viewer-password-" + "k" * 24
@@ -96,7 +96,7 @@ class Found(Case):
                                    {**base, "name": "../" + secret}, {**base, "name": ".."}, {"name": None}, "junk"]
         got = self.board().snapshot()
         self.assertNotIn(secret, json.dumps(got))
-        self.assertEqual({p for p in self.hub.paths() if p != LIST and not p.startswith((ALPHA + "/", BETA + "/"))}, set())
+        self.assertEqual({p for p in self.hub.paths() if p != LIST and not p.startswith((ALPHA + "/", BETA + "/", GAMMA + "/"))}, set())
         self.assertTrue(all(r.get_header("Authorization") is None for r in self.hub.requests))
 
     def test_only_the_apps_identify_an_agent_and_only_on_the_owners_posts(self):
@@ -235,6 +235,127 @@ class Evidence(Case):
         self.assertIn("Too many reviews", row["note"])
 
 
+class Inventory(Case):
+    """Every active project is accounted for, with or without agent work."""
+
+    def repo(self, suffix, **change):
+        base = {**DATA["answers"][LIST][0], "name": f"example-{suffix}", "open_issues_count": 0,
+                "pushed_at": "2025-01-01T00:00:00Z"}
+        self.hub.answers[LIST].append({**base, **change})
+
+    def states(self, got):
+        return {p["name"].removeprefix("example-"): p["state"] for p in got["inventory"]}
+
+    def test_every_active_project_is_listed_with_or_without_agent_work(self):
+        self.repo("pushed", pushed_at="2026-01-19T00:00:00Z")          # a recent push and nothing open
+        self.repo("open", open_issues_count=1)                          # old, but with open work
+        self.repo("idle")
+        self.repo("fork", fork=True, open_issues_count=4)
+        self.repo("archived", archived=True, open_issues_count=4)
+        got = self.board().snapshot()
+        self.assertEqual(self.states(got), {"alpha": "read", "beta": "partial", "gamma": "read", "open": "read", "pushed": "read"})   # beta: review limit
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha", "example-beta"})   # none invented
+        self.assertEqual(got["coverage"], {"found": 6, "list_complete": True, "eligible": 5, "read": 4, "partial": 1,
+                                           "not_read": 0, "with_tasks": 2, "with_earlier": 0})
+
+    def test_a_truncated_list_or_project_is_reported_as_incomplete(self):
+        base = self.hub.answers[LIST][2]
+        self.hub.answers[LIST] += [{**base, "name": f"example-{i:03d}", "pushed_at": "2025-01-01T00:00:00Z",
+                                    "open_issues_count": 0} for i in range(400)]
+        self.hub.answers[GAMMA + "/issues/comments"] = [{"issue_url": "x/1"}] * 400
+        got = self.board().snapshot()
+        self.assertIn("Coverage is incomplete: the repository list is longer than the dashboard reads.", got["warnings"])
+        self.assertFalse(got["coverage"]["list_complete"])
+        self.assertEqual(self.states(got)["gamma"], "partial")
+
+    def test_failures_are_counted_and_a_refused_project_is_not_named(self):
+        for failure, named in ((500, True), (410, True), (403, False), (404, False), (451, False)):
+            self.now[0], self.hub.fail = NOW, {}
+            board = self.board()
+            board.snapshot()
+            self.hub.fail = {GAMMA + "/issues": failure}
+            self.now[0] += 4000
+            got = board.snapshot()
+            self.assertEqual("gamma" in self.states(got), named, failure)
+            self.assertEqual((got["coverage"]["eligible"], got["coverage"]["not_read"]), (3, 1), failure)      # counted even when not named
+            self.assertEqual("example-gamma" in json.dumps(got), named, failure)
+            self.assertTrue(any("could not be read" in w for w in got["warnings"]), failure)
+
+    def test_a_stopped_read_says_nothing_was_covered_and_drops_what_is_no_longer_visible(self):
+        board = self.board()
+        board.snapshot()
+        self.hub.answers[LIST][1].update(private=True, visibility="private")
+        self.hub.fail = {ALPHA + "/issues": (429, {"Retry-After": "30"})}
+        self.now[0] += 4000
+        got = board.snapshot()
+        self.assertEqual(self.states(got), {"alpha": "not read", "gamma": "not read"})
+        self.assertEqual((got["coverage"]["read"], got["coverage"]["not_read"]), (0, 2))
+        self.assertNotIn("example-beta", json.dumps(got))
+
+    def test_a_first_read_that_is_rate_limited_still_lists_the_active_projects(self):
+        self.hub.fail = {BETA + "/issues": (429, {"Retry-After": "30"})}
+        got = self.board().snapshot()
+        self.assertIsNone(got["rows"])
+        self.assertEqual(self.states(got), {n: "not read" for n in ("alpha", "beta", "gamma")})
+
+    def test_the_inventory_goes_when_the_list_or_the_token_is_refused(self):
+        for path, failure in (("/user/repos", 403), ("/user/repos", 500), (ALPHA + "/issues", 401)):
+            self.now[0], self.hub.fail = NOW, {}
+            board = self.board(private=True)
+            self.assertEqual(len(board.snapshot()["inventory"]), 3)
+            self.hub.fail = {path: failure}
+            self.now[0] += 4000
+            got = board.snapshot()
+            self.assertEqual((got["inventory"], got["coverage"]), (None, None), failure)
+            self.assertNotIn("example-", json.dumps(got["rows"]))
+
+    def test_ordinary_names_are_shown_and_secret_shaped_ones_are_not(self):
+        fake = "sk-" + "a" * 20
+        self.repo("x", name="task-management-dashboard", open_issues_count=1)
+        self.repo("y", name=fake, open_issues_count=1)
+        got = json.dumps(self.board().snapshot()["inventory"])
+        self.assertIn("task-management-dashboard", got)
+        self.assertNotIn(fake, got)
+
+    def test_activity_is_counted_before_the_display_limit_cuts_rows(self):
+        with mock.patch.object(discover, "MAX_ROWS", 3), mock.patch.dict(discover.MAX_REVIEWED, {False: 20}):
+            got = self.board().snapshot()
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"})
+        by = {p["name"]: (p["state"], p["observed"], p["shown"]) for p in got["inventory"]}
+        self.assertEqual(by, {"example-alpha": ("read", 3, 3), "example-beta": ("read", 4, 0),
+                              "example-gamma": ("read", 0, 0)})
+        self.assertEqual(got["coverage"]["with_tasks"], 2)
+        self.assertIn("Only the first 3 of 7 tasks are shown; the totals above count only those.", got["warnings"])
+
+    def test_a_project_that_goes_inactive_leaves_no_rows_or_counts_behind_when_a_read_stops(self):
+        board = self.board()
+        self.assertEqual(board.snapshot()["coverage"]["with_tasks"], 2)
+        self.hub.answers[LIST][1].update(pushed_at="2025-01-01T00:00:00Z", open_issues_count=0)
+        self.hub.fail = {ALPHA + "/issues": (429, {"Retry-After": "30"})}
+        self.now[0] += 4000
+        got = board.snapshot()
+        self.assertEqual(self.states(got), {"alpha": "not read", "gamma": "not read"})
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"})               # merged rows included
+        self.assertNotIn("example-beta", json.dumps(got))
+        self.assertEqual((got["coverage"]["with_tasks"], got["coverage"]["with_earlier"]), (0, 1))
+        self.assertEqual([(p["observed"], p["shown"], p["earlier"]) for p in got["inventory"]], [(0, 0, 3), (0, 0, 0)])
+
+    def test_rows_kept_for_a_failed_project_are_counted_as_earlier_not_current(self):
+        board = self.board()
+        board.snapshot()
+        self.hub.fail = {BETA + "/issues": 500}
+        self.now[0] += 4000
+        got = board.snapshot()
+        beta = next(p for p in got["inventory"] if p["name"] == "example-beta")
+        self.assertEqual((beta["observed"], beta["shown"], beta["earlier"]), (0, 0, 4))
+        self.assertEqual((got["coverage"]["with_tasks"], got["coverage"]["with_earlier"]), (1, 1))
+
+    def test_tracked_mode_has_no_inventory(self):
+        source = server.Fixture(ROOT / "dashboard/fixtures/demo.json")
+        got = server.Board(source, source.numbers, test_data=True).snapshot()
+        self.assertEqual((got["inventory"], got["coverage"]), (None, None))
+
+
 class Limits(Case):
     def test_more_repositories_or_pages_than_the_budget_are_reported_as_partial(self):
         base = self.hub.answers[LIST][0]
@@ -242,7 +363,11 @@ class Limits(Case):
         self.hub.answers[f"/repos/{OWNER}/example-000/issues/comments"] = [{"issue_url": "x/1"}] * 400
         got = self.board().snapshot()
         cap = discover.MAX_REPOS[False]
-        self.assertIn(f"{150 - cap} more active project(s) were not read.", got["warnings"])
+        self.assertIn(f"Coverage is incomplete: {150 - cap} eligible project(s) are over the limit and not read.",
+                      got["warnings"])
+        self.assertEqual(got["coverage"], {"found": 150, "list_complete": True, "eligible": 150, "read": cap - 1,
+                                           "partial": 1, "not_read": 150 - cap, "with_tasks": 0, "with_earlier": 0})
+        self.assertEqual(len(got["inventory"]), 150)
         self.assertIn("A busy project was read only in part.", got["warnings"])
         self.assertLessEqual(len(self.hub.requests), discover.MAX_LIST_PAGES + cap * (3 * (discover.MAX_PAGES + 1) + discover.MAX_REVIEWED[False] * discover.MAX_PAGES))
 
@@ -258,8 +383,8 @@ class Limits(Case):
         hub.open = (lambda real: lambda req, timeout: _no_limit(real(req, timeout)))(hub.open)
         board.snapshot()
         cost = len(hub.requests)
-        self.assertEqual(cost, 10)                  # the list, three reads per project, three pull requests' reviews
-        self.assertEqual(board.interval(), 750)
+        self.assertEqual(cost, 13)                  # the list, three reads per project, three pull requests' reviews
+        self.assertEqual(board.interval(), 975)
         for _ in range(50):
             self.now[0] += 1
             board.snapshot()
@@ -358,7 +483,7 @@ class Failures(Case):
     def test_the_page_forgets_everything_when_access_is_refused(self):
         script = (ROOT / "dashboard/static/app.js").read_text()
         self.assertRegex(script, r"res\.status === 401 \|\| res\.status === 403\) \{\s*forget\(\);")
-        self.assertRegex(script, r"function forget\(\) \{\s*last = null;\s*draw\(\{[^}]*rows: null")
+        self.assertRegex(script, r"function forget\(\) \{\s*last = null;\s*draw\(\{.*rows: null.*inventory: null")
 
     def test_private_mode_sends_the_token_in_gets_only_and_never_returns_it(self):
         got = self.board(private=True).snapshot()
@@ -439,6 +564,7 @@ class SignIn(Case):
         self.assertEqual(self.hub.requests, [])
 
     def test_the_password_opens_it_and_neither_secret_is_in_any_answer(self):
+        self.assertIn(b"example-gamma", self.ask("/api/status", KEY)[2])     # the inventory, only to a signed-in viewer
         for path in ("/", "/app.js", "/api/status"):
             code, headers, body = self.ask(path, KEY)
             self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
