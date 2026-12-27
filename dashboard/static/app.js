@@ -47,7 +47,8 @@ function draw(data) {
   const c = data.coverage;
   byId("coverage").hidden = !c;
   byId("coverage").textContent = c ? `Projects: ${c.eligible} active of ${c.found}${c.list_complete ? "" : "+"} found. `
-    + `${c.read} read, ${c.partial} partly read, ${c.not_read} not read. ${c.with_tasks} with recent agent work.` : "";
+    + `${c.read} read, ${c.partial} partly read, ${c.not_read} not read. ${c.with_tasks} with verified recent agent work.`
+    + (c.with_earlier ? ` ${c.with_earlier} showing rows from an earlier read.` : "") : "";
   const open = (rows || []).filter((r) => r.stage !== "Merged");
   const merged = (rows || []).filter((r) => r.stage === "Merged");
   byId("empty").hidden = !(rows && rows.length === 0 && !inventory.length);
@@ -72,16 +73,22 @@ function projects(inventory, open, merged) {
     const rows = open.filter((r) => r.project === p.name);
     const done = merged.some((r) => r.project === p.name);
     out.push(group(p.name), ...rows.map(line));
-    let text = p.state === "not read" ? `Unknown: not read. ${p.reason || ""}`
-      : p.state === "partial" ? "Partly read: there may be more."
-      : "";
-    if (!rows.length && p.state !== "not read") {
-      text = `${done ? "No open agent tasks; see Recently merged." : "No verified recent agent activity."} ${text}`;
-    } else if (rows.length && p.state === "not read") {
-      text = `Not read this time. ${p.reason || ""} Rows above are from an earlier read.`;
+    const text = [];
+    const omitted = p.observed - p.shown;
+    if (p.state === "not read") {
+      text.push(`Unknown: not read this time. ${p.reason || ""}`);
+      if (p.earlier) text.push("Rows shown for it are from an earlier read.");
+    } else if (!p.observed) {
+      text.push("No verified recent agent activity.");
+    } else if (!p.shown) {
+      text.push(`${p.observed} verified recent task(s) found but not shown: the task display limit was reached.`);
+    } else {
+      if (omitted) text.push(`${omitted} more verified task(s) not shown: the task display limit was reached.`);
+      if (!rows.length && done) text.push("No open agent tasks shown; see Recently merged.");
     }
-    if (text.trim()) {
-      const td = el("td", text.trim(), "muted");
+    if (p.state === "partial") text.push("Partly read: there may be more.");
+    if (text.length) {
+      const td = el("td", text.join(" ").trim(), "muted");
       td.colSpan = 5;
       const tr = el("tr", undefined, "empty-project");
       tr.append(td);

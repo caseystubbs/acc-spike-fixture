@@ -51,7 +51,9 @@ next read. To go back, remove the four variables and redeploy.
 - **Every active project is listed**, with or without tasks: the owner's, not a fork or archived, pushed in the last 14
   days or with open issues or pull requests. One with nothing to show says **No verified recent agent activity**; one that
   was not read says **Unknown**. The page counts how many were found, are active, were read, partly read or not read, and
-  warns when a limit or failure makes coverage incomplete. A project GitHub refuses to show is counted but not named. Only
+  warns when a limit or failure makes coverage incomplete. Activity is counted before the 200-task display limit, and a
+  project whose tasks the limit cuts says so. A project that is no longer active loses its cached rows; rows kept from an
+  earlier read are counted separately. A project GitHub refuses to show is counted but not named. Only
   repositories the credential can list are counted at all.
 - Items: updated in the last 14 days **and** posted or commented on by the Claude or ChatGPT GitHub app for the owner, or
   carrying a status entry. Text, branch names and the shared account never identify an agent.

@@ -256,7 +256,7 @@ class Inventory(Case):
         self.assertEqual(self.states(got), {"alpha": "read", "beta": "partial", "gamma": "read", "open": "read", "pushed": "read"})   # beta: review limit
         self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha", "example-beta"})   # none invented
         self.assertEqual(got["coverage"], {"found": 6, "list_complete": True, "eligible": 5, "read": 4, "partial": 1,
-                                           "not_read": 0, "with_tasks": 2})
+                                           "not_read": 0, "with_tasks": 2, "with_earlier": 0})
 
     def test_a_truncated_list_or_project_is_reported_as_incomplete(self):
         base = self.hub.answers[LIST][2]
@@ -317,6 +317,39 @@ class Inventory(Case):
         self.assertIn("task-management-dashboard", got)
         self.assertNotIn(fake, got)
 
+    def test_activity_is_counted_before_the_display_limit_cuts_rows(self):
+        with mock.patch.object(discover, "MAX_ROWS", 3), mock.patch.dict(discover.MAX_REVIEWED, {False: 20}):
+            got = self.board().snapshot()
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"})
+        by = {p["name"]: (p["state"], p["observed"], p["shown"]) for p in got["inventory"]}
+        self.assertEqual(by, {"example-alpha": ("read", 3, 3), "example-beta": ("read", 4, 0),
+                              "example-gamma": ("read", 0, 0)})
+        self.assertEqual(got["coverage"]["with_tasks"], 2)
+        self.assertIn("Only the first 3 of 7 tasks are shown; the totals above count only those.", got["warnings"])
+
+    def test_a_project_that_goes_inactive_leaves_no_rows_or_counts_behind_when_a_read_stops(self):
+        board = self.board()
+        self.assertEqual(board.snapshot()["coverage"]["with_tasks"], 2)
+        self.hub.answers[LIST][1].update(pushed_at="2025-01-01T00:00:00Z", open_issues_count=0)
+        self.hub.fail = {ALPHA + "/issues": (429, {"Retry-After": "30"})}
+        self.now[0] += 4000
+        got = board.snapshot()
+        self.assertEqual(self.states(got), {"alpha": "not read", "gamma": "not read"})
+        self.assertEqual({r["project"] for r in got["rows"]}, {"example-alpha"})               # merged rows included
+        self.assertNotIn("example-beta", json.dumps(got))
+        self.assertEqual((got["coverage"]["with_tasks"], got["coverage"]["with_earlier"]), (0, 1))
+        self.assertEqual([(p["observed"], p["shown"], p["earlier"]) for p in got["inventory"]], [(0, 0, 3), (0, 0, 0)])
+
+    def test_rows_kept_for_a_failed_project_are_counted_as_earlier_not_current(self):
+        board = self.board()
+        board.snapshot()
+        self.hub.fail = {BETA + "/issues": 500}
+        self.now[0] += 4000
+        got = board.snapshot()
+        beta = next(p for p in got["inventory"] if p["name"] == "example-beta")
+        self.assertEqual((beta["observed"], beta["shown"], beta["earlier"]), (0, 0, 4))
+        self.assertEqual((got["coverage"]["with_tasks"], got["coverage"]["with_earlier"]), (1, 1))
+
     def test_tracked_mode_has_no_inventory(self):
         source = server.Fixture(ROOT / "dashboard/fixtures/demo.json")
         got = server.Board(source, source.numbers, test_data=True).snapshot()
@@ -333,7 +366,7 @@ class Limits(Case):
         self.assertIn(f"Coverage is incomplete: {150 - cap} eligible project(s) are over the limit and not read.",
                       got["warnings"])
         self.assertEqual(got["coverage"], {"found": 150, "list_complete": True, "eligible": 150, "read": cap - 1,
-                                           "partial": 1, "not_read": 150 - cap, "with_tasks": 0})
+                                           "partial": 1, "not_read": 150 - cap, "with_tasks": 0, "with_earlier": 0})
         self.assertEqual(len(got["inventory"]), 150)
         self.assertIn("A busy project was read only in part.", got["warnings"])
         self.assertLessEqual(len(self.hub.requests), discover.MAX_LIST_PAGES + cap * (3 * (discover.MAX_PAGES + 1) + discover.MAX_REVIEWED[False] * discover.MAX_PAGES))

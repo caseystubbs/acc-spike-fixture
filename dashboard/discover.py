@@ -4,6 +4,7 @@ An item is listed only when GitHub records that the Claude or ChatGPT app posted
 when it carries a structured status entry. Text, branch names and the shared account never identify an agent.
 """
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from dashboard.github import FetchError
@@ -321,7 +322,7 @@ def discover(client, owner, private, now_seconds, cache):
     except Exception:
         cache.clear()                               # without the list, no project is known to be visible any more
         raise
-    cache.keep(lambda name: name in verified)
+    cache.keep(set(eligible).__contains__)          # visible but no longer active is not current coverage either
     names, cap = eligible[:MAX_REPOS[private]], MAX_REPOS[private]
     state = dict.fromkeys(eligible, "not read")
     reason = dict.fromkeys(eligible[cap:], "Over the number of projects read at once.")
@@ -331,14 +332,16 @@ def discover(client, owner, private, now_seconds, cache):
     if len(eligible) > cap:
         warnings.append(f"Coverage is incomplete: {len(eligible) - cap} eligible project(s) are over the limit and not read.")
 
-    def publish(rows):
-        inventory = [{"name": shown(n), "state": state[n], "reason": reason.get(n)}
+    def publish(observed, displayed, earlier):
+        """Per project: verified tasks found by this read, how many are displayed, and rows kept from an earlier one."""
+        inventory = [{"name": shown(n), "state": state[n], "reason": reason.get(n), "observed": observed[n],
+                      "shown": displayed[n], "earlier": earlier[n]}
                      for n in sorted(eligible, key=str.lower) if n not in refused]     # a refused project is not named
         states = list(state.values())
         cache.publish(inventory, {
             "found": len(verified), "list_complete": complete, "eligible": len(eligible), "read": states.count("read"),
             "partial": states.count("partial"), "not_read": states.count("not read"),
-            "with_tasks": len({r.get("project") for r in rows or []})})
+            "with_tasks": sum(1 for n in eligible if observed[n]), "with_earlier": sum(1 for n in eligible if earlier[n])})
 
     rows, failed, unattributed = [], 0, 0
     try:
@@ -354,7 +357,7 @@ def discover(client, owner, private, now_seconds, cache):
                     raise
                 failed += 1
                 reason[name] = "GitHub refused to show it." if e.lost else "It could not be read."
-                rows += [{**r, "note": "Out of date: this project could not be read."}
+                rows += [{**r, "project": name, "earlier": True, "note": "Out of date: this project could not be read."}
                          for r in (cache.rows or []) if r.get("project") == shown(name)]
                 continue
             except Exception:  # noqa: BLE001  one malformed project does not hide the others
@@ -370,7 +373,8 @@ def discover(client, owner, private, now_seconds, cache):
         for name in names:                             # this attempt's results are discarded, so nothing counts as read
             state[name] = "not read"
             reason.setdefault(name, "Reading stopped before this refresh finished.")
-        publish(cache.rows)
+        kept = Counter(r["project"] for r in cache.rows or [])         # nothing found now; these are from before
+        publish(Counter(), Counter(), Counter({n: kept[shown(n)] for n in eligible}))
         raise
     if failed:
         warnings.append(f"{failed} project(s) could not be read.")
@@ -378,11 +382,15 @@ def discover(client, owner, private, now_seconds, cache):
         warnings.append(f"{len(refused)} project(s) refused access and are not named.")
     if unattributed:
         warnings.append(f"{unattributed} recent item(s) with no recorded agent activity are not shown.")
-    for r in rows:
-        r["project"] = shown(r["project"])
     rows.sort(key=lambda r: str(r["updated"]), reverse=True)
     rows.sort(key=lambda r: r["project"].lower())
+    fresh = [r for r in rows if not r.get("earlier")]                   # counted before the display limit cuts anything
+    observed = Counter(r["project"] for r in fresh)
     if len(rows) > MAX_ROWS:
-        warnings.append("Only the first 200 tasks are shown.")
-    publish(rows[:MAX_ROWS])
-    return rows[:MAX_ROWS], warnings
+        warnings.append(f"Only the first {MAX_ROWS} of {len(rows)} tasks are shown; the totals above count only those.")
+    rows = rows[:MAX_ROWS]
+    publish(observed, Counter(r["project"] for r in rows if not r.get("earlier")),
+            Counter(r["project"] for r in rows if r.get("earlier")))
+    for r in rows:
+        r["project"] = shown(r["project"])
+    return rows, warnings
