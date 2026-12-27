@@ -384,6 +384,25 @@ DISCOVERY_FILES = MappingProxyType({
 })
 
 
+# Ninth reviewed template (dashboard project inventory, PR #64). Exactly these modified files, this base and head only, and the
+# exact raw diff. No path under dashboard/ or tests/ is allowed by prefix.
+INVENTORY_BASE = "25daa69d0631d2aa914be48fe3ea539141a83090"
+INVENTORY_HEAD = "6700f56190dcc7c229105584658f3652f92ad20f"
+INVENTORY_DIFF_SHA256 = "afd38038ef0a2e7a3bacc33b7a0fb0289317c498e9c2bdec212aaa1f0eab6a8a"
+INVENTORY_FILES = MappingProxyType({
+    "dashboard/README.md": ("modified", "e0b2ff3eaa93d0d69419ea762ce4f59df0f16ea01cc0855c268fb3af1aa3ffb3"),
+    "dashboard/discover.py": ("modified", "a1005ae1b4cfcaac01619d6a7543d623b413f863d5788d3cd7eaebe2086990e4"),
+    "dashboard/fixtures/discovery.json": ("modified", "c79bd2fd31a9e72dd818333fbaea614cc2074418baaf4e382f8e2adbc3b3397e"),
+    "dashboard/github.py": ("modified", "c49cce21d4b8c8ff9dc50cfda9333c6ba5448bb42849bb35aba7d82f3f5522d7"),
+    "dashboard/server.py": ("modified", "7ca5c4766f2da049f59455224c6cbbee9736d494dcf165e0b0f2574a0b65791e"),
+    "dashboard/static/app.js": ("modified", "45a5aed20bcea868e35f4fe66b7de6bf96540afa3b10d81cd89bb8ea3aef858c"),
+    "dashboard/static/index.html": ("modified", "eee551bbc2fc0382cea415d9470a6a69ffe39692e13044c47910d454d3b4c448"),
+    "dashboard/static/style.css": ("modified", "8721ac7bb2270e4e68193513ca0c5d7e50d0a8e06cb8d9b24b373a2361872b43"),
+    "dashboard/status.py": ("modified", "16d15535fca3c0a36272540f301f3b9b38f8740c9b6c744735e15ce484299a60"),
+    "tests/test_dashboard_discovery.py": ("modified", "ceb3ab16252e67c68affab7887c9303eccb998f08571d09088df91c8b12ba4a6"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -408,7 +427,9 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(DISCOVERY_FILES):
+    if set(parsed) == set(INVENTORY_FILES):
+        files, refs = INVENTORY_FILES, (INVENTORY_BASE, INVENTORY_HEAD)
+    elif set(parsed) == set(DISCOVERY_FILES):
         files, refs = DISCOVERY_FILES, (DISCOVERY_BASE, DISCOVERY_HEAD)
     elif set(parsed) == set(DASHBOARD_FILES):
         files, refs = DASHBOARD_FILES, (DASHBOARD_BASE, DASHBOARD_HEAD)
@@ -459,13 +480,15 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(DISCOVERY_FILES), set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(INVENTORY_FILES), set(DISCOVERY_FILES), set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
     if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(INVENTORY_FILES) and hashlib.sha256(raw).hexdigest() != INVENTORY_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")
     if set(parsed) == set(DISCOVERY_FILES) and hashlib.sha256(raw).hexdigest() != DISCOVERY_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")
