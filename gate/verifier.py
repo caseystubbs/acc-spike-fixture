@@ -326,6 +326,83 @@ WITNESS_FILES = MappingProxyType({
 })
 
 
+# Sixth reviewed template (the source upload goes behind the runner's effect gate, PR #52). Exact set, this base and head only,
+# and the exact raw diff.
+SOURCE_BASE = "cecae3839b61448dc7effbf8db1da04315b018a8"
+SOURCE_HEAD = "39035716fcda0c8d161af1f4d526804e32e3167b"
+SOURCE_DIFF_SHA256 = "57b1eed77b2c23bae017f17af82b26e67a0b43f5165fb6147f45b91e003397a7"
+SOURCE_FILES = MappingProxyType({
+    "acc/DEV_TRANSPORT.md": ("modified", "1d73368e69f402991170f8581bf766e8b279abb1b488d9d3c1cd156216e9c1b4"),
+    "acc/devtransport.py": ("modified", "d5cf679c7091db870a6abd050394f0c9bfbd368bb4d9af65ee4488e06ba98e6a"),
+    "acc/pgwitness.py": ("modified", "50176e0c06d3612a21e6ba7d26ebcd8b2b7d5a07653b9b68a0166f20a84831e0"),
+    "acc/runner.py": ("modified", "2b24f488025fb9c8e2233b810a7953bfbeb77c6a180012f515fd73f352c7db19"),
+    "acc/store.py": ("modified", "1b35c62a28ab08e3d4988fc86a2aee5c332b91b3365bc6628e09b7eec0e31524"),
+    "tests/test_devtransport.py": ("modified", "12ba7ab90fa7f83b322a4e08ec1ce7805339186c67078a8f3726c181ed6f26ad"),
+    "tests/test_source_gate.py": ("added", "93f9094c376700bfd6cd5a0e426de099685bc22ef9a5c69f0865620763d580a8"),
+})
+
+
+# Seventh reviewed template (the read-only Project Dashboard, PR #59). Exact set of added files, this base and head only, and the
+# exact raw diff. No other file under dashboard/ is allowed by this or by any class.
+DASHBOARD_BASE = "2ea93212862ac5618c1f608ceb6a08ab18a5a9de"
+DASHBOARD_HEAD = "3a10e770c9600fdbe4f956c52c91cf6766e750c1"
+DASHBOARD_DIFF_SHA256 = "1c066d84d97299c4f1a86373f3ae3137d099517652bc04f8ae2daf7c13e8621c"
+DASHBOARD_FILES = MappingProxyType({
+    "dashboard/Dockerfile": ("added", "7640784e99917525fdc0dc2740bc1b7849271505af103e4c13fb0d7ffcbf5a6d"),
+    "dashboard/README.md": ("added", "6ca424e1a3ee91b4a8a1203df983e6648900fa17afc7ef35f7ad08f1064f2330"),
+    "dashboard/__init__.py": ("added", "095d07ef164902890beb205cd94c688ad45ec52d62836805ee329bcafb231ab4"),
+    "dashboard/fixtures/demo.json": ("added", "873ae99c7df4f9ddddf2d001accd4f977f31fd976cf8479584ad59822a0a67fd"),
+    "dashboard/github.py": ("added", "ebb2f2cb5c3290d32fbe1f1d82da80157ee76ba78257f88432babd5e86b4d7c6"),
+    "dashboard/jobs.json": ("added", "cff42c258f98d082737e1023ef3ef1c2ef8b823bf40479d87a1a2d92c4766de8"),
+    "dashboard/railway.json": ("added", "a6b6f2a387d76df46ec1123bd397deca10ac763066032f6187ca444db837a69f"),
+    "dashboard/server.py": ("added", "c0b139ab48a8ac55c5368d5f07a475ea0b17f74b1d850753393ea174f193cd31"),
+    "dashboard/static/app.js": ("added", "0a76d8feac449dbaf60624b5dff54b3c83f4190b07f0b81ed1b1103e844c7211"),
+    "dashboard/static/index.html": ("added", "4f726e42faef2034d51652d0e34b36b0dc9c0889df64a70be153b7a8c5040d04"),
+    "dashboard/static/style.css": ("added", "f8823fd860597303aff11557fadf24fea0e4373d09f646495fd085c49aa4540c"),
+    "dashboard/status.py": ("added", "14d0e823ff78ba458dd29b6076bb5bb7a706d1407ceb87f6908b9361da8f465c"),
+    "tests/test_dashboard.py": ("added", "2760688fcb268009f83b6d2d52114aa8df57aabaa637e17097e929dd5cb092b7"),
+})
+
+
+# Eighth reviewed template (dashboard project discovery, PR #62). Exactly these modified and added files, this base and head only,
+# and the exact raw diff. No path under dashboard/ or tests/ is allowed by prefix.
+DISCOVERY_BASE = "4947623cb2f1dd4b13c6d1e5fea46e9af8534995"
+DISCOVERY_HEAD = "b75325e9c8ba839b989a136f35aae242f7ef7680"
+DISCOVERY_DIFF_SHA256 = "1e12f33d09f1a478099d074e7c1de80afd9eb1d9a6897fcba2c13e655527913b"
+DISCOVERY_FILES = MappingProxyType({
+    "dashboard/README.md": ("modified", "7946b09de604ec82e7b054676b8cfb114144cf088f9723fc3edd8517073eed0d"),
+    "dashboard/discover.py": ("added", "333c5dc25c6681d8358ccd2c2d448dde3504b04c2b7170f27baa4389ac47ca44"),
+    "dashboard/fixtures/discovery.json": ("added", "e22ba3042e34e66237ca1847e5e75bd122679090fb0206bfae98f05c07c272f5"),
+    "dashboard/github.py": ("modified", "4db7dae60d5292d80877d719061243063cc0aa8ecbc7088000fadb1201fdee92"),
+    "dashboard/server.py": ("modified", "5ebc874016f2d6f45e6d234914b21fdc606b64ffd12d18970cd8145d48f89628"),
+    "dashboard/static/app.js": ("modified", "85830d41df26e89e5adb2de46ab96df00064dbb3a2b3d0bcc24e5c4c8520f117"),
+    "dashboard/static/index.html": ("modified", "00238ac86623f0f55f7a5a7fd8fcab69c31020850245636c41e3b3fe4eebef5b"),
+    "dashboard/static/style.css": ("modified", "6bb217e0e5fbe601435f7ed7675f088f8d53e1e9c348f727b4b85c0ea5c579a8"),
+    "dashboard/status.py": ("modified", "41eba81dce479ddd0c59783914017df40362d2e96f6bd6ea7fc61181d63439fc"),
+    "tests/test_dashboard.py": ("modified", "74f9bcbcd1ac2d42675139cf29f693b9b868008c8f4b2a69aafd3c7c666f6db8"),
+    "tests/test_dashboard_discovery.py": ("added", "82a605baa90c36415c1c32171571873fcf63104bb92dc8655cc75e1b51199102"),
+})
+
+
+# Ninth reviewed template (dashboard project inventory, PR #64). Exactly these modified files, this base and head only, and the
+# exact raw diff. No path under dashboard/ or tests/ is allowed by prefix.
+INVENTORY_BASE = "25daa69d0631d2aa914be48fe3ea539141a83090"
+INVENTORY_HEAD = "b588c565e76e53a68971f38c3036133539bed9e0"
+INVENTORY_DIFF_SHA256 = "2aacf82d4a0b291bae7d965a725c39e065b495b30be7a1adfb9dbb6ad3d798ba"
+INVENTORY_FILES = MappingProxyType({
+    "dashboard/README.md": ("modified", "51f40e74bc970890099f5444851f423538367991152790b921d7543ed9ce3d19"),
+    "dashboard/discover.py": ("modified", "1c3e08a87601a4e1faab7aa6315e4203f566151e072686a7bc7ca5940b5f9b2e"),
+    "dashboard/fixtures/discovery.json": ("modified", "c79bd2fd31a9e72dd818333fbaea614cc2074418baaf4e382f8e2adbc3b3397e"),
+    "dashboard/github.py": ("modified", "c49cce21d4b8c8ff9dc50cfda9333c6ba5448bb42849bb35aba7d82f3f5522d7"),
+    "dashboard/server.py": ("modified", "7ca5c4766f2da049f59455224c6cbbee9736d494dcf165e0b0f2574a0b65791e"),
+    "dashboard/static/app.js": ("modified", "dbdf24e48f36c3cc3ae213d566fa418f1052eb696d7d79cbb255d96265de64da"),
+    "dashboard/static/index.html": ("modified", "eee551bbc2fc0382cea415d9470a6a69ffe39692e13044c47910d454d3b4c448"),
+    "dashboard/static/style.css": ("modified", "8721ac7bb2270e4e68193513ca0c5d7e50d0a8e06cb8d9b24b373a2361872b43"),
+    "dashboard/status.py": ("modified", "16d15535fca3c0a36272540f301f3b9b38f8740c9b6c744735e15ce484299a60"),
+    "tests/test_dashboard_discovery.py": ("modified", "644179b9e6b911c46e58557b2f42cc721377db50e0cd8e7246624b6009be391c"),
+})
+
+
 def derive_class(parsed):
     """Independent of any receipt, PR text or API label. Unexpected files make it None (denied).
 
@@ -350,7 +427,15 @@ def derive_class(parsed):
 def template_class(transport, parsed, base, head):
     """REVIEWED_TEMPLATE only if the PR touches exactly MODIFY_FILES at MODIFY_BASE/MODIFY_HEAD, or exactly TEMPLATE_FILES, each with the exact status, and the bytes of every file at the
     verified head hash to the trusted constant. Anything else raises; nothing is broadened to a path prefix or a pattern."""
-    if set(parsed) == set(WITNESS_FILES):
+    if set(parsed) == set(INVENTORY_FILES):
+        files, refs = INVENTORY_FILES, (INVENTORY_BASE, INVENTORY_HEAD)
+    elif set(parsed) == set(DISCOVERY_FILES):
+        files, refs = DISCOVERY_FILES, (DISCOVERY_BASE, DISCOVERY_HEAD)
+    elif set(parsed) == set(DASHBOARD_FILES):
+        files, refs = DASHBOARD_FILES, (DASHBOARD_BASE, DASHBOARD_HEAD)
+    elif set(parsed) == set(SOURCE_FILES):
+        files, refs = SOURCE_FILES, (SOURCE_BASE, SOURCE_HEAD)
+    elif set(parsed) == set(WITNESS_FILES):
         files, refs = WITNESS_FILES, (WITNESS_BASE, WITNESS_HEAD)
     elif set(parsed) == set(INC2A_FILES):
         files, refs = INC2A_FILES, (INC2A_BASE, INC2A_HEAD)
@@ -395,12 +480,20 @@ def _verify(transport, receipts, number):
     raw = transport.get_diff(REPO, number, head)
     parsed = parse_diff(raw)
     files = _check_files(transport.get_files(REPO, number, head), parsed)
-    templated = set(parsed) in (set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
+    templated = set(parsed) in (set(INVENTORY_FILES), set(DISCOVERY_FILES), set(DASHBOARD_FILES), set(SOURCE_FILES), set(WITNESS_FILES), set(INC2A_FILES), set(INTAKE_FILES)) or any(p in TEMPLATE_FILES or p in MODIFY_FILES for p in parsed)
     cls = template_class(transport, parsed, base, head) if templated else derive_class(parsed)
     if cls is None:
         raise Deny("UNEXPECTED_FILES")
     if set(parsed) == set(WITNESS_FILES) and hashlib.sha256(raw).hexdigest() != WITNESS_DIFF_SHA256:
         raise Deny("TEMPLATE_DIFF_MISMATCH")                  # this template pins the raw diff too, whatever a receipt says
+    if set(parsed) == set(SOURCE_FILES) and hashlib.sha256(raw).hexdigest() != SOURCE_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(INVENTORY_FILES) and hashlib.sha256(raw).hexdigest() != INVENTORY_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(DISCOVERY_FILES) and hashlib.sha256(raw).hexdigest() != DISCOVERY_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
+    if set(parsed) == set(DASHBOARD_FILES) and hashlib.sha256(raw).hexdigest() != DASHBOARD_DIFF_SHA256:
+        raise Deny("TEMPLATE_DIFF_MISMATCH")
     # Re-read: base, head and state must not move between the reads above.
     base2, head2 = _check_pr(transport.get_pr(REPO, number), number)
     if (base2, head2) != (base, head) or transport.get_main_sha(REPO) != base:

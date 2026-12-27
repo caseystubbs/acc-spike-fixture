@@ -368,10 +368,12 @@ class WitnessTemplate(unittest.TestCase):
         make = {"modified": mod_file, "added": new_file, "removed": del_file}
         return "".join(make[s](p) for p, s in rows).encode()
 
+    PREFIX, NUMBER = "WITNESS", 48
+
     def setUp(self):
         files = {p: (s, hashlib.sha256(self.BODIES[p]).hexdigest()) for p, s in self.ROWS}
-        for name, value in (("WITNESS_FILES", files), ("WITNESS_BASE", BASE), ("WITNESS_HEAD", HEAD),
-                            ("WITNESS_DIFF_SHA256", hashlib.sha256(self.diff(self.ROWS)).hexdigest())):
+        for name, value in ((f"{self.PREFIX}_FILES", files), (f"{self.PREFIX}_BASE", BASE), (f"{self.PREFIX}_HEAD", HEAD),
+                            (f"{self.PREFIX}_DIFF_SHA256", hashlib.sha256(self.diff(self.ROWS)).hexdigest())):
             patch = mock.patch.object(v, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -379,11 +381,11 @@ class WitnessTemplate(unittest.TestCase):
     def decide(self, bodies=None, rows=None, diff=None, receipt=None, main=BASE, **pr):
         rows = rows or self.ROWS
         diff = diff or self.diff(rows)
-        t = MockTransport(diff, [{"filename": p, "status": s} for p, s in rows], number=48, main=main, **pr)
+        t = MockTransport(diff, [{"filename": p, "status": s} for p, s in rows], number=self.NUMBER, main=main, **pr)
         t.blobs = dict(bodies or self.BODIES)
         if receipt is None:
-            receipt = receipts(make_receipt(48, "REVIEWED_TEMPLATE", diff, rows))
-        return v.verify_bootstrap(t, receipt, 48)
+            receipt = receipts(make_receipt(self.NUMBER, "REVIEWED_TEMPLATE", diff, rows))
+        return v.verify_bootstrap(t, receipt, self.NUMBER)
 
     def denied(self, code, **kw):
         d = self.decide(**kw)
@@ -402,9 +404,9 @@ class WitnessTemplate(unittest.TestCase):
         self.denied("TEMPLATE_DIFF_MISMATCH", diff=self.diff(self.ROWS).replace(b"+y\n", b"+z\n", 1))
 
     def test_wrong_head_base_or_status(self):
-        with mock.patch.object(v, "WITNESS_HEAD", OTHER):
+        with mock.patch.object(v, f"{self.PREFIX}_HEAD", OTHER):
             self.denied("TEMPLATE_REFS_MISMATCH")
-        with mock.patch.object(v, "WITNESS_BASE", OTHER):
+        with mock.patch.object(v, f"{self.PREFIX}_BASE", OTHER):
             self.denied("TEMPLATE_REFS_MISMATCH")
         self.denied("BASE_NOT_CURRENT", main=OTHER)
         self.denied("BASE_REF", base_ref="claude/other")
@@ -412,7 +414,7 @@ class WitnessTemplate(unittest.TestCase):
         self.denied("TEMPLATE_FILES_MISMATCH", rows=flipped)
 
     def test_missing_extra_and_mixed_sets_are_denied(self):
-        for drop in range(3):
+        for drop in range(len(self.ROWS)):
             rows = self.ROWS[:drop] + self.ROWS[drop + 1:]
             self.assertFalse(self.decide(rows=rows).allowed, rows)
         for extra in (("acc/other.py", "added"), ("gate/verifier.py", "modified"), (v.SPIKE, "removed")):
@@ -426,11 +428,97 @@ class WitnessTemplate(unittest.TestCase):
         diff = self.diff(self.ROWS)
         for over, code in ((dict(kind="STACK"), "CLASS_MISMATCH"), (dict(head=OTHER), "RECEIPT_REFS_MISMATCH"),
                            (dict(base=OTHER), "RECEIPT_REFS_MISMATCH"), (dict(diff=diff + b"x"), "RECEIPT_DIFF_MISMATCH"),
-                           (dict(file_list=self.ROWS[:2]), "RECEIPT_FILES_MISMATCH"), (dict(number=49), "NO_TRUSTED_RECEIPT")):
-            args = {"number": 48, "kind": "REVIEWED_TEMPLATE", "diff": diff, "file_list": self.ROWS, **over}
+                           (dict(file_list=self.ROWS[:-1]), "RECEIPT_FILES_MISMATCH"), (dict(number=self.NUMBER + 1), "NO_TRUSTED_RECEIPT")):
+            args = {"number": self.NUMBER, "kind": "REVIEWED_TEMPLATE", "diff": diff, "file_list": self.ROWS, **over}
             self.denied(code, receipt=receipts(make_receipt(**args)))
         for pr in (dict(draft=True), dict(state="closed"), dict(merged=True)):
             self.denied("PR_NOT_OPEN", **pr)
+
+
+class SourceGateTemplate(WitnessTemplate):
+    """The source-gate template (seven paths), same conditions as the witness one."""
+    PREFIX, NUMBER = "SOURCE", 52
+    ROWS = [("acc/DEV_TRANSPORT.md", "modified"), ("acc/devtransport.py", "modified"), ("acc/pgwitness.py", "modified"),
+            ("acc/runner.py", "modified"), ("acc/store.py", "modified"), ("tests/test_devtransport.py", "modified"),
+            ("tests/test_source_gate.py", "added")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+
+class DashboardTemplate(WitnessTemplate):
+    """The dashboard template: thirteen added files, exact refs, bytes and raw diff. Bodies and refs are stand-ins."""
+    PREFIX, NUMBER = "DASHBOARD", 59
+    ROWS = [(p, "added") for p in (
+            "dashboard/Dockerfile",
+            "dashboard/README.md",
+            "dashboard/__init__.py",
+            "dashboard/fixtures/demo.json",
+            "dashboard/github.py",
+            "dashboard/jobs.json",
+            "dashboard/railway.json",
+            "dashboard/server.py",
+            "dashboard/static/app.js",
+            "dashboard/static/index.html",
+            "dashboard/static/style.css",
+            "dashboard/status.py",
+            "tests/test_dashboard.py")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+    def test_a_different_raw_diff_is_denied_even_with_a_receipt_for_it(self):     # added files only: no "+y" to change
+        changed = self.diff(self.ROWS).replace(b"+x = 1\n", b"+z = 1\n", 1)
+        self.assertNotEqual(changed, self.diff(self.ROWS))
+        self.denied("TEMPLATE_DIFF_MISMATCH", diff=changed)
+
+    def test_wrong_head_base_or_status(self):
+        with mock.patch.object(v, "DASHBOARD_HEAD", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        with mock.patch.object(v, "DASHBOARD_BASE", OTHER):
+            self.denied("TEMPLATE_REFS_MISMATCH")
+        self.denied("BASE_NOT_CURRENT", main=OTHER)
+        self.denied("BASE_REF", base_ref="claude/other")
+        self.denied("TEMPLATE_FILES_MISMATCH", rows=[(p, "modified") for p, _ in self.ROWS])
+
+    def test_missing_extra_and_mixed_sets_are_denied(self):
+        for drop in range(len(self.ROWS)):
+            self.assertFalse(self.decide(rows=self.ROWS[:drop] + self.ROWS[drop + 1:],
+                                         receipt=receipts(make_receipt(self.NUMBER, "REVIEWED_TEMPLATE", self.diff(self.ROWS),
+                                                                       self.ROWS))).allowed, drop)
+        for extra in (("dashboard/extra.py", "added"), ("acc/other.py", "added"), ("gate/verifier.py", "modified")):
+            self.denied("UNEXPECTED_FILES", rows=self.ROWS + [extra])
+        self.denied("WORKFLOW_PROHIBITED", rows=self.ROWS + [(".github/workflows/x.yml", "added")])
+        self.denied("UNEXPECTED_FILES", rows=[("dashboard/extra.py", "added")])   # no path is allowed by prefix
+
+
+class DiscoveryTemplate(WitnessTemplate):
+    """The project-discovery template: seven modified and four added files. Bodies and refs are stand-ins."""
+    PREFIX, NUMBER = "DISCOVERY", 62
+    ROWS = [("dashboard/README.md", "modified"),
+            ("dashboard/discover.py", "added"),
+            ("dashboard/fixtures/discovery.json", "added"),
+            ("dashboard/github.py", "modified"),
+            ("dashboard/server.py", "modified"),
+            ("dashboard/static/app.js", "modified"),
+            ("dashboard/static/index.html", "modified"),
+            ("dashboard/static/style.css", "modified"),
+            ("dashboard/status.py", "modified"),
+            ("tests/test_dashboard.py", "modified"),
+            ("tests/test_dashboard_discovery.py", "added")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
+
+
+class InventoryTemplate(WitnessTemplate):
+    """The project-inventory template: modified files only. Bodies and refs are stand-ins."""
+    PREFIX, NUMBER = "INVENTORY", 64
+    ROWS = [("dashboard/README.md", "modified"),
+            ("dashboard/discover.py", "modified"),
+            ("dashboard/fixtures/discovery.json", "modified"),
+            ("dashboard/github.py", "modified"),
+            ("dashboard/server.py", "modified"),
+            ("dashboard/static/app.js", "modified"),
+            ("dashboard/static/index.html", "modified"),
+            ("dashboard/static/style.css", "modified"),
+            ("dashboard/status.py", "modified"),
+            ("tests/test_dashboard_discovery.py", "modified")]
+    BODIES = {p: f"{i} = 1\n".encode() for i, (p, _) in enumerate(ROWS)}
 
 
 class Receipts(unittest.TestCase):
